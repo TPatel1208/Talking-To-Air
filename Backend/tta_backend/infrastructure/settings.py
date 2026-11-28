@@ -383,6 +383,23 @@ class Settings:
     frame_store_max_bytes: int = field(
         default_factory=lambda: max(1, _int_env("FRAME_STORE_MAX_BYTES", 1024 ** 3))
     )
+    # Requests per AirNow key per hour, counted by our own sliding window.
+    # AirNow publishes its real limit only behind its login, and answers an
+    # over-limit key with no data rather than an error.
+    airnow_requests_per_hour: int = field(
+        default_factory=lambda: max(1, _int_env("AIRNOW_REQUESTS_PER_HOUR", 200))
+    )
+    # The AirNow file store (domain/monitors/airnow_files.py): the site list,
+    # daily values and forecast files, shared by every user since they are
+    # public. A backend-only Docker named volume, like cube_store.
+    airnow_store_dir: str = field(
+        default_factory=lambda: os.getenv("AIRNOW_STORE_DIR", "/app/airnow_store")
+    )
+    # A fixed byte cap, not a share of free space. Daily files are evicted
+    # least recently read first; they come to about 210 MB a year.
+    airnow_store_max_bytes: int = field(
+        default_factory=lambda: max(1, _int_env("AIRNOW_STORE_MAX_BYTES", 512 * 1024 ** 2))
+    )
     # Serve a cube straight off the handle->cube index, skipping the
     # export_result round-trip, so an upstream eviction or MCP restart costs a
     # local Zarr read instead of minutes of rematerializing. Set to 0 to always
