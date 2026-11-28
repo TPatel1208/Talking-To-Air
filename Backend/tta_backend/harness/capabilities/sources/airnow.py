@@ -30,6 +30,7 @@ from tta_backend.domain.monitors import airnow as airnow_client
 from tta_backend.domain.monitors.airnow import (
     REQUEST_PARAMETERS,
     UNITS,
+    AirNowBusy,
     AirNowKeyRejected,
     AirNowRateLimited,
     AirNowRequestFailed,
@@ -98,6 +99,13 @@ STALE_FORECASTS = (
     "AirNow's forecast file could not be refreshed, so the copy AirNow last confirmed at {time} UTC was used."
 )
 NOT_PUBLISHED = "AirNow has not published daily values for {date} yet."
+PARTIAL_DAY = "AirNow's daily values for {date} cover only the hours reported so far and will change."
+CHANGING_DAY = "AirNow's daily values for {date} may still change; AirNow updates them through the following day."
+FORECAST_FROM = "The forecast days start from {date}, today in the reporting area's local time."
+FORECAST_FROM_EACH = "The forecast days start from today in each reporting area's local time: {dates}."
+UNKNOWN_TIME_ZONE = (
+    "{n} reporting areas give a time zone that is not known, so their days were counted from the UTC date."
+)
 HOURLY_LIMIT = (
     " AirNow's site list shows {n} active {pollutant} monitors there, so one possible cause is that the hourly "
     "request limit for this AirNow key was reached, since AirNow then returns no data."
@@ -135,8 +143,13 @@ REQUEST_REFUSED = (_F.INTERNAL_ERROR, "{name} hit an internal error: AirNow refu
 UNAVAILABLE = (_F.SOURCE_UNAVAILABLE, "{name} could not reach AirNow, which is temporarily unavailable; try again later.")
 RATE_LIMITED = (
     _F.SOURCE_UNAVAILABLE,
-    "{name} sent no request: the AirNow request limit for this key is reached. Try again in about {minutes} minutes.",
+    "{name} sent no request: the AirNow request limit for this key is reached. Try again in about {minutes}.",
 )
+BUSY = (
+    _F.SOURCE_UNAVAILABLE,
+    "{name} sent no request: too many AirNow requests are waiting on this key at once; try again in a few seconds.",
+)
+SKIPPED_ROWS = "{n} unreadable rows in AirNow's {file} were skipped."
 FILE_UNAVAILABLE = (
     _F.SOURCE_UNAVAILABLE,
     "{name} could not fetch AirNow's {file}, which is temporarily unavailable; try again later.",
@@ -262,9 +275,14 @@ def _temporary_line(count: int) -> list[str]:
 
 
 def _stale_sites(result: FileResult[SiteRow]) -> list[str]:
+    lines = _skipped(result, "site list")
     if not result.stale:
-        return []
-    return [STALE_SITES.format(date=result.provenance.checked_at.astimezone(datetime.UTC).date().isoformat())]
+        return lines
+    return [STALE_SITES.format(date=result.provenance.checked_at.astimezone(datetime.UTC).date().isoformat()), *lines]
+
+
+def _skipped(result: FileResult[Any], file: str) -> list[str]:
+    return [SKIPPED_ROWS.format(n=result.skipped_rows, file=file)] if result.skipped_rows else []
 
 
 StoreSource = Callable[[], AirNowFileStore]
@@ -431,6 +449,8 @@ class _Monitor:
     lat: float | None
     lon: float | None
     temporary: bool
+    # Hours from UTC of the site's local standard time, from the site list.
+    gmt_offset: float | None = None
 
 
 @dataclass
@@ -491,7 +511,7 @@ async def _target(call: Call[ReadingsParams], key: str, sites: FileResult[SiteRo
     for sid, lat, lon in given:
         site = listed.get(sid)
         if site is not None:
-            monitors.append(_Monitor(sid, site.lat, site.lon, site.temporary))
+            monitors.append(_Monitor(sid, site.lat, site.lon, site.temporary, site.gmt_offset))
         else:
             monitors.append(_Monitor(sid, lat, lon, False))
     return _Target(monitors, disclosures)
@@ -523,7 +543,10 @@ async def _fetch_hourly(
             raise failures.failure(KEY_REJECTED, name=name) from None
         except AirNowRateLimited as error:
             minutes = max(1, math.ceil(error.retry_after_seconds / 60))
-            raise failures.failure(RATE_LIMITED, name=name, minutes=str(minutes)) from None
+            wait = "1 minute" if minutes == 1 else f"{minutes} minutes"
+            raise failures.failure(RATE_LIMITED, name=name, minutes=wait) from None
+        except AirNowBusy:
+            raise failures.failure(BUSY, name=name) from None
         except AirNowUnavailable:
             if attempt == len(retry_delays):
                 raise failures.failure(UNAVAILABLE, name=name) from None
@@ -632,6 +655,19 @@ async def _hourly(
 # daily
 
 
+def _unsettled_days(
+    call: Call[ReadingsParams], target: _Target, days: Iterable[datetime.date],
+) -> tuple[list[datetime.date], list[datetime.date]]:
+    """The read days not yet over at some requested monitor, and those that
+    ended the day before at one, when AirNow still updates them. A site's day is
+    its local standard day, at the run's instant; the UTC day when its offset is unknown."""
+    now = call.env.context.clock.now()
+    todays = {_local_today(now, m.gmt_offset) for m in target.monitors}
+    partial = [day for day in days if any(day >= t for t in todays)]
+    changing = [day for day in days if day not in partial and any(day == t - datetime.timedelta(days=1) for t in todays)]
+    return partial, changing
+
+
 async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> CapabilityResult:
     p = call.params
     name = _name(call)
@@ -689,6 +725,9 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         f"in {unit}, one per site's local standard day, stamped at midnight UTC.",
     ]
     disclosures.extend(NOT_PUBLISHED.format(date=day.isoformat()) for day in unpublished)
+    partial, changing = _unsettled_days(call, target, [day for day in days if day not in unpublished])
+    disclosures.extend(PARTIAL_DAY.format(date=day.isoformat()) for day in partial)
+    disclosures.extend(CHANGING_DAY.format(date=day.isoformat()) for day in changing)
     missing = [m for m in target.ids if m not in with_data]
     if missing:
         disclosures.append(f"No daily values for monitors: {', '.join(missing)}.")
@@ -696,6 +735,9 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         disclosures.append(f"{unconverted} values in a unit other than {unit} were left out.")
     disclosures.extend(_temporary_line(target.temporary(with_data)))
     disclosures.extend(_stale_sites(sites))
+    for result in read:
+        file = f"daily file for {result.rows[0].day.isoformat()}" if result.rows else "daily file"
+        disclosures.extend(_skipped(result, file))
     record = await call.mint(
         "series", frame,
         Descriptor(
@@ -717,6 +759,23 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
 
 
 # forecast
+
+# Hours from UTC for the time zone abbreviations in the reporting-area file,
+# standard and daylight.
+TIME_ZONE_HOURS: dict[str, float] = {
+    "UTC": 0, "GMT": 0,
+    "NST": -3.5, "NDT": -2.5, "AST": -4, "ADT": -3,
+    "EST": -5, "EDT": -4, "CST": -6, "CDT": -5, "MST": -7, "MDT": -6, "AZT": -7, "AZST": -7,
+    "PST": -8, "PDT": -7, "AKT": -9, "AKST": -9, "AKDT": -8, "HST": -10, "HAST": -10, "HADT": -9,
+    "SST": -11, "CHST": 10,
+}
+
+
+def _local_today(now: datetime.datetime, hours: float | None) -> datetime.date:
+    """The date at ``hours`` from UTC at the instant ``now``; the UTC date when ``hours`` is None."""
+    utc = now.astimezone(datetime.UTC)
+    return (utc + datetime.timedelta(hours=hours or 0)).date()
+
 
 # AirNow's AQI category names, least to most severe.
 CATEGORIES = (
@@ -764,12 +823,26 @@ async def _forecast(call: Call[ForecastParams], *, store: StoreSource) -> Capabi
         reason = f"AirNow has no reporting area within {FORECAST_RADIUS_KM:g} km of {where.label}."
         return CapabilityResult(status="insufficient_evidence", reason=reason)
 
-    first = call.today
-    last = first + datetime.timedelta(days=p.days - 1)
+    # Each reporting area's days are counted in its own local date, at the run's instant.
+    now = call.env.context.clock.now()
+    today: dict[tuple[str, str], datetime.date] = {}
+    unknown_zone: set[tuple[str, str]] = set()
+    for row in areas.rows:
+        place = (row.area, row.state)
+        if place not in near or place in today:
+            continue
+        hours = TIME_ZONE_HOURS.get(row.time_zone.strip().upper())
+        if hours is None:
+            unknown_zone.add(place)
+        today[place] = _local_today(now, hours)
+    span = datetime.timedelta(days=p.days - 1)
     kept: list[ReportingAreaRow] = [
         row for row in areas.rows
-        if row.record_type == "F" and (row.area, row.state) in near and first <= row.valid_date <= last
+        if row.record_type == "F" and (row.area, row.state) in near
+        and today[(row.area, row.state)] <= row.valid_date <= today[(row.area, row.state)] + span
     ]
+    first = min(today.values())
+    last = max(today.values()) + span
     if not kept:
         reason = (
             f"AirNow's reporting areas within {FORECAST_RADIUS_KM:g} km of {where.label} have no forecast for "
@@ -794,8 +867,20 @@ async def _forecast(call: Call[ForecastParams], *, store: StoreSource) -> Capabi
     dates = sorted(set(frame["date"].astype(str)))
 
     disclosures = [PRELIMINARY, FORECAST_NOTE]
-    old = sorted({row.issue_date for row in kept if (first - row.issue_date).days > 1})
+    starts = {(row.area, row.state): today[(row.area, row.state)] for row in kept}
+    if len(set(starts.values())) == 1:
+        disclosures.append(FORECAST_FROM.format(date=next(iter(starts.values())).isoformat()))
+    else:
+        listed = ", ".join(f"{area} {day.isoformat()}" for (area, _), day in sorted(starts.items()))
+        disclosures.append(FORECAST_FROM_EACH.format(dates=listed))
+    unknown = [place for place in starts if place in unknown_zone]
+    if unknown:
+        disclosures.append(UNKNOWN_TIME_ZONE.format(n=len(unknown)))
+    old = sorted({
+        row.issue_date for row in kept if (today[(row.area, row.state)] - row.issue_date).days > 1
+    })
     disclosures.extend(OLD_FORECAST.format(date=day.isoformat()) for day in old)
+    disclosures.extend(_skipped(areas, "forecast file"))
     if areas.stale:
         checked = areas.provenance.checked_at.astimezone(datetime.UTC)
         disclosures.append(STALE_FORECASTS.format(time=checked.strftime("%Y-%m-%d %H:%M")))

@@ -15,7 +15,7 @@ import httpx
 from tta_backend.datasets.registry import load_registry
 from tta_backend.domain.monitors import airnow as airnow_client
 from tta_backend.domain.monitors import airnow_files
-from tta_backend.domain.monitors.airnow import AirNowRateLimited
+from tta_backend.domain.monitors.airnow import AirNowBusy, AirNowRateLimited
 from tta_backend.domain.monitors.airnow_files import AirNowFileStore
 from tta_backend.harness.capabilities import CapabilityRegistry, invoke
 from tta_backend.harness.capabilities.catalogue import build_registry
@@ -247,6 +247,12 @@ class FindTests(_AirNowCase):
 
         self.assertIn(airnow.STALE_SITES.format(date="2026-11-27"), result.disclosures)
 
+    def test_skipped_rows_are_disclosed_with_the_file(self):
+        result = airnow_files.FileResult(rows=(), provenance=None, skipped_rows=2)  # type: ignore[arg-type]
+
+        self.assertEqual(airnow._skipped(result, "site list"), ["2 unreadable rows in AirNow's site list were skipped."])
+        self.assertEqual(airnow._skipped(airnow_files.FileResult(rows=(), provenance=None), "site list"), [])  # type: ignore[arg-type]
+
     async def test_an_unreachable_site_list_with_no_copy_is_a_temporary_source_failure(self):
         self.files.failures[airnow_files.SITE_LIST_URL] = 503
 
@@ -437,6 +443,27 @@ class HourlyTests(_AirNowCase):
                                          "is reached. Try again in about 30 minutes.")
         self.assertEqual(self.api.requests, [])
 
+    async def test_a_limit_a_minute_away_says_one_minute(self):
+        async def limited(*args: Any, **kwargs: Any) -> Any:
+            raise AirNowRateLimited("limit", retry_after_seconds=40)
+
+        with patch.object(airnow_client, "fetch_hourly", limited):
+            failure = await self.failure(self.hourly, self.params())
+
+        self.assertTrue(failure.reason.endswith("Try again in about 1 minute."), failure.reason)
+
+    async def test_too_many_requests_at_once_is_not_called_the_hourly_limit(self):
+        async def busy(*args: Any, **kwargs: Any) -> Any:
+            raise AirNowBusy(retry_after_seconds=5.5)
+
+        with patch.object(airnow_client, "fetch_hourly", busy):
+            failure = await self.failure(self.hourly, self.params())
+
+        self.assertEqual(failure.category, FailureCategory.SOURCE_UNAVAILABLE)
+        self.assertEqual(failure.reason, "sources.airnow.hourly sent no request: too many AirNow requests are waiting "
+                                         "on this key at once; try again in a few seconds.")
+        self.assertEqual(self.api.requests, [])
+
     async def test_hourly_needs_the_airnow_connector(self):
         env = await self.make_env(StaticCredentials({"epa_aqs": "x"}))
 
@@ -542,8 +569,72 @@ class DailyTests(_AirNowCase):
         self.assertIn(airnow.TEMPORARY.format(n=1), result.disclosures)
         self.assertEqual(sorted(result.values["monitor_ids"]), sorted([TEMPORARY_SITE, NEWARK]))
 
+    async def test_a_day_not_over_at_the_site_is_partial_by_the_run_clock(self):
+        # 22:00 on 2026-11-25 in New York, already 2026-11-26 in UTC.
+        env = await self.make_env(StaticCredentials(), now=datetime.datetime(2026, 11, 26, 3, tzinfo=datetime.UTC))
+
+        result = await self.call(self.daily, self.params(), env)
+
+        self.assertIn("AirNow's daily values for 2026-11-25 cover only the hours reported so far and will change.",
+                      result.disclosures)
+        self.assertFalse(any("may still change" in d for d in result.disclosures))
+
+    async def test_yesterday_may_still_change_until_the_file_is_final(self):
+        env = await self.make_env(StaticCredentials(), now=datetime.datetime(2026, 11, 26, 15, tzinfo=datetime.UTC))
+
+        result = await self.call(self.daily, self.params(), env)
+
+        self.assertIn("AirNow's daily values for 2026-11-25 may still change; AirNow updates them through the "
+                      "following day.", result.disclosures)
+        self.assertFalse(any("hours reported so far" in d for d in result.disclosures))
+
+    async def test_a_settled_day_carries_neither_disclosure(self):
+        result = await self.call(self.daily, self.params())
+
+        self.assertFalse(any("hours reported so far" in d or "may still change" in d for d in result.disclosures))
+
 
 class ForecastTests(_AirNowCase):
+    def zone(self, name: str) -> None:
+        """Serve the reporting-area file with New York City's rows in time zone ``name``."""
+        lines = [
+            line.replace("|EST|", f"|{name}|") if "New York City Region" in line else line
+            for line in REPORTING.decode().splitlines()
+        ]
+        self.files.files[airnow_files.REPORTING_AREA_URL] = "\n".join(lines).encode()
+
+    async def test_today_is_the_reporting_area_local_date_in_a_us_evening(self):
+        # 21:00 on 2026-11-27 in New York, already 2026-11-28 in UTC.
+        env = await self.make_env(StaticCredentials(), now=datetime.datetime(2026, 11, 28, 2, tzinfo=datetime.UTC))
+
+        result = await self.call(self.forecast, {**NYC_POINT, "days": 1}, env)
+
+        frame = await self.env.resolver.open("user-a", result.handle, "table")
+        self.assertEqual(list(frame["date"]), ["2026-11-27"])
+        self.assertIn("The forecast days start from 2026-11-27, today in the reporting area's local time.",
+                      result.disclosures)
+        record = await self.stores.handles.get("user-a", result.handle)
+        self.assertEqual((record.descriptor.period.start, record.descriptor.period.end), ("2026-11-27", "2026-11-27"))
+
+    async def test_daylight_abbreviations_are_read(self):
+        self.zone("EDT")
+        # 23:30 on 2026-11-27 in EDT.
+        env = await self.make_env(StaticCredentials(), now=datetime.datetime(2026, 11, 28, 3, 30, tzinfo=datetime.UTC))
+
+        result = await self.call(self.forecast, {**NYC_POINT, "days": 1}, env)
+
+        self.assertEqual(result.summary["dates"], ["2026-11-27"])
+
+    async def test_an_unknown_time_zone_counts_from_the_utc_date_and_says_so(self):
+        self.zone("XYZ")
+        env = await self.make_env(StaticCredentials(), now=datetime.datetime(2026, 11, 28, 2, tzinfo=datetime.UTC))
+
+        result = await self.call(self.forecast, {**NYC_POINT, "days": 1}, env)
+
+        self.assertEqual(result.summary["dates"], ["2026-11-28"])
+        self.assertIn("1 reporting areas give a time zone that is not known, so their days were counted from the "
+                      "UTC date.", result.disclosures)
+
     async def test_forecasts_for_nearby_reporting_areas_from_today(self):
         result = await self.call(self.forecast, NYC_POINT)
 
@@ -557,6 +648,7 @@ class ForecastTests(_AirNowCase):
         self.assertEqual((frame["pollutant"][0], frame["issue_date"][0], frame["category"][0]), ("pm25", "2026-11-25", "Good"))
         self.assertEqual(result.disclosures[:2], (airnow.PRELIMINARY, airnow.FORECAST_NOTE))
         self.assertIn("This forecast was issued on 2026-11-25.", result.disclosures)
+        self.assertIn(airnow.FORECAST_FROM.format(date="2026-11-27"), result.disclosures)
         self.assertEqual(result.summary["dates"], ["2026-11-27", "2026-11-28"])
         self.assertEqual(
             {key: result.summary[key] for key in ("highest_aqi", "highest_aqi_category", "highest_aqi_date", "worst_category")},
