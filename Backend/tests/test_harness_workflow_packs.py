@@ -126,9 +126,9 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "summary": frozenset({"exceedance_days", "monitor_days_exceeding", "monitor_days_checked", "monitors", "max", "period"}),
         "values": frozenset({"standard", "level", "value", "days", "days_truncated"}),
     },
-    "sources.monitors.has_last_day": {
-        "summary": frozenset({"connected", "monitors", "has_readings"}),
-        "values": frozenset({"date", "day"}),
+    "sources.monitors.choose_network": {
+        "summary": frozenset({"named", "connected", "recent", "days", "monitors", "tail_start", "tail_days_with_readings"}),
+        "values": frozenset({"network"}),
     },
     "sources.airnow.find": {
         "summary": frozenset({"monitors", "inside", "temporary", "nearest_km", "farthest_km"}),
@@ -384,16 +384,16 @@ class NetworkRuleTests(unittest.TestCase):
         self.assertEqual(tuple(declared.options or ()), ("auto", "aqs", "airnow"))
         self.assertEqual(declared.default, "auto")
 
-    def test_aqs_is_checked_only_when_no_network_is_named(self):
-        self.assertEqual(self.spec.step("aqs_check").use, "sources.monitors.has_last_day")
-        self.assertEqual(self.when("aqs_check"), 'network == "auto"')
-        self.assertEqual(self.spec.step("aqs_check").with_["end"], "$dates.end")
+    def test_the_check_always_runs_and_is_told_the_named_network(self):
+        check = self.spec.step("aqs_check")
+        self.assertEqual(check.use, "sources.monitors.choose_network")
+        self.assertIsNone(self.when("aqs_check"))
+        self.assertEqual((check.with_["network"], check.with_["start"], check.with_["end"]),
+                         ("$network", "$dates.start", "$dates.end"))
 
-    def test_aqs_runs_when_named_or_when_it_has_the_last_day_and_airnow_otherwise(self):
-        self.assertEqual(self.when("find"), 'network == "aqs" or exists($aqs_check.day)')
-        self.assertEqual(
-            self.when("airnow_find"), 'network == "airnow" or (network == "auto" and not exists($aqs_check.day))',
-        )
+    def test_each_network_runs_when_named_or_chosen(self):
+        self.assertEqual(self.when("find"), 'network == "aqs" or $aqs_check.network == "aqs"')
+        self.assertEqual(self.when("airnow_find"), 'network == "airnow" or $aqs_check.network == "airnow"')
         # Every later step reads one network's find, so it is skipped with it and a run never mixes them.
         for step_id in self.spec.step_ids:
             if step_id in ("aqs_check", "find", "airnow_find"):

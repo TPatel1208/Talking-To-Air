@@ -9,7 +9,7 @@ from tta_backend.harness.specialists.bundles import BUNDLES, Bundle, UnknownBund
 
 # Capabilities deliberately in no bundle.
 UNREACHABLE: frozenset[str] = frozenset({
-    "operations.check_comparison_days", "operations.select_comparison_days", "sources.monitors.has_last_day",
+    "operations.check_comparison_days", "operations.select_comparison_days", "sources.monitors.choose_network",
 })
 
 SNAPSHOT = {

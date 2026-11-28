@@ -1,7 +1,7 @@
 name: monitor-readings
 version: 4
 status: draft
-description: Ground monitors near an area for a pollutant and dates, from EPA AQS or, when AQS has no readings for the last requested day, AirNow preliminary data for the whole period; shown as a time series, monitor map or table, with exceedance days on AQS data.
+description: Ground monitors near an area for a pollutant and dates, from EPA AQS or, for a recent period of at most 31 days that AQS has not published, AirNow preliminary data for the whole period; shown as a time series, monitor map or table, with exceedance days on AQS data.
 examples:
   - What were the daily ozone readings at monitors near Newark in July 2024?
   - Map PM2.5 monitors across New Jersey for 2024-06-10 to 2024-06-20.
@@ -19,18 +19,17 @@ inputs:
   network:   {type: choice, options: [auto, aqs, airnow], default: auto}
 
 steps:
-  # The network rule: a network the user named is used. Otherwise EPA AQS when it has readings for the last
-  # requested day, and AirNow for the whole period when it has none or the user has no epa_aqs connector.
-  # A run never mixes the two.
+  # The network rule: a network the user named is used. Otherwise AirNow for the whole period when the
+  # period ends within 183 days, is at most 31 days, and AQS has no readings on any of its last 7 days, or
+  # when the user has no epa_aqs connector; else EPA AQS. A run never mixes the two.
   - id: aqs_check
-    use: sources.monitors.has_last_day
-    when: 'network == "auto"'
-    with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, area: $area}
+    use: sources.monitors.choose_network
+    with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, area: $area, network: $network}
 
-  # EPA AQS
+  # EPA AQS. The named network is also tested here, so a run that names AQS asks for its connector first.
   - id: find
     use: sources.monitors.find
-    when: 'network == "aqs" or exists($aqs_check.day)'
+    when: 'network == "aqs" or $aqs_check.network == "aqs"'
     with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, area: $area}
 
   # The readings run for every view, so the answer can state the level asked about whatever is shown.
@@ -74,7 +73,7 @@ steps:
   # AirNow, for the whole period
   - id: airnow_find
     use: sources.airnow.find
-    when: 'network == "airnow" or (network == "auto" and not exists($aqs_check.day))'
+    when: 'network == "airnow" or $aqs_check.network == "airnow"'
     with: {pollutant: $pollutant, area: $area}
 
   # AirNow's daily files hold the statistic the standard uses for o3, pm25, pm10 and co. NO2 and SO2

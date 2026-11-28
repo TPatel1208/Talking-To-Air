@@ -393,12 +393,18 @@ def use_airnow_fakes(test: unittest.IsolatedAsyncioTestCase) -> tuple[FakeFiles,
 
 class NetworkRuleRuns(PackRun):
     """monitor-readings v4 on both sides of the network rule. AQS holds 2024-06-01 and 2024-06-02; AirNow holds
-    the recorded New York City files, with 2026-11-25 the one daily file, and the clock reads 2026-11-27."""
+    the recorded New York City files, with 2026-11-25 the one daily file, and the clock reads 2026-11-27, so a
+    period ending after 2026-05-28 is recent."""
 
     AQS_DATES = {"start": "2024-06-01", "end": "2024-06-02"}
     AIRNOW_DATES = {"start": "2026-11-25", "end": "2026-11-25"}
-    CHECK = step("sources.monitors.has_last_day", "aqs_check")
+    CHECK = step("sources.monitors.choose_network", "aqs_check")
     EXCEEDANCE_FINDINGS = ["exceedance_days", "monitor_days_exceeding", "naaqs_level", "highest_exceeding_value"]
+    AIRNOW_USED = "EPA AQS has no readings for {days}, so AirNow preliminary data was used for the whole period."
+    NOT_YET = (
+        "EPA AQS has no readings yet for {days}; recent data usually reaches AQS within a few months, "
+        "and AirNow preliminary data is not mixed with certified data."
+    )
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -408,6 +414,10 @@ class NetworkRuleRuns(PackRun):
 
     def use_credentials(self, credentials: dict[str, str]) -> None:
         self.f.context = dataclasses.replace(self.f.context, credentials=StaticCredentials(credentials))
+
+    def aqs_has(self, *days: str) -> None:
+        """Daily ozone readings at site A on ``days``, besides those every test has."""
+        self.aqs.rows["dailyData"].extend(daily_row(SITE_A, day, 0.045) for day in days)
 
     async def run_v4(self, **inputs: Any) -> tuple[Result, list[tuple[str, str | None, str | None, str]]]:
         given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES, **inputs}
@@ -422,12 +432,20 @@ class NetworkRuleRuns(PackRun):
             found.add(record.descriptor.product)
         return found
 
-    async def test_aqs_with_the_last_requested_day_is_used_and_airnow_is_never_asked(self):
-        result, entries = await self.run_v4()
+    async def check_summary(self, result: Result) -> Any:
+        found = await self.f.stores.traces.entries(self.f.context.identity.user_id, result.trace_id)
+        [check] = [e for e in found if e.step == "aqs_check"]
+        return check.result["summary"]
 
-        self.assertEqual(result.status, "done", result.reason)
-        self.assertEqual(result.mode, Mode.draft("monitor-readings", 4))
-        self.assertEqual(entries, [
+    def checked_days(self) -> list[str]:
+        """The days of the AQS daily requests, in the order sent."""
+        return [
+            f"{r.url.params['bdate']}-{r.url.params['edate']}" for r in self.aqs.requests if "dailyData" in r.url.path
+        ]
+
+    def aqs_entries(self) -> list[tuple[str, str | None, str | None, str]]:
+        """The trace of a series view on AQS."""
+        return [
             AREA_ENTRY,
             self.CHECK,
             step("sources.monitors.find", "find"),
@@ -451,44 +469,16 @@ class NetworkRuleRuns(PackRun):
             step(TIMESERIES, "airnow_hourly_series", "skipped"),
             step(STATISTIC, "airnow_hourly_mean", "skipped"),
             step(STATISTIC, "airnow_hourly_max", "skipped"),
-        ])
-        self.assertEqual(self.files.requests, [])
-        self.assertEqual(self.api.requests, [])
-        self.assertEqual(await self.products(result), {"EPA AQS"})
-        self.assertEqual(self.names(result), [
-            "monitors_found", "reading_mean", "reading_max", *self.EXCEEDANCE_FINDINGS,
-        ])
-        self.assertFalse(any("AirNow" in line for line in result.disclosures))
-        self.assert_charts_stored(result)
+        ]
 
-    async def test_without_the_last_requested_day_airnow_serves_the_whole_period(self):
-        result, entries = await self.run_v4(dates=self.AIRNOW_DATES)
-
-        self.assertEqual(result.status, "done", result.reason)
-        self.assertEqual(entries, self.airnow_daily_entries())
-        self.assertIn(
-            "EPA AQS had no readings for 2026-11-25, so AirNow preliminary data was used for the whole period.",
-            result.disclosures,
-        )
-        self.assertIn(
-            "AirNow data are preliminary and may change; they are not for regulatory use. Certified data comes from EPA AQS.",
-            result.disclosures,
-        )
-        self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
-        self.assertEqual(await self.products(result), {"AirNow"})
-        # AQS was asked about the last day alone, and only by the check.
-        days = {r.url.params["bdate"] for r in self.aqs.requests if "dailyData" in r.url.path}
-        self.assertEqual(days, {"20261125"})
-        self.assertEqual(self.api.requests, [])
-        self.assert_charts_stored(result)
-
-    def airnow_daily_entries(self, *, check: bool = True, view: str = "series") -> list[tuple[str, str | None, str | None, str]]:
+    def airnow_daily_entries(self, *, view: str = "series") -> list[tuple[str, str | None, str | None, str]]:
+        """The trace of a run on AirNow daily values."""
         def status(shown: bool) -> str:
             return "done" if shown else "skipped"
 
         return [
             AREA_ENTRY,
-            *([self.CHECK] if check else [step("sources.monitors.has_last_day", "aqs_check", "skipped")]),
+            self.CHECK,
             step("sources.monitors.find", "find", "skipped"),
             step("sources.airnow.find", "airnow_find"),
             step("sources.monitors.readings", "readings", "skipped"),
@@ -512,6 +502,77 @@ class NetworkRuleRuns(PackRun):
             step(STATISTIC, "airnow_hourly_max", "skipped"),
         ]
 
+    def assert_on_aqs(self, result: Result, entries: list[Any]) -> None:
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.aqs_entries())
+        self.assertEqual(self.files.requests, [])
+        self.assertEqual(self.api.requests, [])
+
+    async def test_a_period_older_than_183_days_stays_on_aqs_without_a_check(self):
+        result, entries = await self.run_v4()
+
+        self.assert_on_aqs(result, entries)
+        self.assertEqual(result.mode, Mode.draft("monitor-readings", 4))
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+        self.assertEqual(self.names(result), [
+            "monitors_found", "reading_mean", "reading_max", *self.EXCEEDANCE_FINDINGS,
+        ])
+        self.assertFalse(any(line.startswith("EPA AQS has no readings") or "AirNow" in line for line in result.disclosures))
+        self.assert_charts_stored(result)
+        # The check asked AQS nothing for a period this old.
+        self.assertEqual(await self.check_summary(result), {"named": False, "connected": True, "recent": False, "days": 2})
+
+    async def test_an_old_period_missing_its_end_stays_on_aqs(self):
+        result, entries = await self.run_v4(dates={"start": "2024-06-01", "end": "2024-06-05"})
+
+        self.assert_on_aqs(result, entries)
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+        self.assertFalse(any(line.startswith("EPA AQS has no readings") or "AirNow" in line for line in result.disclosures))
+
+    async def test_a_recent_short_period_aqs_lacks_on_its_last_7_days_goes_to_airnow(self):
+        result, entries = await self.run_v4(dates={"start": "2026-11-19", "end": "2026-11-25"})
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.airnow_daily_entries())
+        self.assertIn(self.AIRNOW_USED.format(days="2026-11-19 to 2026-11-25"), result.disclosures)
+        self.assertIn(
+            "AirNow data are preliminary and may change; they are not for regulatory use. Certified data comes from EPA AQS.",
+            result.disclosures,
+        )
+        self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
+        self.assertEqual(await self.products(result), {"AirNow"})
+        # AQS was asked about the last 7 days, once per monitor, and only by the check.
+        self.assertEqual(set(self.checked_days()), {"20261119-20261125"})
+        self.assertEqual(self.api.requests, [])
+        self.assert_charts_stored(result)
+
+    async def test_a_recent_single_day_aqs_lacks_goes_to_airnow(self):
+        result, entries = await self.run_v4(dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.airnow_daily_entries())
+        self.assertIn(self.AIRNOW_USED.format(days="2026-11-25"), result.disclosures)
+        self.assertEqual(set(self.checked_days()), {"20261125-20261125"})
+
+    async def test_a_recent_short_period_aqs_has_on_one_of_its_last_7_days_stays_on_aqs(self):
+        self.aqs_has("2026-11-20")
+
+        result, entries = await self.run_v4(dates={"start": "2026-11-19", "end": "2026-11-25"})
+
+        self.assert_on_aqs(result, entries)
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+        self.assertIn(self.NOT_YET.format(days="2026-11-21 to 2026-11-25"), result.disclosures)
+        self.assertFalse(any(line.startswith("EPA AQS has no readings for") for line in result.disclosures))
+
+    async def test_a_recent_period_over_31_days_stays_on_aqs_and_says_what_it_lacks(self):
+        self.aqs_has("2026-10-10")
+
+        result, entries = await self.run_v4(dates={"start": "2026-10-01", "end": "2026-11-25"})
+
+        self.assert_on_aqs(result, entries)
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+        self.assertIn(self.NOT_YET.format(days="2026-11-19 to 2026-11-25"), result.disclosures)
+
     async def test_a_user_without_the_epa_aqs_connector_starts_at_airnow(self):
         self.use_credentials({"earthdata": EDL_SECRET})
 
@@ -526,17 +587,21 @@ class NetworkRuleRuns(PackRun):
         )
         self.assertEqual(await self.products(result), {"AirNow"})
 
-    async def test_a_named_network_is_used_without_checking_aqs(self):
+    async def test_a_named_network_is_used_without_asking_aqs_which_to_use(self):
         result, entries = await self.run_v4(network="airnow", dates=self.AIRNOW_DATES)
         self.assertEqual(result.status, "done", result.reason)
-        self.assertEqual(entries, self.airnow_daily_entries(check=False))
+        self.assertEqual(entries, self.airnow_daily_entries())
         self.assertEqual(self.aqs.requests, [])
         self.assertFalse(any(line.startswith("EPA AQS") for line in result.disclosures))
 
-        result, entries = await self.run_v4(network="aqs")
-        self.assertEqual(result.status, "done", result.reason)
-        self.assertEqual(entries[1], step("sources.monitors.has_last_day", "aqs_check", "skipped"))
-        self.assertEqual(entries[2], step("sources.monitors.find", "find"))
+        # Named, AQS is used even for recent days it lacks, and the check asks AQS nothing.
+        self.files.requests.clear()
+        self.api.requests.clear()
+        self.aqs_has("2026-11-20")
+        result, entries = await self.run_v4(network="aqs", dates={"start": "2026-11-19", "end": "2026-11-25"})
+        self.assert_on_aqs(result, entries)
+        self.assertEqual(await self.check_summary(result), {"named": True})
+        self.assertFalse(any(line.startswith("EPA AQS has no readings") or "AirNow" in line for line in result.disclosures))
         self.assertEqual(await self.products(result), {"EPA AQS"})
 
     async def test_aqs_named_without_its_connector_asks_for_it_before_any_step(self):
@@ -585,7 +650,7 @@ class NetworkRuleRuns(PackRun):
             with self.subTest(view=view):
                 result, entries = await self.run_v4(network="airnow", dates=self.AIRNOW_DATES, view=view)
                 self.assertEqual(result.status, "done", result.reason)
-                self.assertEqual(entries, self.airnow_daily_entries(check=False, view=view))
+                self.assertEqual(entries, self.airnow_daily_entries(view=view))
                 step_id = "airnow_no_exceedances" if view == "exceedances" else "airnow_no_view"
                 self.assertEqual(result.gaps, (Gap(step=step_id, reason=reason),))
                 self.assertEqual(result.charts, ())

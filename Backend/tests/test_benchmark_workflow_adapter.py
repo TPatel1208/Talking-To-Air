@@ -270,7 +270,7 @@ class WorkflowAdapterRunTests(unittest.TestCase):
         self.assertEqual(outcome.stages[0], "workflow.monitor-readings")
         # AQS has the day asked about, so the run stays on AQS and AirNow is never asked.
         self.assertEqual(
-            outcome.tool_calls[:3], ["sources.areas.resolve", "sources.monitors.has_last_day", "sources.monitors.find"],
+            outcome.tool_calls[:3], ["sources.areas.resolve", "sources.monitors.choose_network", "sources.monitors.find"],
         )
         self.assertEqual(outcome.airnow_calls, [])
         self.assertNotIn("sources.monitors.daily_summary", outcome.tool_calls)
@@ -284,10 +284,10 @@ class WorkflowAdapterRunTests(unittest.TestCase):
         outcome = self.results["ground_network_airnow_recent_day"].outcome
 
         self.assertEqual(outcome.tool_calls, [
-            "sources.areas.resolve", "sources.monitors.has_last_day", "sources.airnow.find", "sources.airnow.daily",
+            "sources.areas.resolve", "sources.monitors.choose_network", "sources.airnow.find", "sources.airnow.daily",
             "render.timeseries", "operations.statistic", "operations.statistic",
         ])
-        # AQS was asked only about the last day; AirNow served the site list and that day's daily file.
+        # The one requested day is recent, so AQS was asked about it alone; AirNow served the site list and its daily file.
         self.assertEqual({params.get("bdate") for endpoint, params in outcome.aqs_calls if endpoint.startswith("dailyData")},
                          {AIRNOW_DAY.replace("-", "")})
         self.assertEqual([url.rsplit("/", 1)[-1] for url, _ in outcome.airnow_calls],

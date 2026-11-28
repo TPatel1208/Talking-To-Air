@@ -439,7 +439,7 @@ _certified_ozone_aqs_get = _newark_aqs_get(
 
 # The AirNow wording a recent-day ground case must carry: the network rule's and AirNow's own.
 AIRNOW_DAY = "2026-11-25"
-AIRNOW_FALLBACK = f"EPA AQS had no readings for {AIRNOW_DAY}, so AirNow preliminary data was used for the whole period."
+AIRNOW_FALLBACK = f"EPA AQS has no readings for {AIRNOW_DAY}, so AirNow preliminary data was used for the whole period."
 AIRNOW_PRELIMINARY = (
     "AirNow data are preliminary and may change; they are not for regulatory use. Certified data comes from EPA AQS."
 )

@@ -167,10 +167,10 @@ class CheckTests(unittest.TestCase):
         self.assertFails(AirNowSourceNotUsed(), used, "reportingarea.dat")
 
     def test_disclosed_needs_the_exact_wording(self):
-        outcome = _outcome(disclosures=["EPA AQS had no readings for 2026-11-25, so AirNow was used."])
+        outcome = _outcome(disclosures=["EPA AQS has no readings for 2026-11-25, so AirNow was used."])
 
-        self.assertPasses(Disclosed("EPA AQS had no readings for 2026-11-25, so AirNow was used."), outcome)
-        self.assertFails(Disclosed("EPA AQS had no readings for 2026-11-24, so AirNow was used."), outcome, "never disclosed")
+        self.assertPasses(Disclosed("EPA AQS has no readings for 2026-11-25, so AirNow was used."), outcome)
+        self.assertFails(Disclosed("EPA AQS has no readings for 2026-11-24, so AirNow was used."), outcome, "never disclosed")
 
     def test_findings_from_product_needs_findings_all_from_it(self):
         def outcome(*products):
