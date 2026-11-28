@@ -105,6 +105,17 @@ class AirNowRateLimited(AirNowUnavailable):
         self.retry_after_seconds = retry_after_seconds
 
 
+class AirNowBusy(AirNowUnavailable):
+    """Too many requests on this key are queued at once for the next send
+    slot to be near; nothing was sent. The hourly count is not reached."""
+
+    message = "Too many AirNow requests are waiting on this key at once; try again in a few seconds."
+
+    def __init__(self, *, retry_after_seconds: float) -> None:
+        super().__init__(self.message)
+        self.retry_after_seconds = retry_after_seconds
+
+
 class AirNowRequestFailed(RuntimeError):
     """AirNow refused the request for a reason other than the key."""
 
@@ -255,6 +266,15 @@ def request_params(pollutant: str, bbox: Bbox, start: datetime, end: datetime) -
     }
 
 
+class _SlotRefused(Exception):
+    """No send slot within the wait a caller accepts."""
+
+    def __init__(self, *, window_full: bool, wait_seconds: float) -> None:
+        super().__init__("no send slot")
+        self.window_full = window_full
+        self.wait_seconds = wait_seconds
+
+
 class _SlidingWindowLimiter:
     """Paces requests to at most ``max_requests`` per ``window_seconds``.
     A slot further away than the caller will wait is not claimed."""
@@ -267,9 +287,9 @@ class _SlidingWindowLimiter:
         self._lock = threading.Lock()
         self._reserved: deque[float] = deque()
 
-    def reserve(self, max_wait_seconds: float) -> float | None:
-        """Claim the next send slot and return how long to wait for it, or
-        return None, claiming nothing, when that is over ``max_wait_seconds``."""
+    def reserve(self, max_wait_seconds: float) -> float:
+        """Claim the next send slot and return how long to wait for it. Raises
+        _SlotRefused, claiming nothing, when that is over ``max_wait_seconds``."""
         with self._lock:
             now = _now()
             horizon = now - self._window_seconds
@@ -284,7 +304,7 @@ class _SlidingWindowLimiter:
 
             wait = max(0.0, send_at - now)
             if wait > max_wait_seconds:
-                return None
+                raise _SlotRefused(window_full=len(self._reserved) >= self._max_requests, wait_seconds=wait)
             self._reserved.append(send_at)
             return wait
 
@@ -387,16 +407,18 @@ def scrub(text: str, key: str) -> str:
     return text
 
 
-def _error_message(resp: httpx.Response) -> str:
-    """The message of a ``{"WebServiceError": [{"Message": ...}]}`` body, or the start of the text."""
+def _error_message(resp: httpx.Response, key: str) -> str:
+    """The message of a ``{"WebServiceError": [{"Message": ...}]}`` body, or
+    the start of the text, scrubbed of the key before it is cut."""
+    text = resp.text
     try:
         body = resp.json()
         errors = body.get("WebServiceError") if isinstance(body, dict) else None
         if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-            return str(errors[0].get("Message") or "")
+            text = str(errors[0].get("Message") or "")
     except ValueError:
         pass
-    return resp.text[:300]
+    return scrub(text, key)[:300]
 
 
 async def request(
@@ -407,17 +429,20 @@ async def request(
 
     Raises AirNowKeyRejected on HTTP 401, AirNowServiceRetired on 410,
     AirNowRequestFailed for other refusals, AirNowRateLimited when our own
-    count is at the limit, and AirNowUnavailable when AirNow cannot be reached
+    count is at the hourly limit, AirNowBusy when too many requests are
+    queued at once, and AirNowUnavailable when AirNow cannot be reached
     or its reply cannot be read. No message carries the key.
     """
     limiter = _limiter_for(key)
-    wait_seconds = limiter.reserve(_MAX_PACING_WAIT_SECONDS)
-    if wait_seconds is None:
-        retry_after = limiter.next_slot_in()
+    try:
+        wait_seconds = limiter.reserve(_MAX_PACING_WAIT_SECONDS)
+    except _SlotRefused as refused:
+        if not refused.window_full:
+            raise AirNowBusy(retry_after_seconds=refused.wait_seconds) from None
         raise AirNowRateLimited(
             f"the AirNow request limit for this key ({get_settings().airnow_requests_per_hour} an hour) is reached",
-            retry_after_seconds=retry_after,
-        )
+            retry_after_seconds=limiter.next_slot_in(),
+        ) from None
     if wait_seconds > 0:
         await asyncio.sleep(wait_seconds)
     try:
@@ -429,7 +454,7 @@ async def request(
 
     status = resp.status_code
     if status >= 400:
-        message = scrub(_error_message(resp), key).strip()
+        message = _error_message(resp, key).strip()
         logger.info("airnow_error http=%s message=%r", status, message)
         if status == 401:
             raise AirNowKeyRejected(f"AirNow rejected the API key: {message}" if message else "AirNow rejected the API key")
@@ -443,7 +468,7 @@ async def request(
     except ValueError:
         raise AirNowUnavailable("AirNow sent a reply that is not JSON") from None
     if isinstance(data, dict) and "WebServiceError" in data:
-        message = scrub(_error_message(resp), key)
+        message = _error_message(resp, key)
         raise AirNowRequestFailed(f"AirNow refused the request: {message}", status_code=status)
     logger.debug(
         "airnow_response parameters=%s start=%s end=%s rows=%s",
@@ -464,14 +489,18 @@ async def fetch_hourly(
 ) -> list[HourlyReading]:
     """Hourly readings of ``pollutant`` inside ``bbox`` from ``start`` to ``end``
     (UTC, both hours included), in requests of at most 7 days, each served
-    from the shared cache when it can be. Errors are those of ``request``."""
+    from the shared cache when it can be. Errors are those of ``request``.
+
+    An empty reply is never cached: AirNow answers a key over its limit with
+    no data, and the cache is shared by every key."""
     readings: list[HourlyReading] = []
     for first, last in split_range(start, end):
         params = request_params(pollutant, bbox, first, last)
         piece = _cached(params)
         if piece is None:
             piece = tuple(r for r in parse_rows(await request(params, key, transport=transport)) if r.pollutant == pollutant)
-            _remember(params, last, piece)
+            if piece:
+                _remember(params, last, piece)
         readings.extend(piece)
     return readings
 

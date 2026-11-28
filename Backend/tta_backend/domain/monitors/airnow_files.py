@@ -12,10 +12,11 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -49,6 +50,8 @@ DAILY_STATISTICS: dict[str, str] = {
     "o3": "OZONE-8HR",
     "pm25": "PM2.5-24HR",
     "pm10": "PM10-24HR",
+    # The label's averaging-hours column says 1, but the value is the daily
+    # maximum 8-hour mean truncated to 0.1 ppm, as checked against hourly CO.
     "co": "CO-8HR",
 }
 
@@ -72,6 +75,12 @@ _NOT_PUBLISHED_FOR = timedelta(minutes=15)
 _FORECAST_REFRESH = timedelta(minutes=30)
 _FORECAST_STALE_LIMIT = timedelta(hours=6)
 _PARSED_DAILY_KEPT = 8
+
+# A file with more lines of the wrong column count than this share, and more
+# than one, is refused; fewer are skipped and counted.
+_MAX_MALFORMED_SHARE = 0.01
+# Staging files older than this are left by downloads that never finished.
+_STALE_STAGING_SECONDS = 600
 
 _TIMEOUT_SECONDS = 45
 _DEFAULT_RETRY_DELAYS = (0.5, 1.0)
@@ -226,30 +235,54 @@ def _yes_no(value: str) -> bool | None:
     return {"yes": True, "y": True, "no": False, "n": False}.get(value.lower())
 
 
-def _rows(text: str, columns: int) -> list[tuple[int, list[str]]]:
-    """``(line number, stripped fields)`` for every non-blank line. Raises
-    AirNowFileInvalid on a line with the wrong column count."""
-    out: list[tuple[int, list[str]]] = []
-    for number, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
+RowT = TypeVar("RowT")
+
+
+@dataclass(frozen=True)
+class Parsed(Generic[RowT]):
+    """A file's rows, and how many non-blank lines were not read: lines with
+    the wrong column count, and rows without a value they need."""
+
+    rows: list[RowT]
+    skipped: int
+
+
+def _lines(text: str) -> list[str]:
+    """Non-blank lines, split on newlines only: other separators such as
+    U+0085 can appear inside a field."""
+    return [line.removesuffix("\r") for line in text.split("\n") if line.strip()]
+
+
+def _fields(lines: list[str], columns: int) -> tuple[list[list[str]], int]:
+    """Stripped fields of the lines with ``columns`` columns, and how many
+    lines had another count. Raises AirNowFileInvalid when those are more than
+    one and more than a small share of the lines."""
+    good: list[list[str]] = []
+    malformed = 0
+    for line in lines:
         fields = [field.strip() for field in line.split("|")]
-        if len(fields) != columns:
-            raise AirNowFileInvalid(f"line {number} has {len(fields)} columns, expected {columns}")
-        out.append((number, fields))
-    return out
+        if len(fields) == columns:
+            good.append(fields)
+        else:
+            malformed += 1
+    if malformed > max(1, int(len(lines) * _MAX_MALFORMED_SHARE)):
+        raise AirNowFileInvalid(f"{malformed} of {len(lines)} lines do not have {columns} columns")
+    return good, malformed
 
 
-def parse_site_list(text: str) -> list[SiteRow]:
-    """Rows of the site list. Raises AirNowFileInvalid when the header or a
-    column count is wrong. Rows without coordinates are skipped."""
-    lines = _rows(text, len(SITE_LIST_HEADER))
-    if not lines or tuple(lines[0][1]) != SITE_LIST_HEADER:
+def parse_site_list(text: str) -> Parsed[SiteRow]:
+    """Rows of the site list. Raises AirNowFileInvalid when the header is
+    wrong or too many lines have the wrong column count. Rows without
+    coordinates are skipped."""
+    lines = _lines(text)
+    if not lines or tuple(field.strip() for field in lines[0].split("|")) != SITE_LIST_HEADER:
         raise AirNowFileInvalid("the site list header is not the expected one")
+    fields, skipped = _fields(lines[1:], len(SITE_LIST_HEADER))
     rows: list[SiteRow] = []
-    for _number, f in lines[1:]:
+    for f in fields:
         lat, lon = _float(f[11]), _float(f[12])
         if lat is None or lon is None:
+            skipped += 1
             continue
         rows.append(SiteRow(
             station_id=f[0], aqsid=f[1], full_aqsid=f[2], site_id=site_id(f[2], f[1]),
@@ -258,42 +291,49 @@ def parse_site_list(text: str) -> list[SiteRow]:
             lat=lat, lon=lon, elevation=_float(f[13]), gmt_offset=_float(f[14]), country=f[15],
             cbsa_id=f[16], cbsa_name=f[17], state_code=f[18], state=f[19], county_code=f[20], county=f[21],
         ))
-    return rows
+    return Parsed(rows, skipped)
 
 
-def parse_daily(text: str) -> list[DailyRow]:
+def parse_daily(text: str) -> Parsed[DailyRow]:
     """Rows of one day's ``daily_data_v2.dat``, which has no header. Raises
-    AirNowFileInvalid on a wrong column count. Rows without a readable date or
-    coordinates are skipped. The tenth column's meaning is unknown and it is not read."""
+    AirNowFileInvalid when too many lines have the wrong column count. Rows
+    without a readable date or coordinates are skipped. The tenth column's
+    meaning is unknown and it is not read."""
+    fields, skipped = _fields(_lines(text), DAILY_COLUMNS)
     rows: list[DailyRow] = []
-    for _number, f in _rows(text, DAILY_COLUMNS):
+    for f in fields:
         lat, lon = _float(f[10]), _float(f[11])
         try:
             day = _date(f[0])
         except ValueError:
+            skipped += 1
             continue
         if lat is None or lon is None:
+            skipped += 1
             continue
         rows.append(DailyRow(
             day=day, aqsid=f[1], site_id=site_id(f[12], f[1]), name=f[2], parameter=f[3],
             pollutant=pollutant_for(f[3]), unit=f[4], value=_float(f[5]), averaging_hours=_int(f[6]),
             agency=f[7], aqi=_int(f[8]), lat=lat, lon=lon, full_aqsid=f[12],
         ))
-    return rows
+    return Parsed(rows, skipped)
 
 
-def parse_reporting_areas(text: str) -> list[ReportingAreaRow]:
+def parse_reporting_areas(text: str) -> Parsed[ReportingAreaRow]:
     """Rows of ``reportingarea.dat``, which has no header. Raises
-    AirNowFileInvalid on a wrong column count. Rows without readable dates,
-    offset or coordinates are skipped."""
+    AirNowFileInvalid when too many lines have the wrong column count. Rows
+    without readable dates, offset or coordinates are skipped."""
+    fields, skipped = _fields(_lines(text), REPORTING_AREA_COLUMNS)
     rows: list[ReportingAreaRow] = []
-    for _number, f in _rows(text, REPORTING_AREA_COLUMNS):
+    for f in fields:
         lat, lon, offset = _float(f[9]), _float(f[10]), _int(f[4])
         try:
             issue_date, valid_date = _date(f[0]), _date(f[1])
         except ValueError:
+            skipped += 1
             continue
         if lat is None or lon is None or offset is None:
+            skipped += 1
             continue
         rows.append(ReportingAreaRow(
             issue_date=issue_date, valid_date=valid_date, valid_time=f[2] or None, time_zone=f[3],
@@ -301,21 +341,28 @@ def parse_reporting_areas(text: str) -> list[ReportingAreaRow]:
             state=f[8], lat=lat, lon=lon, parameter=f[11], pollutant=pollutant_for(f[11]),
             aqi=_int(f[12]), category=f[13], action_day=_yes_no(f[14]), discussion=f[15], agency=f[16],
         ))
-    return rows
+    return Parsed(rows, skipped)
 
 
-def _decode(content: bytes) -> str:
+def decode(content: bytes) -> str:
+    """The file as text: UTF-8, with any line that is not valid UTF-8 read as
+    Latin-1, so one odd line does not change how the others read."""
     try:
         return content.decode("utf-8")
     except UnicodeDecodeError:
-        return content.decode("latin-1")
+        pass
+    lines = []
+    for raw in content.split(b"\n"):
+        try:
+            lines.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(raw.decode("latin-1"))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
 # Store
 # ---------------------------------------------------------------------------
-
-RowT = TypeVar("RowT")
 
 
 @dataclass(frozen=True)
@@ -359,19 +406,21 @@ class Provenance:
 @dataclass(frozen=True)
 class FileResult(Generic[RowT]):
     """Parsed rows of one file. ``stale`` is set when a refresh failed and a
-    kept copy was used; ``stale_age`` is then the time since AirNow last confirmed it."""
+    kept copy was used; ``stale_age`` is then the time since AirNow last
+    confirmed it. ``skipped_rows`` counts lines that could not be read."""
 
     rows: tuple[RowT, ...]
     provenance: Provenance
     stale: bool = False
     stale_age: timedelta | None = None
+    skipped_rows: int = 0
 
 
 @dataclass(frozen=True)
 class _FileSpec:
     relpath: str
     url: str
-    parse: Callable[[str], Sequence[Any]]
+    parse: Callable[[str], Parsed[Any]]
 
 
 class _RefreshFailed(Exception):
@@ -387,10 +436,21 @@ class _NotFound(_RefreshFailed):
     pass
 
 
+class _CopyGone(Exception):
+    """The kept copy was removed, or no longer matches its record, after it was found."""
+
+
+@dataclass(frozen=True)
+class _Rows:
+    sha256: str
+    rows: tuple[Any, ...]
+    skipped: int
+
+
 @dataclass(frozen=True)
 class _Fetched:
     provenance: Provenance
-    rows: tuple[Any, ...]
+    rows: _Rows
     # Kept files removed to make room, whose parsed rows are then forgotten.
     removed: tuple[str, ...] = ()
 
@@ -407,6 +467,11 @@ def _daily_spec(day: date) -> _FileSpec:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse(spec: _FileSpec, content: bytes) -> _Rows:
+    parsed = spec.parse(decode(content))
+    return _Rows(hashlib.sha256(content).hexdigest(), tuple(parsed.rows), parsed.skipped)
 
 
 class AirNowFileStore:
@@ -431,13 +496,14 @@ class AirNowFileStore:
         self._clock = clock
         self._retry_delays = tuple(retry_delays)
         self._locks: dict[str, asyncio.Lock] = {}
-        # relpath -> (sha256, rows) for the site list and the forecasts.
-        self._parsed: dict[str, tuple[str, tuple[Any, ...]]] = {}
-        self._parsed_daily: OrderedDict[str, tuple[str, tuple[Any, ...]]] = OrderedDict()
+        # Parsed rows by relpath, for the site list and the forecasts.
+        self._parsed: dict[str, _Rows] = {}
+        self._parsed_daily: OrderedDict[str, _Rows] = OrderedDict()
         self._not_published_until: dict[date, datetime] = {}
         self._layout_ready = False
-        # Serializes writes and eviction, which run in worker threads.
-        self._disk_lock = threading.Lock()
+        # Held by every write to the store and by eviction, which run in
+        # worker threads, and by the first-use clearing of staging.
+        self._disk_lock = threading.RLock()
 
     # -- public -------------------------------------------------------------
 
@@ -449,14 +515,18 @@ class AirNowFileStore:
             now = self._now()
             record = self._copy(spec)
             if record is not None and record.checked_at.date() >= now.date():
-                return await self._serve(spec, record)
+                served = await self._serve(spec, record)
+                if served is not None:
+                    return served
+                record = None
             try:
                 return await self._refresh(spec, record, now)
             except _RefreshFailed as exc:
-                if record is None:
+                stale = None if record is None else await self._serve(spec, record, stale_since=now)
+                if stale is None:
                     raise AirNowFileUnavailable(f"the AirNow site list could not be fetched: {exc.reason}") from None
                 logger.warning("airnow_site_list_stale reason=%s", exc.reason)
-                return await self._serve(spec, record, stale_since=now)
+                return stale
 
     async def daily(self, day: date) -> FileResult[DailyRow]:
         """One day's daily values. A copy checked two or more days after its
@@ -470,7 +540,10 @@ class AirNowFileStore:
             now = self._now()
             record = self._copy(spec)
             if record is not None and (self._is_final(day, record) or now - record.checked_at < _DAILY_RECHECK):
-                return await self._serve(spec, record)
+                served = await self._serve(spec, record)
+                if served is not None:
+                    return served
+                record = None
             until = self._not_published_until.get(day)
             if record is None and until is not None and now < until:
                 raise AirNowDailyNotPublished(day)
@@ -496,14 +569,20 @@ class AirNowFileStore:
             now = self._now()
             record = self._copy(spec)
             if record is not None and now - record.checked_at < _FORECAST_REFRESH:
-                return await self._serve(spec, record)
+                served = await self._serve(spec, record)
+                if served is not None:
+                    return served
+                record = None
             try:
                 return await self._refresh(spec, record, now)
             except _RefreshFailed as exc:
+                stale = None
                 if record is not None and now - record.checked_at < _FORECAST_STALE_LIMIT:
-                    logger.warning("airnow_forecasts_stale reason=%s", exc.reason)
-                    return await self._serve(spec, record, stale_since=now)
-                raise AirNowFileUnavailable(f"AirNow forecasts could not be fetched: {exc.reason}") from None
+                    stale = await self._serve(spec, record, stale_since=now)
+                if stale is None:
+                    raise AirNowFileUnavailable(f"AirNow forecasts could not be fetched: {exc.reason}") from None
+                logger.warning("airnow_forecasts_stale reason=%s", exc.reason)
+                return stale
 
     def store_size_bytes(self) -> int:
         """Bytes of every kept file and record, staging excluded."""
@@ -545,36 +624,50 @@ class AirNowFileStore:
             return None
         return record
 
-    async def _serve(self, spec: _FileSpec, record: Provenance, *, stale_since: datetime | None = None) -> FileResult[Any]:
-        rows = await self._kept_rows(spec, record)
+    async def _serve(self, spec: _FileSpec, record: Provenance, *, stale_since: datetime | None = None) -> FileResult[Any] | None:
+        """The kept copy's rows, or None when the copy is gone or broken, so
+        the caller fetches it again."""
+        try:
+            rows = await self._kept_rows(spec, record)
+        except _CopyGone:
+            return None
         try:
             stamp_access(str(self._path(spec.relpath)))
         except OSError:
             pass
         if stale_since is None:
-            return FileResult(rows=rows, provenance=record)
-        return FileResult(rows=rows, provenance=record, stale=True, stale_age=stale_since - record.checked_at)
+            return FileResult(rows=rows.rows, provenance=record, skipped_rows=rows.skipped)
+        return FileResult(
+            rows=rows.rows, provenance=record, stale=True, stale_age=stale_since - record.checked_at,
+            skipped_rows=rows.skipped,
+        )
 
-    async def _kept_rows(self, spec: _FileSpec, record: Provenance) -> tuple[Any, ...]:
+    async def _kept_rows(self, spec: _FileSpec, record: Provenance) -> _Rows:
+        """Raises _CopyGone when the file was removed after it was found, as
+        by another request's eviction, or no longer matches its record."""
         cached = self._remembered(spec.relpath)
-        if cached is not None and cached[0] == record.sha256:
-            return cached[1]
+        if cached is not None and cached.sha256 == record.sha256:
+            return cached
         try:
             rows = await asyncio.to_thread(self._read_and_parse, spec, record)
+        except FileNotFoundError:
+            self._forget(spec.relpath)
+            raise _CopyGone() from None
         except (OSError, AirNowFileInvalid) as exc:
             logger.warning("airnow_copy_unreadable file=%s error=%s", spec.relpath, exc)
-            self._remove_copy(spec.relpath)
-            raise AirNowFileUnavailable(f"the kept copy of {spec.url} could not be read") from None
-        self._remember(spec.relpath, record.sha256, rows)
+            await asyncio.to_thread(self._remove_copy_files, spec.relpath)
+            self._forget(spec.relpath)
+            raise _CopyGone() from None
+        self._remember(spec.relpath, rows)
         return rows
 
-    def _read_and_parse(self, spec: _FileSpec, record: Provenance) -> tuple[Any, ...]:
+    def _read_and_parse(self, spec: _FileSpec, record: Provenance) -> _Rows:
         content = self._path(spec.relpath).read_bytes()
         if hashlib.sha256(content).hexdigest() != record.sha256:
             raise AirNowFileInvalid("the kept copy does not match its recorded SHA-256")
-        return tuple(spec.parse(_decode(content)))
+        return _parse(spec, content)
 
-    def _remembered(self, relpath: str) -> tuple[str, tuple[Any, ...]] | None:
+    def _remembered(self, relpath: str) -> _Rows | None:
         if relpath.startswith("daily/"):
             entry = self._parsed_daily.get(relpath)
             if entry is not None:
@@ -582,33 +675,42 @@ class AirNowFileStore:
             return entry
         return self._parsed.get(relpath)
 
-    def _remember(self, relpath: str, sha256: str, rows: tuple[Any, ...]) -> None:
+    def _remember(self, relpath: str, rows: _Rows) -> None:
         if relpath.startswith("daily/"):
-            self._parsed_daily[relpath] = (sha256, rows)
+            self._parsed_daily[relpath] = rows
             self._parsed_daily.move_to_end(relpath)
             while len(self._parsed_daily) > _PARSED_DAILY_KEPT:
                 self._parsed_daily.popitem(last=False)
         else:
-            self._parsed[relpath] = (sha256, rows)
+            self._parsed[relpath] = rows
 
     def _forget(self, relpath: str) -> None:
         self._parsed.pop(relpath, None)
         self._parsed_daily.pop(relpath, None)
 
-    def _remove_copy(self, relpath: str) -> None:
-        self._remove_files(relpath)
-        self._forget(relpath)
+    def _remove_copy_files(self, relpath: str) -> None:
+        with self._disk_lock:
+            self._remove_files(relpath)
 
-    def _remove_files(self, relpath: str) -> None:
-        """Delete a kept file and its record. Safe off the event loop: it
-        leaves the parsed caches alone."""
-        for path in (self._path(relpath), self._record_path(relpath)):
+    def _remove_files(self, relpath: str) -> int | None:
+        """Delete a kept file, then its record. Returns the bytes freed, or
+        None when the file could not be deleted, as when it is open on
+        Windows; its record is then kept. Leaves the parsed caches alone, so
+        it is safe off the event loop."""
+        freed = 0
+        for index, path in enumerate((self._path(relpath), self._record_path(relpath))):
             try:
+                size = path.stat().st_size
                 path.unlink()
             except FileNotFoundError:
-                pass
+                continue
             except OSError:
                 logger.warning("airnow_remove_failed file=%s", path, exc_info=True)
+                if index == 0:
+                    return None
+                continue
+            freed += size
+        return freed
 
     # -- downloading ------------------------------------------------------------
 
@@ -627,17 +729,18 @@ class AirNowFileStore:
                 await asyncio.sleep(delays[attempt])
         if outcome is _NOT_MODIFIED:
             assert record is not None
-            checked = Provenance(
-                source_url=record.source_url, fetched_at=record.fetched_at, checked_at=now,
-                last_modified=record.last_modified, size=record.size, sha256=record.sha256,
-            )
-            await asyncio.to_thread(self._write_record, spec.relpath, checked)
-            return await self._serve(spec, checked)
+            checked = replace(record, checked_at=now)
+            served = await self._serve(spec, checked)
+            if served is None:
+                # The copy AirNow confirmed is gone; fetch the whole file.
+                return await self._refresh(spec, None, now)
+            await asyncio.to_thread(self._write_record_locked, spec.relpath, checked)
+            return served
         assert isinstance(outcome, _Fetched)
         for relpath in outcome.removed:
             self._forget(relpath)
-        self._remember(spec.relpath, outcome.provenance.sha256, outcome.rows)
-        return FileResult(rows=outcome.rows, provenance=outcome.provenance)
+        self._remember(spec.relpath, outcome.rows)
+        return FileResult(rows=outcome.rows.rows, provenance=outcome.provenance, skipped_rows=outcome.rows.skipped)
 
     async def _download(self, spec: _FileSpec, record: Provenance | None, now: datetime) -> object:
         headers = {}
@@ -680,29 +783,30 @@ class AirNowFileStore:
             raise _RefreshFailed(f"the downloaded file could not be stored ({type(exc).__name__})") from None
 
     def _install(self, spec: _FileSpec, content: bytes, last_modified: str | None, now: datetime) -> _Fetched:
-        """Validate a download in staging, then move it over the kept copy.
+        """Validate a download, then move it over the kept copy from staging.
         The old copy stays in place unless the new one is complete and valid."""
         if not content:
             raise AirNowFileInvalid("the file is empty")
-        rows = tuple(spec.parse(_decode(content)))
-        if not rows:
+        rows = _parse(spec, content)
+        if not rows.rows:
             raise AirNowFileInvalid("the file has no rows")
+        if rows.skipped:
+            logger.warning("airnow_file_rows_skipped file=%s skipped=%s", spec.relpath, rows.skipped)
         record = Provenance(
             source_url=spec.url, fetched_at=now, checked_at=now, last_modified=last_modified,
-            size=len(content), sha256=hashlib.sha256(content).hexdigest(),
+            size=len(content), sha256=rows.sha256,
         )
         with self._disk_lock:
             return self._write_copy(spec, content, record, rows)
 
-    def _write_copy(self, spec: _FileSpec, content: bytes, record: Provenance, rows: tuple[Any, ...]) -> _Fetched:
+    def _write_copy(self, spec: _FileSpec, content: bytes, record: Provenance, rows: _Rows) -> _Fetched:
         self._ensure_layout()
         incoming = len(content) + len(json.dumps(record.to_json(), indent=1))
         fits, evicted = self._make_room(spec.relpath, incoming)
         if not fits:
-            # Served from this download alone; the store keeps nothing for it.
+            # Served from this download alone; the old copy, if any, stays.
             logger.warning("airnow_store_full file=%s bytes=%s cap=%s", spec.relpath, incoming, self._max_bytes)
-            self._remove_files(spec.relpath)
-            return _Fetched(provenance=record, rows=rows, removed=(*evicted, spec.relpath))
+            return _Fetched(provenance=record, rows=rows, removed=evicted)
         path = self._path(spec.relpath)
         path.parent.mkdir(parents=True, exist_ok=True)
         staging = self._staging_path(path.name)
@@ -711,17 +815,25 @@ class AirNowFileStore:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
-            # The record goes first: a copy whose record does not match its
-            # size is not used, so a crash between the two leaves no false copy.
-            self._write_record(spec.relpath, record)
             os.replace(staging, path)
         except BaseException:
             _unlink_quietly(staging)
             raise
+        try:
+            self._write_record(spec.relpath, record)
+        except BaseException:
+            # The old record does not describe the new file: keep neither.
+            self._remove_files(spec.relpath)
+            raise
         stamp_access(str(path))
         return _Fetched(provenance=record, rows=rows, removed=evicted)
 
+    def _write_record_locked(self, relpath: str, record: Provenance) -> None:
+        with self._disk_lock:
+            self._write_record(relpath, record)
+
     def _write_record(self, relpath: str, record: Provenance) -> None:
+        """Called with the disk lock held."""
         target = self._record_path(relpath)
         target.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_layout()
@@ -738,15 +850,20 @@ class AirNowFileStore:
 
     def _ensure_layout(self) -> None:
         """Create the store's directories; on first use, clear staging files
-        left by downloads that never finished."""
+        old enough to be left by downloads that never finished. Called with
+        the disk lock held, so no write of this store is mid-staging."""
         staging = self._root / _STAGING_DIR
         staging.mkdir(parents=True, exist_ok=True)
         if self._layout_ready:
             return
         self._layout_ready = True
+        cutoff = time.time() - _STALE_STAGING_SECONDS
         for entry in staging.iterdir():
-            if entry.is_file():
-                _unlink_quietly(entry)
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                continue
 
     # -- size cap -----------------------------------------------------------------
 
@@ -768,31 +885,38 @@ class AirNowFileStore:
     def _make_room(self, relpath: str, incoming: int) -> tuple[bool, tuple[str, ...]]:
         """Evict the least recently read daily files until ``incoming`` bytes
         fit under the cap beside everything else. The file being replaced is
-        not counted and not evicted. Returns whether it fits, and what was evicted."""
+        not counted and not evicted. Nothing is evicted when even evicting
+        every daily file would not make room. Returns whether it fits, and
+        what was evicted; a file that could not be deleted is not counted."""
         replacing = {self._path(relpath), self._record_path(relpath)}
-        total = sum(size for path, size in self._kept_files() if path not in replacing)
+        kept = self._kept_files()
+        total = sum(size for path, size in kept if path not in replacing)
         if total + incoming <= self._max_bytes:
             return True, ()
         daily_root = self._root / "daily"
+        sizes = dict(kept)
         candidates: list[tuple[int, str, int]] = []
-        for path, size in self._kept_files():
+        for path, size in kept:
             if path.suffix != ".dat" or daily_root not in path.parents or path in replacing:
                 continue
-            record_path = path.with_name(path.name + _RECORD_SUFFIX)
             try:
                 accessed = path.stat().st_mtime_ns
-                size += record_path.stat().st_size if record_path.exists() else 0
             except OSError:
                 continue
+            size += sizes.get(path.with_name(path.name + _RECORD_SUFFIX), 0)
             candidates.append((accessed, path.relative_to(self._root).as_posix(), size))
+        if total - sum(size for _a, _v, size in candidates) + incoming > self._max_bytes:
+            return False, ()
         evicted: list[str] = []
-        for _accessed, victim, size in sorted(candidates):
+        for _accessed, victim, _size in sorted(candidates):
             if total + incoming <= self._max_bytes:
                 break
-            self._remove_files(victim)
+            freed = self._remove_files(victim)
+            if freed is None:
+                continue
             evicted.append(victim)
-            total -= size
-            logger.info("airnow_daily_evicted file=%s bytes=%s", victim, size)
+            total -= freed
+            logger.info("airnow_daily_evicted file=%s bytes=%s", victim, freed)
         return total + incoming <= self._max_bytes, tuple(evicted)
 
 

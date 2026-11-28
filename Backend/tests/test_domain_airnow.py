@@ -196,9 +196,21 @@ class FetchHourlyTests(_Reset):
         self.assertEqual(first, again)
         self.assertFalse(any(KEY in repr(key) for key in airnow._response_cache))
 
+    async def test_an_empty_reply_is_never_cached(self):
+        # AirNow answers a key over its limit with no data; another key must still ask.
+        fake = FakeAirNow([])
+        args = ("o3", NYC, _utc(2026, 11, 25, 15), _utc(2026, 11, 25, 17))
+
+        await airnow.fetch_hourly(KEY, *args, transport=fake.transport)
+        await airnow.fetch_hourly("another-key", *args, transport=fake.transport)
+
+        self.assertEqual(len(fake.requests), 2)
+        self.assertEqual(fake.requests[1].url.params["API_KEY"], "another-key")
+        self.assertEqual(airnow._response_cache, {})
+
     async def _expires_after(self, end):
         clock = [1000.0]
-        fake = FakeAirNow([])
+        fake = FakeAirNow(HOURLY)
         with patch.object(airnow, "_now", lambda: clock[0]):
             await airnow.fetch_hourly(KEY, "o3", NYC, end - timedelta(hours=1), end, transport=fake.transport)
             for elapsed in (3599, 3601, 7 * 86400 - 1, 7 * 86400 + 1):
@@ -279,6 +291,12 @@ class ErrorTests(_Reset):
                 self.assertIsNone(caught.exception.__cause__)
                 self.assertIn("REDACTED", text)
 
+    async def test_a_key_straddling_the_message_cut_is_scrubbed(self):
+        for cut_at in range(290, 301):
+            with self.subTest(cut_at=cut_at), self.assertRaises(airnow.AirNowUnavailable) as caught:
+                await self._request(FakeAirNow(status=500, body="x" * cut_at + KEY))
+            self.assertNotIn("s3cr3", str(caught.exception))
+
     def test_scrub_removes_plain_and_url_encoded_keys(self):
         self.assertEqual(airnow.scrub(f"a {KEY} b s3cr3t-AirNow%2Bkey%2F1 c", KEY), "a REDACTED b REDACTED c")
 
@@ -325,6 +343,22 @@ class LimiterTests(_Reset):
         waits = [call.args[0] for call in self.sleep.await_args_list]
         self.assertEqual(len(waits), 2)
         self.assertTrue(all(wait > 0 for wait in waits))
+
+    async def test_too_many_requests_at_once_have_their_own_wording(self):
+        fake = FakeAirNow([])
+        with patch.object(airnow, "get_settings", lambda: SimpleNamespace(airnow_requests_per_hour=200)):
+            # 0.5 s apart, the eleventh queued request waits 5 s; the twelfth would wait 5.5 s.
+            for hour in range(11):
+                await self._hour("busy-key", fake, hour)
+            with self.assertRaises(airnow.AirNowBusy) as caught:
+                await self._hour("busy-key", fake, 11)
+
+        self.assertEqual(len(fake.requests), 11)
+        self.assertNotIsInstance(caught.exception, airnow.AirNowRateLimited)
+        self.assertIsInstance(caught.exception, airnow.AirNowUnavailable)
+        self.assertEqual(str(caught.exception), airnow.AirNowBusy.message)
+        self.assertNotIn("hour", str(caught.exception))
+        self.assertAlmostEqual(caught.exception.retry_after_seconds, 5.5)
 
     def test_the_limiter_map_holds_no_key(self):
         airnow._limiter_for(KEY)

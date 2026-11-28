@@ -5,7 +5,9 @@ import collections
 import hashlib
 import json
 import math
+import os
 import tempfile
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -101,7 +103,9 @@ class _StoreTest(unittest.IsolatedAsyncioTestCase):
 
 class SiteListParserTests(unittest.TestCase):
     def setUp(self):
-        self.rows = airnow_files.parse_site_list(SITES.decode())
+        parsed = airnow_files.parse_site_list(SITES.decode())
+        self.rows = parsed.rows
+        self.assertEqual(parsed.skipped, 0)
 
     def test_every_station_and_parameter_is_read(self):
         self.assertEqual(len(self.rows), 97)
@@ -132,19 +136,39 @@ class SiteListParserTests(unittest.TestCase):
         canadian = [r for r in self.rows if r.country == "CA"]
         self.assertEqual({r.site_id for r in canadian}, {"000010102"})
 
-    def test_a_wrong_header_or_column_count_is_refused(self):
-        text = SITES.decode()
+    def test_a_wrong_header_is_refused(self):
         with self.assertRaises(AirNowFileInvalid):
-            airnow_files.parse_site_list(text.replace("StationID", "Station", 1))
-        with self.assertRaises(AirNowFileInvalid):
-            airnow_files.parse_site_list(text + "\r\n1|2|3\r\n")
+            airnow_files.parse_site_list(SITES.decode().replace("StationID", "Station", 1))
         with self.assertRaises(AirNowFileInvalid):
             airnow_files.parse_site_list("")
+
+    def test_a_row_with_a_pipe_in_its_name_is_skipped_and_counted(self):
+        parsed = airnow_files.parse_site_list(SITES.decode().replace("|Leonia|", "|Leonia|Park|"))
+        self.assertEqual((len(parsed.rows), parsed.skipped), (96, 1))
+        self.assertNotIn("Leonia", {r.name for r in parsed.rows})
+
+    def test_more_than_a_small_share_of_bad_rows_is_refused(self):
+        with self.assertRaises(AirNowFileInvalid):
+            airnow_files.parse_site_list(SITES.decode().replace("|Fort Lee|", "|Fort|Lee|"))
+
+    def test_lines_split_on_newlines_only(self):
+        text = SITES.decode().replace("|Leonia|", "|Leo\u0085ni\u2028a|")
+        rows = airnow_files.parse_site_list(text).rows
+        self.assertEqual(len(rows), 97)
+        self.assertIn("Leo\u0085ni\u2028a", {r.name for r in rows})
+
+    def test_a_line_that_is_not_utf8_is_read_as_latin1_alone(self):
+        content = SITES.replace(b"|Leonia|", b"|L\xe9o\x85nia|").replace(b"|Bayonne|", "|Bayonn\u00e9|".encode())
+        rows = airnow_files.parse_site_list(airnow_files.decode(content)).rows
+        names = {r.name for r in rows}
+        self.assertEqual(len(rows), 97)
+        self.assertIn("L\u00e9o\u0085nia", names)
+        self.assertIn("Bayonn\u00e9", names)
 
 
 class DailyParserTests(unittest.TestCase):
     def setUp(self):
-        self.rows = airnow_files.parse_daily(DAILY.decode())
+        self.rows = airnow_files.parse_daily(DAILY.decode()).rows
 
     def test_every_row_is_read_for_its_day(self):
         self.assertEqual(len(self.rows), 33)
@@ -194,14 +218,16 @@ class DailyParserTests(unittest.TestCase):
         self.assertEqual((newark.lat, newark.lon), (40.72736, -74.17447))
         self.assertEqual(newark.agency, "New Jersey Dept. of Environmental Protection")
 
-    def test_a_wrong_column_count_is_refused(self):
+    def test_one_short_row_is_skipped_and_two_refuse_the_file(self):
+        parsed = airnow_files.parse_daily(DAILY.decode() + "\r\n11/25/26|1|2\r\n")
+        self.assertEqual((len(parsed.rows), parsed.skipped), (33, 1))
         with self.assertRaises(AirNowFileInvalid):
-            airnow_files.parse_daily(DAILY.decode() + "\r\n11/25/26|1|2\r\n")
+            airnow_files.parse_daily(DAILY.decode() + "\r\n11/25/26|1|2\r\n11/25/26|3\r\n")
 
 
 class ReportingAreaParserTests(unittest.TestCase):
     def setUp(self):
-        self.rows = airnow_files.parse_reporting_areas(REPORTING.decode())
+        self.rows = airnow_files.parse_reporting_areas(REPORTING.decode()).rows
 
     def test_every_row_is_read_with_its_record_type(self):
         self.assertEqual(len(self.rows), 18)
@@ -222,7 +248,7 @@ class ReportingAreaParserTests(unittest.TestCase):
         self.assertEqual(observed.valid_time, "0:00")
         line = REPORTING.decode().splitlines()[0].split("|")
         line[12] = ""
-        self.assertIsNone(airnow_files.parse_reporting_areas("|".join(line))[0].aqi)
+        self.assertIsNone(airnow_files.parse_reporting_areas("|".join(line)).rows[0].aqi)
 
     def test_a_wrong_column_count_is_refused(self):
         with self.assertRaises(AirNowFileInvalid):
@@ -290,7 +316,7 @@ class DownloadTests(_StoreTest):
         bad_bodies = [
             b"<html>maintenance</html>",
             SITES.replace(b"StationID", b"Station", 1),
-            SITES[: len(SITES) // 2] + b"|cut",
+            SITES.replace(b"|Active|", b"|Active||"),
             b"",
         ]
         for body in bad_bodies:
@@ -339,21 +365,54 @@ class DownloadTests(_StoreTest):
         path = self.root / "sites/Monitoring_Site_Locations_V2.dat"
         path.write_bytes(SITES.replace(b"Leonia", b"Lenoia"))
 
-        with self.assertRaises(AirNowFileUnavailable):
-            await self.make_store().site_list()
         result = await self.make_store().site_list()
 
         self.assertEqual(len(self.fake.requests), 2)
         self.assertEqual(path.read_bytes(), SITES)
         self.assertEqual(len(result.rows), 97)
 
-    async def test_staging_files_left_by_an_unfinished_download_are_cleared(self):
-        (self.root / "staging").mkdir(parents=True)
-        (self.root / "staging" / "leftover-daily.dat").write_bytes(b"partial")
+    async def test_old_staging_files_left_by_an_unfinished_download_are_cleared(self):
+        staging = self.root / "staging"
+        staging.mkdir(parents=True)
+        (staging / "leftover-daily.dat").write_bytes(b"partial")
+        hour_ago = time.time() - 3600
+        os.utime(staging / "leftover-daily.dat", (hour_ago, hour_ago))
+        (staging / "in-progress-elsewhere.dat").write_bytes(b"partial")
         self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
 
         await self.store.site_list()
 
+        self.assertEqual([p.name for p in staging.iterdir()], ["in-progress-elsewhere.dat"])
+
+    async def test_a_skipped_row_is_reported_with_the_result(self):
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES.replace(b"|Leonia|", b"|Leonia|Park|"))
+
+        fetched = await self.store.site_list()
+        restarted = await self.make_store().site_list()
+
+        self.assertEqual((len(fetched.rows), fetched.skipped_rows), (96, 1))
+        self.assertEqual((len(restarted.rows), restarted.skipped_rows), (96, 1))
+
+    async def test_a_failed_replace_leaves_the_old_copy_and_its_record(self):
+        relpath = "sites/Monitoring_Site_Locations_V2.dat"
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+        await self.store.site_list()
+        record_before = self.record(relpath)
+        self.fake.serve(airnow_files.SITE_LIST_URL, b"\r\n".join(SITES.splitlines()[:5]), NEWER)
+        self.clock.advance(days=1)
+        real_replace = os.replace
+
+        def failing_replace(src, dst):
+            if str(dst).endswith(".dat"):
+                raise PermissionError("file in use")
+            real_replace(src, dst)
+
+        with patch.object(airnow_files.os, "replace", failing_replace):
+            result = await self.store.site_list()
+
+        self.assertTrue(result.stale)
+        self.assertEqual(self.record(relpath), record_before)
+        self.assertEqual((self.root / relpath).read_bytes(), SITES)
         self.assertEqual(list((self.root / "staging").iterdir()), [])
 
 
@@ -540,6 +599,74 @@ class EvictionTests(_StoreTest):
 
         self.assertEqual(len(result.rows), 33)
         self.assertFalse((self.root / "daily/2026/20261101.dat").exists())
+
+    async def test_a_file_that_cannot_fit_evicts_nothing_and_keeps_its_old_copy(self):
+        entry = await self._entry_bytes()
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+        await self.store.site_list()
+        site_bytes = self.store.store_size_bytes()
+        store = self.make_store(max_bytes=site_bytes + 2 * entry + 100)
+        for n in (1, 2):
+            self.fake.serve(airnow_files.daily_url(date(2026, 11, n)), DAILY)
+            await store.daily(date(2026, 11, n))
+        doubled = SITES + b"\r\n" + b"\r\n".join(SITES.splitlines()[1:])
+        self.fake.serve(airnow_files.SITE_LIST_URL, doubled, NEWER)
+        self.clock.advance(days=1)
+
+        result = await store.site_list()
+
+        self.assertEqual(len(result.rows), 194)
+        self.assertEqual(result.provenance.last_modified, NEWER)
+        self.assertEqual((self.root / "sites/Monitoring_Site_Locations_V2.dat").read_bytes(), SITES)
+        self.assertEqual(sorted(p.name for p in (self.root / "daily/2026").glob("*.dat")), ["20261101.dat", "20261102.dat"])
+
+    async def test_a_daily_file_that_cannot_be_deleted_is_not_counted_as_evicted(self):
+        entry = await self._entry_bytes()
+        store = self.make_store(max_bytes=3 * entry + entry // 2)
+        days = [date(2026, 11, n) for n in (1, 2, 3, 4)]
+        for day in days:
+            self.fake.serve(airnow_files.daily_url(day), DAILY)
+        for day in days[:3]:
+            await store.daily(day)
+        held_open = self.root / "daily/2026/20261101.dat"
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == held_open:
+                raise PermissionError("the file is open")
+            real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            await store.daily(days[3])
+
+        kept = sorted(p.name for p in (self.root / "daily/2026").glob("*.dat"))
+        self.assertEqual(kept, ["20261101.dat", "20261103.dat", "20261104.dat"])
+        self.assertTrue((self.root / "daily/2026/20261101.dat.json").exists())
+        self.assertLessEqual(store.store_size_bytes(), 3 * entry + entry // 2)
+
+    async def test_a_daily_file_evicted_after_it_was_found_is_fetched_again(self):
+        day = date(2026, 11, 1)
+        self.fake.serve(airnow_files.daily_url(day), DAILY)
+        await self.store.daily(day)
+        store = self.make_store()
+        found = store._copy
+
+        def found_then_evicted(spec):
+            record = found(spec)
+            store._remove_files(spec.relpath)
+            store._copy = found
+            return record
+
+        store._copy = found_then_evicted
+
+        result = await store.daily(day)
+
+        self.assertEqual(len(result.rows), 33)
+        self.assertFalse(result.stale)
+        requests = self.fake.requests_for(airnow_files.daily_url(day))
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("If-Modified-Since", requests[1].headers)
+        self.assertTrue((self.root / "daily/2026/20261101.dat").exists())
 
 
 class ForecastFreshnessTests(_StoreTest):
