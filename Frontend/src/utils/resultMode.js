@@ -11,6 +11,7 @@ const KIND_NAMES = {
 export const CONNECTOR_NAMES = {
   earthdata: 'NASA Earthdata',
   epa_aqs: 'EPA AQS',
+  airnow: 'AirNow',
 }
 
 const EXPORTABLE = new Set(['done', 'incomplete'])

@@ -112,8 +112,8 @@ class ConnectorsEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res.status_code, 200)
         connectors = res.json()["connectors"]
-        self.assertEqual([c["connector_type"] for c in connectors], ["earthdata", "epa_aqs"])
-        self.assertEqual([c["auth_method"] for c in connectors], ["token", "email_key"])
+        self.assertEqual([c["connector_type"] for c in connectors], ["earthdata", "epa_aqs", "airnow"])
+        self.assertEqual([c["auth_method"] for c in connectors], ["token", "email_key", "api_key"])
         for connector in connectors:
             self.assertEqual(connector["status"], "not_connected")
             self.assertIn("token_docs_url", connector)
@@ -353,6 +353,106 @@ class ConnectorsEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res.status_code, 503)
         self.validator.assert_not_awaited()
+
+    # -- airnow: one key, checked live against AirNow ----------------------
+
+    def _airnow_validator_patch(self, side_effect=None):
+        from unittest.mock import AsyncMock
+
+        self.airnow_validator = AsyncMock(side_effect=side_effect)
+        return [patch("tta_backend.api.validate_airnow_api_key", self.airnow_validator)]
+
+    async def _put_airnow(self, client, key="  my-airnow-key ", headers=None):
+        return await client.put("/connectors/airnow/key", json={"key": key}, headers=headers or self.auth_headers1)
+
+    async def test_set_airnow_key_stores_it_encrypted_with_no_expiry(self):
+        from tta_backend.infrastructure.connector_crypto import decrypt_secret
+
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        async with await self._client(patches) as client:
+            res = await self._put_airnow(client)
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["connector_type"], "airnow")
+        self.assertEqual(body["status"], "connected")
+        self.assertIsNone(body["expires_at"])
+        self.airnow_validator.assert_awaited_once_with("my-airnow-key")
+
+        stored = self.store.secrets[("user-1", "airnow")]
+        self.assertEqual(decrypt_secret(self.cipher, stored), "my-airnow-key")
+        self.assertEqual(self.store.rows[("user-1", "airnow")]["auth_method"], "api_key")
+
+    async def test_the_airnow_responses_never_contain_the_key(self):
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        async with await self._client(patches) as client:
+            put_res = await self._put_airnow(client)
+            list_res = await client.get("/connectors", headers=self.auth_headers1)
+            delete_res = await client.delete("/connectors/airnow", headers=self.auth_headers1)
+
+        for res in (put_res, list_res, delete_res):
+            self.assertNotIn("my-airnow-key", res.text)
+
+    async def test_a_key_airnow_rejects_is_a_422_and_nothing_is_stored(self):
+        from tta_backend.domain.monitors.airnow import AirNowKeyRejected
+
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch(AirNowKeyRejected("no"))
+        async with await self._client(patches) as client:
+            res = await self._put_airnow(client)
+
+        self.assertEqual(res.status_code, 422)
+        self.assertIn("AirNow didn't accept that key", res.json()["detail"])
+        self.assertNotIn("my-airnow-key", res.text)
+        self.assertNotIn(("user-1", "airnow"), self.store.rows)
+
+    async def test_airnow_being_unreachable_is_a_502_and_nothing_is_stored(self):
+        from tta_backend.domain.monitors.airnow import AirNowUnavailable
+
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch(AirNowUnavailable("down"))
+        async with await self._client(patches) as client:
+            res = await self._put_airnow(client)
+
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("Couldn't reach AirNow", res.json()["detail"])
+        self.assertNotIn(("user-1", "airnow"), self.store.rows)
+
+    async def test_a_blank_airnow_key_is_rejected_before_calling_airnow(self):
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        async with await self._client(patches) as client:
+            res = await self._put_airnow(client, key="   ")
+
+        self.assertEqual(res.status_code, 422)
+        self.airnow_validator.assert_not_awaited()
+
+    async def test_the_key_endpoint_only_serves_api_key_connectors(self):
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        async with await self._client(patches) as client:
+            to_aqs = await client.put("/connectors/epa_aqs/key", json={"key": "k"}, headers=self.auth_headers1)
+            token_to_airnow = await client.put(
+                "/connectors/airnow/token", json={"token": _make_edl_token()}, headers=self.auth_headers1,
+            )
+
+        self.assertEqual(to_aqs.status_code, 422)
+        self.assertEqual(token_to_airnow.status_code, 422)
+        self.assertEqual(self.store.rows, {})
+        self.airnow_validator.assert_not_awaited()
+
+    async def test_set_airnow_key_and_disconnect_invalidate_the_airnow_injector_cache(self):
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        with patch("tta_backend.api.airnow_key_injector.invalidate") as invalidate:
+            async with await self._client(patches) as client:
+                await self._put_airnow(client)
+                await client.delete("/connectors/airnow", headers=self.auth_headers1)
+
+        self.assertEqual([call.args for call in invalidate.call_args_list], [("user-1",), ("user-1",)])
+
+    async def test_airnow_key_answers_a_structured_503_when_unconfigured(self):
+        patches = self._auth_patches() + self._repo_patches() + self._airnow_validator_patch()
+        async with await self._client(patches, configured=False) as client:
+            res = await self._put_airnow(client)
+
+        self.assertEqual(res.status_code, 503)
+        self.airnow_validator.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -119,7 +119,9 @@ from tta_backend.services.artifact_store import artifact_store
 from tta_backend.services.chart_service import ChartLink, ChartService, chart_reference
 from tta_backend.services.connector_credential_service import (
     CONNECTOR_TYPE_EARTHDATA,
+    CONNECTOR_TYPE_AIRNOW,
     CONNECTOR_TYPE_EPA_AQS,
+    AirNowKeyInjector,
     AqsCredentialInjector,
     EdlCredentialInjector,
 )
@@ -173,10 +175,13 @@ class ConnectorCredentials:
     user has not connected, or whose secret has expired, has none; there is no
     shared fallback."""
 
-    def __init__(self, user_id: str, edl: EdlCredentialInjector, aqs: AqsCredentialInjector) -> None:
+    def __init__(
+        self, user_id: str, edl: EdlCredentialInjector, aqs: AqsCredentialInjector, airnow: AirNowKeyInjector,
+    ) -> None:
         self._user_id = user_id
         self._edl = edl
         self._aqs = aqs
+        self._airnow = airnow
 
     async def secret(self, connector: str) -> str | None:
         if connector == CONNECTOR_TYPE_EARTHDATA:
@@ -184,6 +189,8 @@ class ConnectorCredentials:
         if connector == CONNECTOR_TYPE_EPA_AQS:
             pair = await self._aqs.resolve_credentials(self._user_id)
             return None if pair is None else json.dumps({"email": pair.email, "key": pair.key})
+        if connector == CONNECTOR_TYPE_AIRNOW:
+            return await self._airnow.resolve_key(self._user_id)
         return None
 
 
@@ -1081,6 +1088,7 @@ async def build_harness_chat(
     chart_service: ChartService,
     edl: EdlCredentialInjector,
     aqs: AqsCredentialInjector,
+    airnow: AirNowKeyInjector,
 ) -> HarnessChat:
     """The app's chat host on its Postgres, its checkpointer and its earthdata connection.
 
@@ -1127,7 +1135,7 @@ async def build_harness_chat(
         )
 
     def credentials(user_id: str) -> Credentials:
-        return ConnectorCredentials(user_id, edl, aqs)
+        return ConnectorCredentials(user_id, edl, aqs, airnow)
 
     return HarnessChat(
         supervisor=supervisor, stores=postgres_stores(pg_connection), ports=ports, credentials=credentials,

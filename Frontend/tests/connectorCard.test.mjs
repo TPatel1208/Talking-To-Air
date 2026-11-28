@@ -71,6 +71,17 @@ test('credentialFields asks an email_key connector for an email and a masked key
   assert.deepEqual(fields.map(f => [f.name, f.type]), [['email', 'email'], ['key', 'password']])
 })
 
+test('credentialFields asks an api_key connector for one masked key', () => {
+  const fields = credentialFields({ auth_method: 'api_key' })
+  assert.deepEqual(fields.map(f => [f.name, f.type]), [['key', 'password']])
+})
+
+test('buildCredentialRequest sends an api key to the key endpoint, trimmed', () => {
+  const airnow = { connector_type: 'airnow', auth_method: 'api_key' }
+  assert.deepEqual(buildCredentialRequest(airnow, { key: ' k1 ' }), { path: '/connectors/airnow/key', body: { key: 'k1' } })
+  assert.equal(buildCredentialRequest(airnow, { key: '  ' }), null)
+})
+
 test('buildCredentialRequest sends a token to the token endpoint, trimmed', () => {
   const request = buildCredentialRequest({ connector_type: 'earthdata', auth_method: 'token' }, { token: '  abc ' })
   assert.deepEqual(request, { path: '/connectors/earthdata/token', body: { token: 'abc' } })

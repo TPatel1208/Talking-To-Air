@@ -59,9 +59,11 @@ from tta_backend.services import admission
 from tta_backend.services import cube_cache, frame_store, overlay_store, turn_registry, warmup
 from tta_backend.services.open_handle import OPEN_PIPELINE_VERSION, sweep_extract_cache
 from tta_backend.services.connector_credential_service import (
+    CONNECTOR_TYPE_AIRNOW,
     CONNECTOR_TYPE_EARTHDATA,
     CONNECTOR_TYPE_EPA_AQS,
     EdlCredentialInjector,
+    get_airnow_key_injector,
     get_aqs_credential_injector,
 )
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
@@ -117,6 +119,8 @@ from tta_backend.domain.monitors.aqs import (
     AqsUnavailable,
     validate_credentials,
 )
+from tta_backend.domain.monitors.airnow import AirNowKeyRejected, AirNowUnavailable
+from tta_backend.domain.monitors.airnow import validate_key as validate_airnow_key
 from tta_backend.utils.streaming import current_user_id, iter_with_user_id, user_id_context
 
 # The chat host every message goes through, built in the lifespan.
@@ -160,6 +164,7 @@ edl_credential_injector = EdlCredentialInjector(settings)
 # The same instance the chat host resolves monitor credentials through, so
 # invalidating it here reaches the next monitor call.
 aqs_credential_injector = get_aqs_credential_injector()
+airnow_key_injector = get_airnow_key_injector()
 earthdata_mcp_manager = EarthdataMCPConnectionManager(
     settings, current_user_id, on_ready=_on_earthdata_mcp_ready, edl_injector=edl_credential_injector,
 )
@@ -239,6 +244,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         chart_service=chart_service,
         edl=edl_credential_injector,
         aqs=aqs_credential_injector,
+        airnow=airnow_key_injector,
     )
     app.state.agent = agent
     logger.info("startup_complete")
@@ -628,6 +634,9 @@ class SetConnectorCredentialsRequest(BaseModel):
     email: Annotated[str, StringConstraints(strip_whitespace=True, max_length=320, pattern=r"^[^@\s]+@[^@\s]+$")]
     key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
+class SetConnectorKeyRequest(BaseModel):
+    key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+
 class ConnectorStatusView(BaseModel):
     connector_type: str
     display_name: str
@@ -702,6 +711,8 @@ def _invalidate_connector_cache(connector_type: str, user_id: str) -> None:
         edl_credential_injector.invalidate(user_id)
     elif connector_type == CONNECTOR_TYPE_EPA_AQS:
         aqs_credential_injector.invalidate(user_id)
+    elif connector_type == CONNECTOR_TYPE_AIRNOW:
+        airnow_key_injector.invalidate(user_id)
 
 
 @app.get("/connectors")
@@ -764,6 +775,43 @@ async def set_connector_credentials_endpoint(
     encrypted_secret = encrypt_secret(cipher, json.dumps({"email": req.email, "key": req.key}))
     row = await upsert_connector(
         request.state.current_user.id, connector_type, entry["auth_method"], encrypted_secret, None,
+    )
+    _invalidate_connector_cache(connector_type, request.state.current_user.id)
+    return _connector_view(entry, row)
+
+
+async def validate_airnow_api_key(key: str) -> None:
+    """The one live check of an AirNow key; tests patch this seam.
+
+    Raises AirNowKeyRejected for a bad key, AirNowUnavailable when AirNow gives no verdict."""
+    await validate_airnow_key(key)
+
+
+@app.put("/connectors/{connector_type}/key")
+@limiter.limit("5/minute")
+async def set_connector_key_endpoint(
+    connector_type: ConnectorType, req: SetConnectorKeyRequest, request: Request,
+) -> ConnectorStatusView:
+    """Stores one API key (AirNow) after one live check against the service.
+    AirNow keys never expire, so the row has no expires_at."""
+    cipher = _require_connector_cipher()
+    entry = _connector_registry_entry(connector_type)
+    _require_auth_method(entry, "api_key")
+    try:
+        await validate_airnow_api_key(req.key)
+    except AirNowKeyRejected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="AirNow didn't accept that key. Check it matches the key AirNow emailed you.",
+        ) from exc
+    except AirNowUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Couldn't reach AirNow to check that key. Try again in a minute.",
+        ) from exc
+
+    row = await upsert_connector(
+        request.state.current_user.id, connector_type, entry["auth_method"], encrypt_secret(cipher, req.key), None,
     )
     _invalidate_connector_cache(connector_type, request.state.current_user.id)
     return _connector_view(entry, row)
