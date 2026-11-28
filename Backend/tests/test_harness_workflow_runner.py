@@ -466,6 +466,21 @@ class StopTests(RunnerCase):
             ("use", "ops.make", "tally", "done"), ("stop", None, "too_few", "skipped"), ("use", "ops.make", "later", "done"),
         ])
 
+    async def test_an_optional_stop_states_its_reason_as_a_gap_and_the_run_goes_on(self):
+        optional = copy.deepcopy(STOP)
+        optional["steps"][1]["required"] = False
+        f = self.fixture(optional)
+
+        result = await f.start({})
+
+        self.assertEqual((result.status, result.reason), ("done", None))
+        self.assertEqual(result.gaps, (Gap(step="too_few", reason="Only 2 were found; at least 5 are needed."),))
+        self.assertEqual(await f.entries(result.trace_id), [
+            ("use", "ops.make", "tally", "done"), ("stop", None, "too_few", "done"), ("use", "ops.make", "later", "done"),
+        ])
+        self.assertEqual(len(result.handles), 2)
+        self.assertEqual(await f.run_status(result.trace_id), "done")
+
 
 class FailureTests(RunnerCase):
     def failing(self, use: str, required: bool, **with_: Any) -> dict[str, Any]:
@@ -564,6 +579,83 @@ class ConnectorAndInputTests(RunnerCase):
         self.assertEqual(again.status, "done")
         self.assertEqual((await f.entries(again.trace_id))[0], ("use", "ops.make", "one", "done"))
         self.assertNotEqual(first.trace_id, again.trace_id)
+
+
+# The fetch, and the connector it needs, run only in mode "fetch".
+BRANCHED_FETCH = spec(
+    [
+        {"id": "get", "use": "sources.fake.fetch", "when": 'mode == "fetch"', "with": {"label": "get"}},
+        make("plain", when='mode == "plain"'),
+    ],
+    {"data": [{"from": "$get", "optional": True}, {"from": "$plain", "optional": True}]},
+    inputs={"mode": {"type": "choice", "options": ["fetch", "plain"], "default": "fetch"}},
+)
+# Whether the fetch runs turns on an earlier step's result, so its connector is not needed beforehand.
+LATER_FETCH = spec(
+    [
+        make("first"),
+        {"id": "get", "use": "sources.fake.fetch", "when": "$first.summary.value > 0", "with": {"label": "get"}},
+    ],
+    {"data": ["$first", {"from": "$get", "optional": True}]},
+    inputs={},
+)
+
+
+class ConditionalConnectorTests(RunnerCase):
+    async def test_a_connector_only_a_branch_the_inputs_rule_out_needs_is_not_asked_for(self):
+        f = self.fixture(BRANCHED_FETCH, credentials={})
+
+        result = await f.start({"mode": "plain"})
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(await f.entries(result.trace_id), [
+            ("use", "sources.fake.fetch", "get", "skipped"), ("use", "ops.make", "plain", "done"),
+        ])
+
+    async def test_a_branch_the_inputs_choose_asks_for_its_connector_before_anything_runs(self):
+        f = self.fixture(BRANCHED_FETCH, credentials={})
+
+        for given in ({}, {"mode": "fetch"}):
+            with self.subTest(given):
+                result = await f.start(given)
+                self.assertEqual(result.status, "needs_input")
+                self.assertIn("fakeconn connector", result.reason or "")
+                self.assertEqual(await f.entries(result.trace_id), [])
+
+    async def test_a_step_an_earlier_result_decides_fails_as_not_connected_when_it_runs(self):
+        f = self.fixture(LATER_FETCH, credentials={})
+
+        result = await f.start({})
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "sources.fake.fetch needs the fakeconn connector, which is not connected.")
+        self.assertEqual(await f.entries(result.trace_id), [
+            ("use", "ops.make", "first", "done"), ("use", "sources.fake.fetch", "get", "failed"),
+        ])
+
+
+# Two branches report one finding under one name; a run takes one branch.
+SHARED_FINDING = spec(
+    [make("left", value=1, when='side == "left"'), make("right", value=2, when='side == "right"')],
+    {
+        "findings": [
+            {"name": "level", "value": "$left.summary.value", "unit": "$left.unit", "optional": True},
+            {"name": "level", "value": "$right.summary.value", "unit": "$right.unit", "optional": True},
+        ],
+        "data": [{"from": "$left", "optional": True}, {"from": "$right", "optional": True}],
+    },
+    inputs={"side": {"type": "choice", "options": ["left", "right"], "default": "left"}},
+)
+
+
+class SharedFindingNameTests(RunnerCase):
+    async def test_the_branch_that_ran_reports_the_finding(self):
+        f = self.fixture(SHARED_FINDING)
+        for side, value in (("left", 1.0), ("right", 2.0)):
+            with self.subTest(side):
+                result = await f.start({"side": side})
+                self.assertEqual(result.status, "done", result.reason)
+                self.assertEqual([(x.name, x.value, x.unit) for x in result.findings], [("level", value, "ppb")])
 
 
 AREA_FETCH = spec(

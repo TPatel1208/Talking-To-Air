@@ -835,7 +835,8 @@ class _StepNodes:
             return self._keep(update, answered)
 
     async def _stop(self, state: WorkflowState, context: StepContext) -> dict[str, Any]:
-        """A ``stop`` step: ends the run with its status and reason when its condition holds."""
+        """A ``stop`` step: ends the run with its status and reason when its condition holds;
+        an optional one (``required: false``) states the reason as a gap instead."""
         env = context.env
         if state.get("end"):
             return {}
@@ -854,6 +855,9 @@ class _StepNodes:
         recorded = {"status": self.step.stop, "reason": reason}
         await self._record(env, status=DONE, result=recorded)
         outcome = {"status": STOPPED, "kind": "stop", "result": recorded, "reason": reason}
+        if not self.step.required:
+            # An optional stop states its reason as a gap and the run goes on.
+            return {"outcomes": {self.id: outcome}, "gaps": [{"step": self.id, "reason": reason}]}
         end = self._end(self.step.stop, reason, None)
         return {"outcomes": {self.id: outcome}, "end": end}
 

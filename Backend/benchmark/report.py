@@ -39,6 +39,8 @@ def case_record(result: CaseResult) -> dict:
         "stages": outcome.stages,
         "boundary_calls": [asdict(call) for call in outcome.boundary_calls],
         "aqs_calls": [{"endpoint": endpoint, "params": params} for endpoint, params in outcome.aqs_calls],
+        "airnow_calls": [{"url": url, "params": params} for url, params in outcome.airnow_calls],
+        "disclosures": outcome.disclosures,
         "handles": outcome.handles,
         "charts": outcome.charts,
         "artifact_ids": outcome.artifact_ids,

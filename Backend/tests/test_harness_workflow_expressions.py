@@ -22,6 +22,7 @@ from tta_backend.harness.workflows.expressions import (
     Template,
     ValueTypeError,
     bind,
+    decide,
     evaluate,
     evaluate_condition,
     evaluate_value,
@@ -303,6 +304,32 @@ class EvaluationTests(unittest.TestCase):
     def test_unbound_reference_is_a_programming_error(self):
         with self.assertRaises(ValueError):
             evaluate(parse_condition("$days"), _Scope())
+
+
+class DecideTests(unittest.TestCase):
+    """Whether a condition holds before any step runs, from the inputs and limits alone."""
+
+    def test_conditions_on_inputs_and_limits_are_decided(self):
+        inputs = {"mode": "region", "quantity": None}
+        limits = {"min_days": 5}
+        cases = {
+            'mode == "region"': True,
+            'mode != "region"': False,
+            "not exists(quantity)": True,
+            "limits.min_days > 3": True,
+            '$diff.summary.mean > 1 or mode == "region"': True,
+            '$diff.summary.mean > 1 and mode == "point"': False,
+            'mode == "region" and exists($skipped)': None,
+            "$diff.summary.mean > 1": None,
+            "not exists($days)": None,
+            # An input not given is not known yet.
+            'nothing_given == "x"': None,
+            'mode < 3': None,
+        }
+        roots = {**ROOTS, "nothing_given": "input"}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIs(decide(bind(parse_condition(text), roots), inputs, limits), expected)
 
 
 class StaticTypeTests(unittest.TestCase):

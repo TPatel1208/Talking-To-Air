@@ -920,6 +920,76 @@ exceedance_days = Capability(
 )
 
 
+# has_last_day
+
+# Fixed wording for the network rule: AirNow stands in for the whole period when AQS cannot serve its last day.
+NO_LAST_DAY = "EPA AQS had no readings for {date}, so AirNow preliminary data was used for the whole period."
+AQS_NOT_CONNECTED = (
+    "EPA AQS is not connected for this account, so AirNow preliminary data was used for the whole period."
+)
+
+
+class LastDayParams(_Dates):
+    area: Annotated[str, handle_param("polygons")]
+
+
+async def _has_last_day(call: Call[LastDayParams]) -> CapabilityResult:
+    """Whether AQS has daily readings on the period's last day at the monitors ``find`` lists for the period.
+
+    Without the epa_aqs connector it calls nothing and says AQS was not used.
+    """
+    p = call.params
+    day = p.end.isoformat()
+    if not call.connected:
+        return CapabilityResult(
+            status="done", summary={"connected": False, "monitors": 0}, values={"date": day},
+            disclosures=(AQS_NOT_CONNECTED,),
+        )
+    pollutant = _pollutant(p.pollutant)
+    area = await _area_target(call)
+    assert area.bounds is not None
+    west, south, east, north = area.bounds
+    fetch = _fetch(call)
+    found = await queries.fetch_active_monitors(
+        fetch, parsing.enforce_min_bbox([south, north, west, east]), pollutant.param_code,
+        p.start.strftime("%Y%m%d"), p.end.strftime("%Y%m%d"), MAX_MONITORS, count_sites=True,
+    )
+    nearest = parsing.nearest_k(found, (south + north) / 2, (west + east) / 2, len(found))
+    ids = tuple(dict.fromkeys(parsing.site_id(m) for m in nearest))[:MAX_MONITORS]
+    standard = pollutant.standard()
+    rows: list[dict[str, Any]] = []
+    if ids:
+        target = _Target(ids, None, {"monitors": list(ids)})
+        rows = (await _summary_rows(fetch, "dailyData", pollutant, standard, target, [(p.end, p.end)], call.today)).rows
+    has = any(str(row.get("date_local")) == day and _field_value(standard.daily_field, row) is not None for row in rows)
+    values: dict[str, JsonValue] = {"date": day}
+    if has:
+        values["day"] = day
+    return CapabilityResult(
+        status="done",
+        summary={"connected": True, "monitors": len(ids), "has_readings": has},
+        values=values,
+        disclosures=() if has else (NO_LAST_DAY.format(date=day),),
+    )
+
+
+has_last_day = Capability(
+    name="sources.monitors.has_last_day",
+    description="Whether EPA AQS has daily readings on the last day of a period at the monitors near an area, for choosing the monitor network.",
+    params=LastDayParams,
+    output_kind=None,
+    label="Checking EPA AQS for the last day",
+    method="EPA AQS daily {pollutant} readings for {date} were looked for at {summary.monitors} monitors near the area.",
+    retrieves=True,
+    retry_safe=True,
+    connector=CONNECTOR,
+    # Without the connector it answers that AQS was not used, so the run goes on with AirNow.
+    connector_required=False,
+    workflow_only=True,
+    run=_has_last_day,
+)
+
+
 CAPABILITIES: tuple[Capability[Any], ...] = (
     find,
     readings,
@@ -927,4 +997,5 @@ CAPABILITIES: tuple[Capability[Any], ...] = (
     quarterly_summary,
     annual_summary,
     exceedance_days,
+    has_last_day,
 )

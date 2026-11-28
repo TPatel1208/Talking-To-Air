@@ -1,4 +1,5 @@
-"""Each shipped workflow run end to end in memory: the real capabilities on a fake earthdata service, AQS and NOAA archive."""
+"""Each shipped workflow run end to end in memory: the real capabilities on a fake earthdata service, AQS, AirNow and NOAA archive."""
+import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,17 +11,24 @@ import pandas as pd
 import xarray as xr
 
 from tests.test_harness_grids import layered_retrieval
+from tests.test_harness_sources_airnow import DAILY, REPORTING, SITES, FakeAirNow, FakeFiles
+from tests.test_harness_sources_airnow import KEY as AIRNOW_KEY
+from tests.test_harness_sources_airnow import NOW as AIRNOW_NOW
 from tests.test_harness_sources_monitors import FakeAqs, daily_row, monitor_row
 from tests.test_harness_sources_monitors import SECRET as AQS_SECRET
 from tests.test_harness_sources_satellite import NO2, FakeService
 from tests.test_harness_sources_smoke import smoke_archive
 from tests.test_harness_workflow_runner import AREA_ENTRY, Fixture, three_days
 from tta_backend.datasets.registry import load_registry
+from tta_backend.domain.monitors import airnow as airnow_client
+from tta_backend.domain.monitors import airnow_files
 from tta_backend.domain.monitors import aqs as aqs_client
+from tta_backend.domain.monitors.airnow_files import AirNowFileStore
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.sources import smoke
 from tta_backend.harness.handles import HandleRecord
-from tta_backend.harness.results import Mode, Result
+from tta_backend.harness.results import Gap, Mode, Result
+from tta_backend.harness.testing import FixedClock, StaticCredentials
 from tta_backend.harness.workflows.loader import load_packs
 
 PACKS = Path(__file__).resolve().parent.parent / "packs"
@@ -349,6 +357,239 @@ class GroundWorkflowRuns(PackRun):
                 self.assertIn("reading_mean", names)
                 self.assertIn("reading_max", names)
                 self.assert_charts_stored(result)
+
+
+def use_airnow_fakes(test: unittest.IsolatedAsyncioTestCase) -> tuple[FakeFiles, FakeAirNow]:
+    """AirNow's recorded files, with 2026-11-25 the one daily file, in a temporary store, and its hourly
+    replies, for the rest of ``test``."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    files = FakeFiles()
+    files.files = {
+        airnow_files.SITE_LIST_URL: SITES,
+        airnow_files.daily_url(AIRNOW_NOW.date().replace(day=25)): DAILY,
+        airnow_files.REPORTING_AREA_URL: REPORTING,
+    }
+    api = FakeAirNow()
+    store = AirNowFileStore(
+        tmp.name, max_bytes=10**9, transport=files.transport, clock=lambda: AIRNOW_NOW, retry_delays=(0.0, 0.0),
+    )
+    real_fetch_hourly = airnow_client.fetch_hourly
+
+    async def fetch_hourly(*args: Any, transport: Any = None, **kwargs: Any) -> Any:
+        return await real_fetch_hourly(*args, transport=api.transport, **kwargs)
+
+    airnow_client.reset_request_state()
+    test.addCleanup(airnow_client.reset_request_state)
+    for patcher in (
+        patch.object(airnow_files, "_default_store", store),
+        patch.object(airnow_client, "fetch_hourly", fetch_hourly),
+        patch.object(airnow_client.asyncio, "sleep", AsyncMock()),
+    ):
+        patcher.start()
+        test.addCleanup(patcher.stop)
+    return files, api
+
+
+class NetworkRuleRuns(PackRun):
+    """monitor-readings v4 on both sides of the network rule. AQS holds 2024-06-01 and 2024-06-02; AirNow holds
+    the recorded New York City files, with 2026-11-25 the one daily file, and the clock reads 2026-11-27."""
+
+    AQS_DATES = {"start": "2024-06-01", "end": "2024-06-02"}
+    AIRNOW_DATES = {"start": "2026-11-25", "end": "2026-11-25"}
+    CHECK = step("sources.monitors.has_last_day", "aqs_check")
+    EXCEEDANCE_FINDINGS = ["exceedance_days", "monitor_days_exceeding", "naaqs_level", "highest_exceeding_value"]
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.use_credentials({"earthdata": EDL_SECRET, "epa_aqs": AQS_SECRET, "airnow": AIRNOW_KEY})
+        self.f.context = dataclasses.replace(self.f.context, clock=FixedClock(AIRNOW_NOW))
+        self.files, self.api = use_airnow_fakes(self)
+
+    def use_credentials(self, credentials: dict[str, str]) -> None:
+        self.f.context = dataclasses.replace(self.f.context, credentials=StaticCredentials(credentials))
+
+    async def run_v4(self, **inputs: Any) -> tuple[Result, list[tuple[str, str | None, str | None, str]]]:
+        given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES, **inputs}
+        result = await self.f.start(given, name="monitor-readings", version=4)
+        return result, await self.f.entries(result.trace_id)
+
+    async def products(self, result: Result) -> set[str | None]:
+        env = await self.f.env(result.trace_id)
+        found = set()
+        for finding in result.findings:
+            record = await env.resolver.get(self.f.context.identity.user_id, finding.source_handle)
+            found.add(record.descriptor.product)
+        return found
+
+    async def test_aqs_with_the_last_requested_day_is_used_and_airnow_is_never_asked(self):
+        result, entries = await self.run_v4()
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(result.mode, Mode.draft("monitor-readings", 4))
+        self.assertEqual(entries, [
+            AREA_ENTRY,
+            self.CHECK,
+            step("sources.monitors.find", "find"),
+            step("sources.airnow.find", "airnow_find", "skipped"),
+            step("sources.monitors.readings", "readings"),
+            step("sources.monitors.daily_summary", "summary", "skipped"),
+            step("sources.monitors.exceedance_days", "exceedances"),
+            step("sources.airnow.daily", "airnow_daily", "skipped"),
+            step("sources.airnow.hourly", "airnow_hourly", "skipped"),
+            ("stop", None, "airnow_no_view", "skipped"),
+            ("stop", None, "airnow_no_exceedances", "skipped"),
+            step(TIMESERIES, "figure_series"),
+            step(STATISTIC, "reading_mean"),
+            step(STATISTIC, "reading_max"),
+            step("render.monitor_map", "figure_map", "skipped"),
+            step(TABLE, "figure_table", "skipped"),
+            step(TABLE, "figure_exceedances", "skipped"),
+            step(TIMESERIES, "airnow_daily_series", "skipped"),
+            step(STATISTIC, "airnow_daily_mean", "skipped"),
+            step(STATISTIC, "airnow_daily_max", "skipped"),
+            step(TIMESERIES, "airnow_hourly_series", "skipped"),
+            step(STATISTIC, "airnow_hourly_mean", "skipped"),
+            step(STATISTIC, "airnow_hourly_max", "skipped"),
+        ])
+        self.assertEqual(self.files.requests, [])
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+        self.assertEqual(self.names(result), [
+            "monitors_found", "reading_mean", "reading_max", *self.EXCEEDANCE_FINDINGS,
+        ])
+        self.assertFalse(any("AirNow" in line for line in result.disclosures))
+        self.assert_charts_stored(result)
+
+    async def test_without_the_last_requested_day_airnow_serves_the_whole_period(self):
+        result, entries = await self.run_v4(dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.airnow_daily_entries())
+        self.assertIn(
+            "EPA AQS had no readings for 2026-11-25, so AirNow preliminary data was used for the whole period.",
+            result.disclosures,
+        )
+        self.assertIn(
+            "AirNow data are preliminary and may change; they are not for regulatory use. Certified data comes from EPA AQS.",
+            result.disclosures,
+        )
+        self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
+        self.assertEqual(await self.products(result), {"AirNow"})
+        # AQS was asked about the last day alone, and only by the check.
+        days = {r.url.params["bdate"] for r in self.aqs.requests if "dailyData" in r.url.path}
+        self.assertEqual(days, {"20261125"})
+        self.assertEqual(self.api.requests, [])
+        self.assert_charts_stored(result)
+
+    def airnow_daily_entries(self, *, check: bool = True, view: str = "series") -> list[tuple[str, str | None, str | None, str]]:
+        def status(shown: bool) -> str:
+            return "done" if shown else "skipped"
+
+        return [
+            AREA_ENTRY,
+            *([self.CHECK] if check else [step("sources.monitors.has_last_day", "aqs_check", "skipped")]),
+            step("sources.monitors.find", "find", "skipped"),
+            step("sources.airnow.find", "airnow_find"),
+            step("sources.monitors.readings", "readings", "skipped"),
+            step("sources.monitors.daily_summary", "summary", "skipped"),
+            step("sources.monitors.exceedance_days", "exceedances", "skipped"),
+            step("sources.airnow.daily", "airnow_daily"),
+            step("sources.airnow.hourly", "airnow_hourly", "skipped"),
+            ("stop", None, "airnow_no_view", status(view in ("map", "table"))),
+            ("stop", None, "airnow_no_exceedances", status(view == "exceedances")),
+            step(TIMESERIES, "figure_series", "skipped"),
+            step(STATISTIC, "reading_mean", "skipped"),
+            step(STATISTIC, "reading_max", "skipped"),
+            step("render.monitor_map", "figure_map", "skipped"),
+            step(TABLE, "figure_table", "skipped"),
+            step(TABLE, "figure_exceedances", "skipped"),
+            step(TIMESERIES, "airnow_daily_series", status(view == "series")),
+            step(STATISTIC, "airnow_daily_mean"),
+            step(STATISTIC, "airnow_daily_max"),
+            step(TIMESERIES, "airnow_hourly_series", "skipped"),
+            step(STATISTIC, "airnow_hourly_mean", "skipped"),
+            step(STATISTIC, "airnow_hourly_max", "skipped"),
+        ]
+
+    async def test_a_user_without_the_epa_aqs_connector_starts_at_airnow(self):
+        self.use_credentials({"earthdata": EDL_SECRET})
+
+        result, entries = await self.run_v4(dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.airnow_daily_entries())
+        self.assertEqual(self.aqs.requests, [])
+        self.assertIn(
+            "EPA AQS is not connected for this account, so AirNow preliminary data was used for the whole period.",
+            result.disclosures,
+        )
+        self.assertEqual(await self.products(result), {"AirNow"})
+
+    async def test_a_named_network_is_used_without_checking_aqs(self):
+        result, entries = await self.run_v4(network="airnow", dates=self.AIRNOW_DATES)
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries, self.airnow_daily_entries(check=False))
+        self.assertEqual(self.aqs.requests, [])
+        self.assertFalse(any(line.startswith("EPA AQS") for line in result.disclosures))
+
+        result, entries = await self.run_v4(network="aqs")
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(entries[1], step("sources.monitors.has_last_day", "aqs_check", "skipped"))
+        self.assertEqual(entries[2], step("sources.monitors.find", "find"))
+        self.assertEqual(await self.products(result), {"EPA AQS"})
+
+    async def test_aqs_named_without_its_connector_asks_for_it_before_any_step(self):
+        self.use_credentials({"earthdata": EDL_SECRET, "airnow": AIRNOW_KEY})
+
+        result, entries = await self.run_v4(network="aqs")
+
+        self.assertEqual(result.status, "needs_input")
+        self.assertEqual(
+            result.reason, "This workflow needs the epa_aqs connector. Connect it in Settings -> Connectors, then run it again.",
+        )
+        self.assertEqual(entries, [])
+
+    async def test_no2_on_airnow_is_read_hourly(self):
+        result, entries = await self.run_v4(pollutant="no2", network="airnow", dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "done", result.reason)
+        shown = {entry[2]: entry[3] for entry in entries}
+        self.assertEqual(
+            {k: shown[k] for k in ("airnow_daily", "airnow_hourly", "airnow_hourly_series", "airnow_hourly_mean")},
+            {"airnow_daily": "skipped", "airnow_hourly": "done", "airnow_hourly_series": "done", "airnow_hourly_mean": "done"},
+        )
+        self.assertIn("Hourly values are measured 1-hour concentrations, not the NowCast.", result.disclosures)
+        self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
+        self.assertEqual(len(self.api.requests), 1)
+
+    async def test_no2_on_airnow_without_the_airnow_connector_says_it_is_needed(self):
+        self.use_credentials({"earthdata": EDL_SECRET, "epa_aqs": AQS_SECRET})
+
+        result, _ = await self.run_v4(pollutant="no2", dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "sources.airnow.hourly needs the airnow connector, which is not connected.")
+        self.assertEqual(self.api.requests, [])
+
+    async def test_views_airnow_cannot_build_are_stated_gaps_and_the_readings_are_kept(self):
+        expected = {
+            "map": "The map view is built from EPA AQS daily summaries, which AirNow data does not have, so it is not "
+                   "shown; the AirNow readings are given as findings and data.",
+            "table": "The table view is built from EPA AQS daily summaries, which AirNow data does not have, so it is "
+                     "not shown; the AirNow readings are given as findings and data.",
+            "exceedances": "Exceedance days are counted only on certified EPA AQS data, not on AirNow preliminary data, "
+                           "so none are given; the AirNow readings are given as findings and data.",
+        }
+        for view, reason in expected.items():
+            with self.subTest(view=view):
+                result, entries = await self.run_v4(network="airnow", dates=self.AIRNOW_DATES, view=view)
+                self.assertEqual(result.status, "done", result.reason)
+                self.assertEqual(entries, self.airnow_daily_entries(check=False, view=view))
+                step_id = "airnow_no_exceedances" if view == "exceedances" else "airnow_no_view"
+                self.assertEqual(result.gaps, (Gap(step=step_id, reason=reason),))
+                self.assertEqual(result.charts, ())
+                self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
 
 
 class SmokeWorkflowRuns(PackRun):

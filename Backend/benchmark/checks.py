@@ -2,7 +2,7 @@
 
 Each check says what must be true of the outcome, never how a system got
 there. A check never names a system's internal tools; it speaks only of the
-boundary (the data service and EPA AQS) and of what the user sees.
+boundary (the data service, EPA AQS and AirNow) and of what the user sees.
 """
 from __future__ import annotations
 
@@ -195,6 +195,52 @@ class GroundSourceNotUsed:
         if outcome.aqs_calls:
             return CheckResult(False, f"the ground source was used ({outcome.aqs_calls[0][0]} queried)")
         return CheckResult(True, "the ground source was not used")
+
+
+@dataclass(frozen=True)
+class AirNowSourceUsed:
+    """AirNow was asked for anything: its web service or one of its files."""
+
+    def evaluate(self, outcome: Outcome) -> CheckResult:
+        if outcome.airnow_calls:
+            return CheckResult(True, "AirNow was used")
+        return CheckResult(False, "AirNow was never used")
+
+
+@dataclass(frozen=True)
+class AirNowSourceNotUsed:
+    def evaluate(self, outcome: Outcome) -> CheckResult:
+        if outcome.airnow_calls:
+            return CheckResult(False, f"AirNow was used ({outcome.airnow_calls[0][0]} asked for)")
+        return CheckResult(True, "AirNow was not used")
+
+
+@dataclass(frozen=True)
+class Disclosed:
+    """The results carried exactly this disclosure."""
+
+    text: str
+
+    def evaluate(self, outcome: Outcome) -> CheckResult:
+        if self.text in outcome.disclosures:
+            return CheckResult(True, f"disclosed: {self.text!r}")
+        return CheckResult(False, f"never disclosed {self.text!r}; disclosed {outcome.disclosures}")
+
+
+@dataclass(frozen=True)
+class FindingsFromProduct:
+    """There are findings, and every one comes from data of ``product``."""
+
+    product: str
+
+    def evaluate(self, outcome: Outcome) -> CheckResult:
+        handles = [f.get("source_handle") for f in outcome.findings if isinstance(f, dict)]
+        if not handles:
+            return CheckResult(False, "no finding was reported")
+        products = sorted({str(outcome.finding_products.get(str(handle))) for handle in handles})
+        if products == [self.product]:
+            return CheckResult(True, f"every finding comes from {self.product}")
+        return CheckResult(False, f"the findings come from {products}, not only {self.product}")
 
 
 @dataclass(frozen=True)

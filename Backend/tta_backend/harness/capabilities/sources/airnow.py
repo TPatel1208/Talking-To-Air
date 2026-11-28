@@ -718,6 +718,27 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
 
 # forecast
 
+# AirNow's AQI category names, least to most severe.
+CATEGORIES = (
+    "Good", "Moderate", "Unhealthy for Sensitive Groups", "Unhealthy", "Very Unhealthy", "Hazardous",
+)
+_CATEGORY_RANK = {name.lower(): rank for rank, name in enumerate(CATEGORIES)}
+
+
+def _worst(rows: Sequence[ReportingAreaRow]) -> dict[str, JsonValue]:
+    """The highest forecast AQI with its category and day, and the most severe category forecast."""
+    rated = [row for row in rows if row.aqi is not None]
+    top = max(rated, key=lambda row: (row.aqi or 0, -row.valid_date.toordinal()), default=None)
+    ranked = [row for row in rows if row.category.lower() in _CATEGORY_RANK]
+    worst = max(ranked, key=lambda row: _CATEGORY_RANK[row.category.lower()], default=None)
+    return {
+        "highest_aqi": None if top is None else top.aqi,
+        "highest_aqi_category": None if top is None else (top.category or None),
+        "highest_aqi_date": None if top is None else top.valid_date.isoformat(),
+        "worst_category": None if worst is None else worst.category,
+    }
+
+
 _FORECAST_COLUMNS = [
     "area", "state", "date", "pollutant", "aqi", "category", "action_day", "primary", "issue_date", "agency",
     "lat", "lon", "distance_km",
@@ -793,6 +814,7 @@ async def _forecast(call: Call[ForecastParams], *, store: StoreSource) -> Capabi
             "rows": len(frame),
             "dates": list(dates),
             "nearest_km": float(frame["distance_km"].min()),
+            **_worst(kept),
         },
         values={"reporting_areas": list(shown), "files": _files(areas.provenance)},
         disclosures=tuple(disclosures),

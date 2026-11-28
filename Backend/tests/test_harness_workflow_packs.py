@@ -30,6 +30,7 @@ ORDERS: dict[str, tuple[str, ...]] = {
         "baseline",
         "too_few_kept", "event_mean", "baseline_mean", "diff", "figure",
     ),
+    "aqi-forecast": ("forecast", "figure"),
 }
 CONNECTORS: dict[str, frozenset[str]] = {
     "map": frozenset({"earthdata"}),
@@ -40,6 +41,11 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "period-comparison": frozenset({"earthdata"}),
     "satellite-vs-monitor": frozenset({"earthdata", "epa_aqs"}),
     "event-vs-baseline": frozenset({"earthdata"}),
+    "aqi-forecast": frozenset(),
+}
+# Connectors that differ in a later version, by (name, version).
+VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
+    ("monitor-readings", 4): frozenset({"epa_aqs", "airnow"}),
 }
 
 # What each capability a spec reads sets, read from the capability code. A name under
@@ -120,6 +126,29 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "summary": frozenset({"exceedance_days", "monitor_days_exceeding", "monitor_days_checked", "monitors", "max", "period"}),
         "values": frozenset({"standard", "level", "value", "days", "days_truncated"}),
     },
+    "sources.monitors.has_last_day": {
+        "summary": frozenset({"connected", "monitors", "has_readings"}),
+        "values": frozenset({"date", "day"}),
+    },
+    "sources.airnow.find": {
+        "summary": frozenset({"monitors", "inside", "temporary", "nearest_km", "farthest_km"}),
+        "values": frozenset({"monitor_ids", "files"}),
+    },
+    "sources.airnow.hourly": {
+        "summary": frozenset({"monitors", "values", "min", "max", "mean", "period"}),
+        "values": frozenset({"monitor_ids", "files"}),
+    },
+    "sources.airnow.daily": {
+        "summary": frozenset({"monitors", "values", "min", "max", "mean", "period"}),
+        "values": frozenset({"monitor_ids", "statistic", "files"}),
+    },
+    "sources.airnow.forecast": {
+        "summary": frozenset({
+            "areas", "rows", "dates", "nearest_km", "highest_aqi", "highest_aqi_category", "highest_aqi_date",
+            "worst_category",
+        }),
+        "values": frozenset({"reporting_areas", "files"}),
+    },
     "sources.smoke.get_extent": {
         "summary": frozenset({"plumes", "by_density", "area_km2", "first_start", "last_end"}),
         "values": frozenset({"source_url", "sha256"}),
@@ -130,7 +159,7 @@ RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 
 # Latest version of each workflow. Version 2 of the three below adds the optional cadence input.
 LATEST: dict[str, int] = {name: 1 for name in ORDERS} | {
-    "map": 2, "timeseries": 2, "period-comparison": 2, "monitor-readings": 3,
+    "map": 2, "timeseries": 2, "period-comparison": 2, "monitor-readings": 4,
 }
 # Step orders that differ in a later version, by (name, version).
 VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
@@ -141,6 +170,15 @@ VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
     ("monitor-readings", 3): (
         "find", "readings", "figure_series", "reading_mean", "reading_max", "summary", "figure_map", "figure_table",
         "exceedances", "figure_exceedances",
+    ),
+    # Version 4 checks AQS for the last requested day, then runs the AQS steps or the AirNow ones.
+    ("monitor-readings", 4): (
+        "aqs_check",
+        "find", "readings", "figure_series", "reading_mean", "reading_max", "summary", "figure_map", "figure_table",
+        "exceedances", "figure_exceedances",
+        "airnow_find", "airnow_daily", "airnow_daily_series", "airnow_daily_mean", "airnow_daily_max",
+        "airnow_hourly", "airnow_hourly_series", "airnow_hourly_mean", "airnow_hourly_max",
+        "airnow_no_view", "airnow_no_exceedances",
     ),
 }
 CADENCE_STEPS = {
@@ -227,7 +265,28 @@ class PackLoadTests(unittest.TestCase):
         for name, connectors in CONNECTORS.items():
             for version in range(1, LATEST[name] + 1):
                 with self.subTest(f"{name} v{version}"):
-                    self.assertEqual(CATALOGUE.get(name, version).connectors(CAPABILITIES), connectors)
+                    expected = VERSION_CONNECTORS.get((name, version), connectors)
+                    self.assertEqual(CATALOGUE.get(name, version).connectors(CAPABILITIES), expected)
+
+    def test_a_run_needs_beforehand_only_the_connectors_of_steps_sure_to_run(self):
+        for spec in CATALOGUE:
+            if (spec.name, spec.version) in VERSION_CONNECTORS:
+                continue
+            with self.subTest(f"{spec.name} v{spec.version}"):
+                self.assertEqual(spec.required_connectors(CAPABILITIES), CONNECTORS[spec.name])
+        v4 = CATALOGUE.get("monitor-readings", 4)
+        cases = {
+            # The network rule decides at run time, so nothing is needed beforehand.
+            (): frozenset(),
+            (("pollutant", "no2"),): frozenset(),
+            (("network", "aqs"),): frozenset({"epa_aqs"}),
+            (("network", "airnow"),): frozenset(),
+            (("network", "airnow"), ("pollutant", "no2")): frozenset({"airnow"}),
+            (("network", "airnow"), ("pollutant", "so2")): frozenset({"airnow"}),
+        }
+        for given, needed in cases.items():
+            with self.subTest(given):
+                self.assertEqual(v4.required_connectors(CAPABILITIES, dict(given)), needed)
 
     def test_specs_leave_approved_to_the_runner(self):
         for spec in CATALOGUE:
@@ -310,6 +369,70 @@ class ProductTests(unittest.TestCase):
                     if isinstance(listed, tuple):
                         for key in listed:
                             self.assertIsNotNone(DATASETS[key].quantity, key)
+
+
+class NetworkRuleTests(unittest.TestCase):
+    """monitor-readings v4: the conditions that choose EPA AQS or AirNow."""
+
+    spec = CATALOGUE.get("monitor-readings", 4)
+
+    def when(self, step_id: str) -> str | None:
+        return self.spec.step(step_id).when
+
+    def test_the_user_may_name_the_network_and_auto_is_the_default(self):
+        declared = self.spec.inputs["network"]
+        self.assertEqual(tuple(declared.options or ()), ("auto", "aqs", "airnow"))
+        self.assertEqual(declared.default, "auto")
+
+    def test_aqs_is_checked_only_when_no_network_is_named(self):
+        self.assertEqual(self.spec.step("aqs_check").use, "sources.monitors.has_last_day")
+        self.assertEqual(self.when("aqs_check"), 'network == "auto"')
+        self.assertEqual(self.spec.step("aqs_check").with_["end"], "$dates.end")
+
+    def test_aqs_runs_when_named_or_when_it_has_the_last_day_and_airnow_otherwise(self):
+        self.assertEqual(self.when("find"), 'network == "aqs" or exists($aqs_check.day)')
+        self.assertEqual(
+            self.when("airnow_find"), 'network == "airnow" or (network == "auto" and not exists($aqs_check.day))',
+        )
+        # Every later step reads one network's find, so it is skipped with it and a run never mixes them.
+        for step_id in self.spec.step_ids:
+            if step_id in ("aqs_check", "find", "airnow_find"):
+                continue
+            behind = self.read_through(step_id)
+            with self.subTest(step_id):
+                self.assertEqual(len(behind & {"find", "airnow_find"}), 1, behind)
+                self.assertEqual("airnow_find" in behind, step_id.startswith("airnow_"))
+
+    def read_through(self, step_id: str) -> set[str]:
+        """The steps whose being skipped skips this one, directly or through others."""
+        found: set[str] = set()
+        pending = [step_id]
+        while pending:
+            for dep in self.spec.reads(pending.pop()):
+                if dep not in found:
+                    found.add(dep)
+                    pending.append(dep)
+        return found
+
+    def test_airnow_reads_daily_values_except_for_no2_and_so2_which_are_hourly(self):
+        self.assertEqual(self.when("airnow_daily"), 'pollutant != "no2" and pollutant != "so2"')
+        self.assertEqual(self.when("airnow_hourly"), 'pollutant == "no2" or pollutant == "so2"')
+
+    def test_the_views_airnow_cannot_build_are_stated_gaps(self):
+        for step_id in ("airnow_no_view", "airnow_no_exceedances"):
+            step = self.spec.step(step_id)
+            self.assertEqual(step.kind, "stop", step_id)
+            self.assertFalse(step.required, step_id)
+
+    def test_both_networks_report_the_reading_level_under_one_name(self):
+        sources: dict[str, set[str]] = {}
+        for finding in self.spec.compiled_outputs.findings:
+            ref = finding.value
+            assert isinstance(ref, Ref)
+            sources.setdefault(finding.name, set()).add(ref.name)
+        self.assertEqual(sources["reading_mean"], {"reading_mean", "airnow_daily_mean", "airnow_hourly_mean"})
+        self.assertEqual(sources["reading_max"], {"reading_max", "airnow_daily_max", "airnow_hourly_max"})
+        self.assertEqual(sources["monitors_found"], {"find", "airnow_find"})
 
 
 class ResultPathTests(unittest.TestCase):

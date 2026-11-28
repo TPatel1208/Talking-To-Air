@@ -2,8 +2,8 @@
 
 A case that names a workflow is run directly through ``WorkflowRunner`` on the
 benchmark's fake data boundary: the earthdata MCP fake behind the app's own
-session, EPA AQS behind a capturing fetch, memory stores and an in-memory
-checkpointer. The ``Result`` envelope is turned into an ``Outcome`` the
+session, EPA AQS behind a capturing fetch, AirNow's recorded replies, memory
+stores and an in-memory checkpointer. The ``Result`` envelope is turned into an ``Outcome`` the
 existing checks score. Nothing here turns a prompt into inputs; the case does.
 
 A case with scripted answers spans turns: when the run stops on a question
@@ -23,6 +23,8 @@ from benchmark.adapters.harness_boundary import (  # noqa: F401  (re-exported)
     EARTHDATA_SECRET,
     PACKS_ROOT,
     USER_ID,
+    airnow_requests,
+    finding_products,
     harness_boundary,
 )
 from benchmark.cases import AnswerScript, BenchmarkCase
@@ -170,10 +172,12 @@ class WorkflowAdapter:
             trace: list[Any] = []
             for run_id in statuses:
                 trace.extend(await boundary.stores.traces.entries(USER_ID, run_id))
+            products = await finding_products(boundary, [result] if result is not None else [])
 
         outcome = Outcome(
             boundary_calls=list(boundary.boundary_calls),
             aqs_calls=list(boundary.aqs_calls),
+            airnow_calls=airnow_requests(boundary),
             handles=handles_from_calls(boundary.boundary_calls),
             charts=[dict(chart) for chart in boundary.events.charts],
             artifact_ids=list(boundary.artifacts.stored),
@@ -191,6 +195,8 @@ class WorkflowAdapter:
             return outcome
         outcome.mode = result.mode.label()
         outcome.findings = [finding.model_dump(mode="json") for finding in result.findings]
+        outcome.disclosures = list(result.disclosures)
+        outcome.finding_products = products
         outcome.answer_text = compose_answer(result)
         if result.status == "failed":
             outcome.error = result.reason or "the workflow failed"

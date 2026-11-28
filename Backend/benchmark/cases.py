@@ -3,8 +3,9 @@
 Each case is a question, the data the fake services return for it, and checks
 on the outcome. Every case enters a system the way a user does, so none
 presumes which agent or workflow answers. Cases name only the data boundary
-(the earthdata tools and EPA AQS) and what the user sees, never a system's
-own tools.
+(the earthdata tools, EPA AQS and AirNow) and what the user sees, never a
+system's own tools. AirNow always serves its recorded replies and files (see
+``fake_airnow``), and the run clock is fixed so recent days fall on them.
 """
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ from datetime import date, datetime, timedelta
 from typing import Any, Awaitable, Callable
 
 from benchmark.checks import (
+    AirNowSourceNotUsed,
+    AirNowSourceUsed,
     AnswerMatches,
     AnswerMentionsAny,
     AnsweredThenDone,
@@ -24,11 +27,14 @@ from benchmark.checks import (
     ChartProduced,
     Check,
     Completed,
+    Disclosed,
     FindingReported,
+    FindingsFromProduct,
     GroundSourceNotUsed,
     GroundSourceUsed,
     HasResult,
     RetrievedAroundAnswer,
+    SatelliteSourceNotUsed,
     RetrievedExactlyDays,
     SatelliteSourceUsed,
     StageSequenceAny,
@@ -338,6 +344,8 @@ _NEWARK_MONITOR = {
     "local_site_name": "Newark Firehouse", "poc": "1", "parameter_name": "Nitrogen dioxide (NO2)",
 }
 _NO2_PARAM = "42602"
+_OZONE_PARAM = "44201"
+_NEWARK_OZONE_MONITOR = {**_NEWARK_MONITOR, "parameter_name": "Ozone"}
 
 
 def _daily_row(day: str, mean: float) -> dict:
@@ -351,12 +359,23 @@ def _daily_row(day: str, mean: float) -> dict:
     }
 
 
-def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]]):
-    """An AQS fake serving the Newark monitor and its NO2 daily rows on every
+def _ozone_row(day: str, max_8_hour: float) -> dict:
+    """A daily row for the ozone 8-hour standard, in ppm, as AQS reports one."""
+    return {
+        "date_local": day, "arithmetic_mean": str(round(max_8_hour * 0.8, 4)), "first_max_value": str(max_8_hour),
+        "state_code": "34", "county_code": "017", "site_number": "0006", "poc": "1",
+        "latitude": _NEWARK_MONITOR["latitude"], "longitude": _NEWARK_MONITOR["longitude"],
+        "units_of_measure": "Parts per million", "pollutant_standard": "Ozone 8-hour 2015",
+        "sample_duration": "8-HR RUN AVG BEGIN HOUR", "local_site_name": "Newark Firehouse", "event_type": "No Events",
+    }
+
+
+def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]], *, param: str = _NO2_PARAM, monitor: dict = _NEWARK_MONITOR):
+    """An AQS fake serving the Newark monitor and its daily rows of ``param`` (NO2 unless given) on every
     endpoint the harness's monitor capabilities call."""
 
     def no2(params: dict) -> bool:
-        return str(params.get("param", _NO2_PARAM)) == _NO2_PARAM
+        return str(params.get("param", param)) == param
 
     def box_holds_monitor(params: dict) -> bool:
         try:
@@ -370,7 +389,7 @@ def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]]):
     async def get(endpoint: str, params: dict) -> dict:
         if endpoint == "monitors/byBox":
             if no2(params) and box_holds_monitor(params):
-                return _aqs_ok(_NEWARK_MONITOR)
+                return _aqs_ok(monitor)
             return {"Header": [{"status": "success"}], "Data": []}
         if endpoint in ("dailyData/byBox", "dailyData/bySite"):
             at_site = (endpoint == "dailyData/byBox" and box_holds_monitor(params)) or (
@@ -406,7 +425,29 @@ _week_of_january_aqs_get = _daily_means_aqs_get({f"2024-01-{day:02d}": 2.0 * day
 _january_aqs_get = _daily_means_aqs_get(
     {f"2024-01-{day:02d}": round(2.0 + day * 0.5 + (day % 3) * 0.4, 1) for day in range(1, 32)}
 )
-_requested_day_aqs_get = _newark_aqs_get(lambda params: [_daily_row(str(params.get("bdate", "")), 5.0)])
+# AQS rows give the day as an ISO date.
+_requested_day_aqs_get = _newark_aqs_get(lambda params: [_daily_row(_days_requested(params)[0].isoformat(), 5.0)])
+# AQS lists the Newark ozone monitor for recent days but has published none of its readings yet.
+_unpublished_ozone_aqs_get = _newark_aqs_get(lambda params: [], param=_OZONE_PARAM, monitor=_NEWARK_OZONE_MONITOR)
+# A certified week of daily 8-hour ozone maxima at the Newark monitor, rising 0.005 ppm a day.
+_OZONE_WEEK = {f"2024-07-{day:02d}": round(0.035 + 0.005 * day, 3) for day in range(1, 8)}
+_certified_ozone_aqs_get = _newark_aqs_get(
+    lambda params: [_ozone_row(day.isoformat(), _OZONE_WEEK[day.isoformat()])
+                    for day in _days_requested(params) if day.isoformat() in _OZONE_WEEK],
+    param=_OZONE_PARAM, monitor=_NEWARK_OZONE_MONITOR,
+)
+
+# The AirNow wording a recent-day ground case must carry: the network rule's and AirNow's own.
+AIRNOW_DAY = "2026-11-25"
+AIRNOW_FALLBACK = f"EPA AQS had no readings for {AIRNOW_DAY}, so AirNow preliminary data was used for the whole period."
+AIRNOW_PRELIMINARY = (
+    "AirNow data are preliminary and may change; they are not for regulatory use. Certified data comes from EPA AQS."
+)
+AIRNOW_FORECASTS = (
+    "Forecasts are AQI categories issued by state and local agencies for reporting areas, not monitor readings."
+)
+# The highest AirNow daily 8-hour ozone value, in ppm, at the ten monitors nearest Newark on AIRNOW_DAY.
+AIRNOW_OZONE_MAX = 0.029
 
 
 def _iso_days(days) -> tuple[date, ...]:
@@ -471,7 +512,7 @@ def event_checks(baseline_days: tuple[str, ...]) -> tuple[Check, ...]:
 
 
 def build_cases(volume) -> list[BenchmarkCase]:
-    """Build the 23 cases. ``volume`` is a fake_earthdata.HandleVolume; the
+    """Build the 26 cases. ``volume`` is a fake_earthdata.HandleVolume; the
     plotting cases get tiny real Zarr/Parquet files in it to open."""
     import pandas as pd
     import pyarrow as pa
@@ -913,6 +954,69 @@ def build_cases(volume) -> list[BenchmarkCase]:
                 "pollutant": "no2", "area": "Newark, New Jersey",
                 "dates": _dates(_days_before(today, 1)), "view": "series",
             },
+        ),
+        # The monitor network: AQS has not published the recent day asked about, so AirNow serves the whole period.
+        BenchmarkCase(
+            id="ground_network_airnow_recent_day",
+            category="ground_network",
+            bundle="analyse",
+            explore_places=("Newark NJ",),
+            prompt=f"What were the ozone readings at monitors near Newark NJ on {AIRNOW_DAY}?",
+            handlers=_standard_handlers(),
+            checks=(
+                Completed(),
+                AirNowSourceUsed(),
+                Disclosed(AIRNOW_FALLBACK),
+                Disclosed(AIRNOW_PRELIMINARY),
+                FindingsFromProduct("AirNow"),
+                FindingReported("reading_max", AIRNOW_OZONE_MAX, tolerance=1e-9),
+            ),
+            aqs_get=_unpublished_ozone_aqs_get,
+            workflow="monitor-readings",
+            workflow_inputs={"pollutant": "o3", "area": "Newark NJ", "dates": _dates(AIRNOW_DAY), "view": "series"},
+        ),
+        # The same kind of question for a certified period stays on AQS.
+        BenchmarkCase(
+            id="ground_network_aqs_certified",
+            category="ground_network",
+            bundle="analyse",
+            explore_places=("Newark NJ",),
+            prompt="What were the ozone readings at monitors near Newark NJ in the first week of July 2024?",
+            handlers=_standard_handlers(),
+            checks=(
+                Completed(),
+                GroundSourceUsed(),
+                AirNowSourceNotUsed(),
+                FindingsFromProduct("EPA AQS"),
+                FindingReported("reading_max", max(_OZONE_WEEK.values()), tolerance=1e-9),
+            ),
+            aqs_get=_certified_ozone_aqs_get,
+            workflow="monitor-readings",
+            workflow_inputs={
+                "pollutant": "o3", "area": "Newark NJ", "dates": _dates("2024-07-01", "2024-07-07"), "view": "series",
+            },
+        ),
+        # AQI forecasts: the agencies' forecast for New York City, issued two days before the run's today.
+        BenchmarkCase(
+            id="forecast_nyc_tomorrow",
+            category="forecast",
+            bundle="analyse",
+            explore_places=("New York City",),
+            prompt="Is tomorrow's air quality forecast to be good in New York City?",
+            handlers=_standard_handlers(),
+            checks=(
+                Completed(),
+                AirNowSourceUsed(),
+                GroundSourceNotUsed(),
+                SatelliteSourceNotUsed(),
+                Disclosed(AIRNOW_FORECASTS),
+                Disclosed("This forecast was issued on 2026-11-25."),
+                FindingReported("highest_forecast_aqi", 42),
+                FindingReported("worst_forecast_category", "Good"),
+                ChartProduced(),
+            ),
+            workflow="aqi-forecast",
+            workflow_inputs={"area": "New York City"},
         ),
         # End to end: satellite plot
         BenchmarkCase(

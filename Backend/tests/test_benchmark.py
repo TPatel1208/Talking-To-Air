@@ -4,6 +4,7 @@ structure. Nothing here spends model tokens; the live run is
 """
 import dataclasses
 import importlib.util
+import json
 import logging
 import os
 import subprocess
@@ -16,6 +17,8 @@ from datetime import date
 
 from benchmark.adapters.harness import sources_in_header
 from benchmark.checks import (
+    AirNowSourceNotUsed,
+    AirNowSourceUsed,
     AnswerMatches,
     AnswerMentionsAny,
     AqsDateRelativeToClock,
@@ -24,6 +27,8 @@ from benchmark.checks import (
     BoundaryNotCalled,
     ChartProduced,
     Completed,
+    Disclosed,
+    FindingsFromProduct,
     GroundSourceNotUsed,
     GroundSourceUsed,
     HasResult,
@@ -152,6 +157,29 @@ class CheckTests(unittest.TestCase):
         self.assertFails(GroundSourceUsed(), _outcome(), "never used")
         self.assertPasses(GroundSourceNotUsed(), _outcome())
         self.assertFails(GroundSourceNotUsed(), used, "dailyData/byBox")
+
+    def test_airnow_source(self):
+        used = _outcome(airnow_calls=[("https://files.airnowtech.org/airnow/today/reportingarea.dat", {})])
+
+        self.assertPasses(AirNowSourceUsed(), used)
+        self.assertFails(AirNowSourceUsed(), _outcome(), "never used")
+        self.assertPasses(AirNowSourceNotUsed(), _outcome())
+        self.assertFails(AirNowSourceNotUsed(), used, "reportingarea.dat")
+
+    def test_disclosed_needs_the_exact_wording(self):
+        outcome = _outcome(disclosures=["EPA AQS had no readings for 2026-11-25, so AirNow was used."])
+
+        self.assertPasses(Disclosed("EPA AQS had no readings for 2026-11-25, so AirNow was used."), outcome)
+        self.assertFails(Disclosed("EPA AQS had no readings for 2026-11-24, so AirNow was used."), outcome, "never disclosed")
+
+    def test_findings_from_product_needs_findings_all_from_it(self):
+        def outcome(*products):
+            findings = [{"name": f"f{i}", "value": 1, "source_handle": f"h{i}"} for i in range(len(products))]
+            return _outcome(findings=findings, finding_products={f"h{i}": p for i, p in enumerate(products)})
+
+        self.assertPasses(FindingsFromProduct("AirNow"), outcome("AirNow", "AirNow"))
+        self.assertFails(FindingsFromProduct("AirNow"), outcome("AirNow", "EPA AQS"), "EPA AQS")
+        self.assertFails(FindingsFromProduct("AirNow"), outcome(), "no finding")
 
     def test_has_result_accepts_a_handle_a_chart_or_an_artifact(self):
         self.assertPasses(HasResult(), _outcome(handles=["obs_1"]))
@@ -302,6 +330,8 @@ class CaseStructureTests(unittest.TestCase):
                 "e2e_routing": 2,
                 "region_refusal": 2,
                 "event_comparison": 3,
+                "ground_network": 2,
+                "forecast": 1,
             },
         )
 
@@ -325,6 +355,7 @@ class CaseStructureTests(unittest.TestCase):
         from benchmark.scoring import PASS_THRESHOLD, TOTAL_CASES
 
         self.assertEqual(TOTAL_CASES - PASS_THRESHOLD, 3)
+        self.assertEqual((TOTAL_CASES, PASS_THRESHOLD), (26, 23))
 
     def test_no_check_names_a_current_system_tool(self):
         def strings(value):
@@ -428,6 +459,79 @@ class NewarkAqsFakeTests(unittest.IsolatedAsyncioTestCase):
         south, north, west, east = newark["bbox"]
         self.assertTrue(south <= float(_NEWARK_MONITOR["latitude"]) <= north)
         self.assertTrue(west <= float(_NEWARK_MONITOR["longitude"]) <= east)
+
+
+@unittest.skipIf(_MISSING_DEPENDENCIES, "benchmark test dependencies are not installed")
+class FakeAirNowTests(unittest.IsolatedAsyncioTestCase):
+    """The AirNow fake answers with the recorded replies and files, never invented ones."""
+
+    async def asyncSetUp(self) -> None:
+        import httpx
+
+        from benchmark.fake_airnow import AIRNOW_KEY, FakeAirNow
+
+        self.fake = FakeAirNow()
+        self.client = httpx.AsyncClient(transport=self.fake.transport)
+        self.addAsyncCleanup(self.client.aclose)
+        self.key = AIRNOW_KEY
+
+    async def data(self, **params):
+        from tta_backend.domain.monitors.airnow import AIRNOW_DATA_URL
+
+        query = {"BBOX": "-74.3,40.5,-73.7,41.0", "startDate": "2026-11-25T15", "endDate": "2026-11-25T17",
+                 "parameters": "OZONE", "API_KEY": self.key, **params}
+        return await self.client.get(AIRNOW_DATA_URL, params=query)
+
+    async def test_hourly_rows_are_the_recorded_ones_for_the_pollutant_hours_and_box(self):
+        from benchmark.fake_airnow import FIXTURES
+
+        recorded = json.loads((FIXTURES / "data_hourly_nyc_2026112515-17.json").read_text(encoding="utf-8"))
+        reply = await self.data()
+
+        self.assertEqual(reply.status_code, 200)
+        rows = reply.json()
+        expected = [row for row in recorded if row["Parameter"] == "OZONE"]
+
+        def key(row):
+            return (row["IntlAQSCode"], row["UTC"])
+
+        self.assertEqual(sorted(rows, key=key), sorted(expected, key=key))
+        pm = (await self.data(parameters="PM25")).json()
+        self.assertTrue(pm)
+        self.assertEqual({row["Parameter"] for row in pm}, {"PM2.5"})
+        self.assertEqual((await self.data(BBOX="-118.7,33.7,-118.1,34.3")).json(), [])
+
+    async def test_a_key_other_than_the_benchmarks_gets_the_recorded_401(self):
+        from benchmark.fake_airnow import FIXTURES
+
+        reply = await self.data(API_KEY="another-key")
+
+        self.assertEqual(reply.status_code, 401)
+        self.assertEqual(reply.content, (FIXTURES / "error_invalid_key.json").read_bytes())
+
+    async def test_files_are_served_as_recorded_and_an_unrecorded_day_is_not_published(self):
+        from datetime import date as day
+
+        from benchmark.fake_airnow import FIXTURES, LAST_MODIFIED
+        from tta_backend.domain.monitors.airnow_files import REPORTING_AREA_URL, SITE_LIST_URL, daily_url
+
+        sites = await self.client.get(SITE_LIST_URL)
+        self.assertEqual(sites.content, (FIXTURES / "Monitoring_Site_Locations_V2_nyc.dat").read_bytes())
+        self.assertEqual(sites.headers["Last-Modified"], LAST_MODIFIED)
+        daily = await self.client.get(daily_url(day(2026, 11, 25)))
+        self.assertEqual(daily.content, (FIXTURES / "daily_data_v2_20261125_nyc.dat").read_bytes())
+        self.assertEqual((await self.client.get(REPORTING_AREA_URL)).status_code, 200)
+        self.assertEqual((await self.client.get(daily_url(day(2026, 11, 26)))).status_code, 404)
+        unchanged = await self.client.get(SITE_LIST_URL, headers={"If-Modified-Since": LAST_MODIFIED})
+        self.assertEqual(unchanged.status_code, 304)
+
+    async def test_each_request_is_recorded_without_the_key(self):
+        await self.data()
+
+        [call] = self.fake.calls
+        self.assertEqual((call.url, call.status), ("https://www.airnowapi.org/aq/data/", 200))
+        self.assertNotIn("API_KEY", call.params)
+        self.assertNotIn(self.key, repr(self.fake.calls))
 
 
 class StarterPromptCoverageTests(unittest.TestCase):
@@ -536,9 +640,11 @@ class RunSuiteTests(unittest.IsolatedAsyncioTestCase):
         def log_success():
             logging.getLogger("httpx").info('HTTP Request: POST https://api.groq.com/v1 "HTTP/1.1 200 OK"')
 
+        from benchmark.scoring import TOTAL_CASES
+
         results = await run_suite(_FakeAdapter(on_run=log_success), self.volume)
 
-        self.assertEqual(len(results), 23)
+        self.assertEqual(len(results), TOTAL_CASES)
 
     async def test_a_case_over_its_category_budget_fails_even_when_every_check_passes(self):
         from benchmark.cases import BenchmarkCase
@@ -958,7 +1064,7 @@ class CoreImportsTests(unittest.TestCase):
         code = (
             "import sys\n"
             "import benchmark.outcome, benchmark.checks, benchmark.cases, benchmark.scoring, benchmark.runner\n"
-            "import benchmark.report, benchmark.fake_earthdata, benchmark.adapters.harness\n"
+            "import benchmark.report, benchmark.fake_earthdata, benchmark.fake_airnow, benchmark.adapters.harness\n"
             "import benchmark.adapters.workflow\n"
             "assert 'tta_backend' not in sys.modules, 'tta_backend was imported'\n"
         )

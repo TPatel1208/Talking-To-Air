@@ -449,7 +449,7 @@ class TurnTools:
         if not isinstance(inputs, Mapping) or extra:
             return self._input_refusal(name, "inputs is an object of the workflow's inputs by name.")
         spec = self._runner.spec(name, self._workflows[name])
-        down = self._down(spec.connectors(self._capabilities))
+        down = self._down(spec.required_connectors(self._capabilities, inputs))
         if down is not None:
             return down
         split = self._split([inputs.get(key) for key, declared in spec.inputs.items() if declared.type == "area"])

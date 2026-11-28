@@ -30,6 +30,9 @@ PLACES = {
     "ground_validation_tempo_vs_epa": "Newark NJ",
     "e2e_cross_source_ground_vs_satellite": "Newark NJ",
     "e2e_ground_relative_date": "Newark, New Jersey",
+    "ground_network_airnow_recent_day": "Newark NJ",
+    "ground_network_aqs_certified": "Newark NJ",
+    "forecast_nyc_tomorrow": "New York City",
     "e2e_satellite_plot": "New Jersey",
     "e2e_routing_ozone_otc_satellite_only": "the OTC",
     "region_refusal_unresolvable_member": "NY + Wakanda",
@@ -52,6 +55,9 @@ EXPECTED: dict[str, tuple[str, bool | None, str]] = {
     "ground_validation_tempo_vs_epa": ("satellite-vs-monitor", True, ""),
     "e2e_cross_source_ground_vs_satellite": ("satellite-vs-monitor", True, None),
     "e2e_ground_relative_date": ("monitor-readings", True, ""),
+    "ground_network_airnow_recent_day": ("monitor-readings", True, ""),
+    "ground_network_aqs_certified": ("monitor-readings", True, ""),
+    "forecast_nyc_tomorrow": ("aqi-forecast", True, ""),
     "e2e_satellite_plot": ("map", True, ""),
     "e2e_routing_ozone_otc_satellite_only": ("map", True, ""),
     "region_refusal_unresolvable_member": ("map", True, ""),
@@ -259,14 +265,58 @@ class WorkflowAdapterRunTests(unittest.TestCase):
 
         self.assertTrue(outcome.done)
         self.assertIsNone(outcome.error)
-        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v3")
+        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v4")
         self.assertEqual(outcome.tokens, {})
         self.assertEqual(outcome.stages[0], "workflow.monitor-readings")
-        self.assertEqual(outcome.tool_calls[:2], ["sources.areas.resolve", "sources.monitors.find"])
+        # AQS has the day asked about, so the run stays on AQS and AirNow is never asked.
+        self.assertEqual(
+            outcome.tool_calls[:3], ["sources.areas.resolve", "sources.monitors.has_last_day", "sources.monitors.find"],
+        )
+        self.assertEqual(outcome.airnow_calls, [])
         self.assertNotIn("sources.monitors.daily_summary", outcome.tool_calls)
         self.assertEqual(outcome.findings[0]["name"], "monitors_found")
         self.assertIn("monitors_found: 1 monitors", outcome.answer_text)
         self.assertTrue(outcome.answer_text.startswith(outcome.mode))
+
+    def test_a_recent_day_aqs_has_not_published_is_answered_from_airnow_for_the_whole_period(self):
+        from benchmark.cases import AIRNOW_DAY, AIRNOW_FALLBACK
+
+        outcome = self.results["ground_network_airnow_recent_day"].outcome
+
+        self.assertEqual(outcome.tool_calls, [
+            "sources.areas.resolve", "sources.monitors.has_last_day", "sources.airnow.find", "sources.airnow.daily",
+            "render.timeseries", "operations.statistic", "operations.statistic",
+        ])
+        # AQS was asked only about the last day; AirNow served the site list and that day's daily file.
+        self.assertEqual({params.get("bdate") for endpoint, params in outcome.aqs_calls if endpoint.startswith("dailyData")},
+                         {AIRNOW_DAY.replace("-", "")})
+        self.assertEqual([url.rsplit("/", 1)[-1] for url, _ in outcome.airnow_calls],
+                         ["Monitoring_Site_Locations_V2.dat", "daily_data_v2.dat"])
+        self.assertIn(AIRNOW_FALLBACK, outcome.disclosures)
+        self.assertEqual(set(outcome.finding_products.values()), {"AirNow"})
+        self.assertEqual([f["name"] for f in outcome.findings], ["monitors_found", "reading_mean", "reading_max"])
+        self.assertEqual(len(outcome.charts), 1)
+
+    def test_a_certified_period_stays_on_aqs(self):
+        outcome = self.results["ground_network_aqs_certified"].outcome
+
+        self.assertEqual(outcome.airnow_calls, [])
+        self.assertNotIn("sources.airnow.find", outcome.tool_calls)
+        self.assertEqual(set(outcome.finding_products.values()), {"EPA AQS"})
+        self.assertFalse(any("AirNow" in line for line in outcome.disclosures))
+
+    def test_the_forecast_case_reads_the_reporting_area_file_and_shows_a_table(self):
+        outcome = self.results["forecast_nyc_tomorrow"].outcome
+
+        self.assertEqual(outcome.mode, "Draft workflow: aqi-forecast v1")
+        self.assertEqual(outcome.tool_calls, ["sources.areas.resolve", "sources.airnow.forecast", "render.table"])
+        self.assertEqual([url.rsplit("/", 1)[-1] for url, _ in outcome.airnow_calls], ["reportingarea.dat"])
+        findings = {f["name"]: f["value"] for f in outcome.findings}
+        self.assertEqual(findings, {
+            "reporting_areas": 1, "highest_forecast_aqi": 42, "highest_forecast_aqi_category": "Good",
+            "worst_forecast_category": "Good",
+        })
+        self.assertEqual(len(outcome.artifact_ids), 1)
 
     def test_a_satellite_run_hands_its_charts_and_artifacts_to_the_checks(self):
         outcome = self.results["plotting_single_map"].outcome

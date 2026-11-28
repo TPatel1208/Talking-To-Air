@@ -99,6 +99,11 @@ class Call(Generic[P]):
         return self.env.limits
 
     @property
+    def connected(self) -> bool:
+        """Whether the declared connector is connected for this call."""
+        return self._secret is not None
+
+    @property
     def secret(self) -> str:
         """The declared connector's secret, resolved for this call; never store it."""
         if self.capability.connector is None:

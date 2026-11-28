@@ -18,7 +18,13 @@ import uuid
 from typing import Any
 
 from benchmark.adapters.explore import tokens_from_trace
-from benchmark.adapters.harness_boundary import PACKS_ROOT, USER_ID, harness_boundary
+from benchmark.adapters.harness_boundary import (
+    PACKS_ROOT,
+    USER_ID,
+    airnow_requests,
+    finding_products,
+    harness_boundary,
+)
 from benchmark.adapters.workflow import asked, stopped_reason
 from benchmark.cases import AnswerScript, BenchmarkCase
 from benchmark.outcome import Outcome, handles_from_calls
@@ -157,10 +163,13 @@ class HarnessAdapter:
             trace: list[Any] = []
             for run_id in run_ids:
                 trace.extend(await boundary.stores.traces.entries(USER_ID, run_id))
+            results = [result for each in turns for result in each.results] if turn is not None else []
+            products = await finding_products(boundary, results)
 
         outcome = Outcome(
             boundary_calls=list(boundary.boundary_calls),
             aqs_calls=list(boundary.aqs_calls),
+            airnow_calls=airnow_requests(boundary),
             handles=handles_from_calls(boundary.boundary_calls),
             charts=[dict(chart) for chart in boundary.events.charts],
             artifact_ids=list(boundary.artifacts.stored),
@@ -184,6 +193,8 @@ class HarnessAdapter:
         outcome.sources_header = sources_in_header(turn.text)
         outcome.mode = mode_label(turn.results)
         outcome.findings = [finding.model_dump(mode="json") for result in turn.results for finding in result.findings]
+        outcome.disclosures = list(dict.fromkeys(line for result in turn.results for line in result.disclosures))
+        outcome.finding_products = products
         if turn.status == "failed":
             outcome.error = "the supervisor turn failed: the model could not be reached or hit an internal error"
         elif turn.status == "limit":

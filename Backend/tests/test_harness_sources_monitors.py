@@ -614,13 +614,14 @@ class CredentialTests(_MonitorCase):
                                                        "start": "2024-06-01", "end": "2024-06-02"})
         results = [found]
         for capability in monitors.CAPABILITIES[1:]:
-            results.append(await invoke(self.env, capability, {"pollutant": "o3", "points": found.handle,
+            where = {"area": area.id} if capability is monitors.has_last_day else {"points": found.handle}
+            results.append(await invoke(self.env, capability, {"pollutant": "o3", **where,
                                                                "start": "2024-06-01", "end": "2024-06-02"}))
         bad_env = await self.make_env(StaticCredentials({"epa_aqs": json.dumps({"email": EMAIL, "key": "wrong-key"})}))
         failure = await self.failure(monitors.find, {"pollutant": "o3", "lat": 34.0, "lon": -118.0,
                                                      "start": "2024-06-01", "end": "2024-06-02"}, bad_env)
 
-        records = [await self.stores.handles.get("user-a", r.handle) for r in results]
+        records = [await self.stores.handles.get("user-a", r.handle) for r in results if r.handle is not None]
         entries = await self.entries() + await self.entries(bad_env)
         text = json.dumps(default=str, obj=[
             [r.recorded() for r in results],
@@ -634,6 +635,58 @@ class CredentialTests(_MonitorCase):
             self.assertNotIn(secret, text)
 
 
+class LastDayTests(_MonitorCase):
+    """sources.monitors.has_last_day: the fact the monitor network rule turns on."""
+
+    async def check(self, end: str, env: RunEnv | None = None) -> Any:
+        area = await self.area(env)
+        return await invoke(env or self.env, monitors.has_last_day,
+                            {"pollutant": "o3", "area": area.id, "start": "2024-06-01", "end": end})
+
+    async def test_readings_on_the_last_day_give_the_day(self):
+        result = await self.check("2024-06-02")
+
+        self.assertEqual(result.status, "done")
+        self.assertIsNone(result.handle)
+        self.assertEqual(result.values, {"date": "2024-06-02", "day": "2024-06-02"})
+        self.assertEqual(result.summary, {"connected": True, "monitors": 3, "has_readings": True})
+        self.assertEqual(result.disclosures, ())
+        # The monitors find would list for the whole period, then their daily rows for the last day only.
+        daily = [r.url.params for r in self.aqs.requests if "dailyData" in r.url.path]
+        self.assertEqual({(q["bdate"], q["edate"]) for q in daily}, {("20240602", "20240602")})
+        self.assertIn("readings for 2024-06-02 were looked for at 3 monitors", result.method)
+
+    async def test_no_readings_on_the_last_day_says_airnow_serves_the_whole_period(self):
+        result = await self.check("2024-06-03")
+
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.values, {"date": "2024-06-03"})
+        self.assertEqual(result.summary["has_readings"], False)
+        self.assertEqual(result.disclosures, (
+            "EPA AQS had no readings for 2024-06-03, so AirNow preliminary data was used for the whole period.",
+        ))
+
+    async def test_without_the_epa_aqs_connector_nothing_is_asked_and_airnow_is_used(self):
+        env = await self.make_env(StaticCredentials())
+
+        result = await self.check("2024-06-02", env)
+
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.values, {"date": "2024-06-02"})
+        self.assertEqual(result.summary, {"connected": False, "monitors": 0})
+        self.assertEqual(result.disclosures, (monitors.AQS_NOT_CONNECTED,))
+        self.assertEqual(self.aqs.requests, [])
+
+    async def test_a_rejected_credential_still_asks_to_reconnect(self):
+        env = await self.make_env(StaticCredentials({"epa_aqs": json.dumps({"email": EMAIL, "key": "wrong-key"})}))
+        area = await self.area(env)
+
+        failure = await self.failure(monitors.has_last_day, {"pollutant": "o3", "area": area.id,
+                                                             "start": "2024-06-01", "end": "2024-06-02"}, env)
+
+        self.assertEqual(failure.category, FailureCategory.CREDENTIAL_INVALID)
+
+
 class DeclarationTests(unittest.TestCase):
     def test_the_group_and_its_capabilities_register(self):
         registry = CapabilityRegistry()
@@ -645,9 +698,13 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(names, sorted([
             "sources.monitors.find", "sources.monitors.readings", "sources.monitors.daily_summary",
             "sources.monitors.quarterly_summary", "sources.monitors.annual_summary", "sources.monitors.exceedance_days",
+            "sources.monitors.has_last_day",
         ]))
         self.assertTrue(monitors.GROUP.notes.strip())
-        self.assertEqual({c.output_kind for c in monitors.CAPABILITIES}, {"points", "series", "table"})
+        self.assertEqual({c.output_kind for c in monitors.CAPABILITIES}, {"points", "series", "table", None})
+        # Only workflows ask it, and it runs without the connector, answering that AQS was not used.
+        self.assertEqual([c.name for c in monitors.CAPABILITIES if c.workflow_only], ["sources.monitors.has_last_day"])
+        self.assertFalse(monitors.has_last_day.connector_required)
         self.assertEqual(monitors.find.schema()["properties"]["area"]["x-handle-kinds"], ["polygons"])
 
 

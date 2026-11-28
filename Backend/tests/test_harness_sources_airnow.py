@@ -558,6 +558,10 @@ class ForecastTests(_AirNowCase):
         self.assertEqual(result.disclosures[:2], (airnow.PRELIMINARY, airnow.FORECAST_NOTE))
         self.assertIn("This forecast was issued on 2026-11-25.", result.disclosures)
         self.assertEqual(result.summary["dates"], ["2026-11-27", "2026-11-28"])
+        self.assertEqual(
+            {key: result.summary[key] for key in ("highest_aqi", "highest_aqi_category", "highest_aqi_date", "worst_category")},
+            {"highest_aqi": 42, "highest_aqi_category": "Good", "highest_aqi_date": "2026-11-28", "worst_category": "Good"},
+        )
         lineage = self.lineage_of(result, airnow_files.REPORTING_AREA_URL)
         self.assertEqual(lineage["last_modified"], LAST_MODIFIED)
 

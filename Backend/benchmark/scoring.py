@@ -10,8 +10,8 @@ from benchmark.outcome import Outcome
 from benchmark.pricing import CostEstimate, estimate_cost
 
 # Passing needs this many of TOTAL_CASES. Provisional until a live run confirms it.
-PASS_THRESHOLD = 20
-TOTAL_CASES = 23
+PASS_THRESHOLD = 23
+TOTAL_CASES = 26
 
 # Per-category wall-clock budgets in seconds. They apply against the fake data
 # service, so they measure the system's own overhead, not NASA's. A case over
@@ -36,6 +36,9 @@ CATEGORY_BUDGETS: dict[str, float] = {
     "region_refusal": 45.0,
     # Two turns, the second answering the first's question; not measured on the chat system, so provisional.
     "event_comparison": 90.0,
+    # AirNow cases, not measured on the chat system: provisional until a live run measures them.
+    "ground_network": 20.0,
+    "forecast": 15.0,
 }
 
 

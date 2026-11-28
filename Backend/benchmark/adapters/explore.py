@@ -11,7 +11,13 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from benchmark.adapters.harness_boundary import PACKS_ROOT, USER_ID, harness_boundary
+from benchmark.adapters.harness_boundary import (
+    PACKS_ROOT,
+    USER_ID,
+    airnow_requests,
+    finding_products,
+    harness_boundary,
+)
 from benchmark.adapters.workflow import compose_answer, stopped_reason
 from benchmark.cases import BenchmarkCase
 from benchmark.outcome import Outcome, handles_from_calls
@@ -116,10 +122,12 @@ class ExploreAdapter:
             trace = (
                 await boundary.stores.traces.entries(USER_ID, result.trace_id) if result is not None else []
             )
+            products = await finding_products(boundary, [result] if result is not None else [])
 
         outcome = Outcome(
             boundary_calls=list(boundary.boundary_calls),
             aqs_calls=list(boundary.aqs_calls),
+            airnow_calls=airnow_requests(boundary),
             handles=handles_from_calls(boundary.boundary_calls),
             charts=[dict(chart) for chart in boundary.events.charts],
             artifact_ids=list(boundary.artifacts.stored),
@@ -135,6 +143,8 @@ class ExploreAdapter:
             return outcome
         outcome.mode = result.mode.label()
         outcome.findings = [finding.model_dump(mode="json") for finding in result.findings]
+        outcome.disclosures = list(result.disclosures)
+        outcome.finding_products = products
         outcome.answer_text = compose_exploration_answer(result)
         if result.status == "failed":
             outcome.error = result.reason or "the exploration failed"
