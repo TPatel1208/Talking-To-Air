@@ -27,6 +27,9 @@ from tta_backend.harness.workflows.answers import answerable
 
 RESOLVE = "sources.areas.resolve"
 FIND_MONITORS = "sources.monitors.find"
+FIND_AIRNOW_MONITORS = "sources.airnow.find"
+# The network named on a ledger line; EPA AQS lines name none.
+MONITOR_SEARCHES: dict[str, str | None] = {FIND_MONITORS: None, FIND_AIRNOW_MONITORS: "AirNow"}
 RENDER_PREFIX = "render."
 # Run statuses the ledger lists as not done; a running run is the work in hand.
 NOT_DONE: frozenset[RunStatus] = frozenset(
@@ -105,6 +108,7 @@ class LedgerMonitors:
     period: str | None
     area: str | None
     point: tuple[float, float] | None
+    network: str | None = None
     run_id: str
 
 
@@ -273,7 +277,7 @@ class _Builder:
             runs = self.products.setdefault((product, rule), [])
             if run_id not in runs:
                 runs.append(run_id)
-        if entry.capability == FIND_MONITORS and entry.status == "done" and handle is not None:
+        if entry.capability in MONITOR_SEARCHES and entry.status == "done" and handle is not None:
             await self._monitors(entry, handle, values, run_id)
         if entry.capability and entry.capability.startswith(RENDER_PREFIX) and entry.status == "done":
             self._charts(entry, result, run_id)
@@ -303,6 +307,7 @@ class _Builder:
             area=area_id,
             point=point,
             run_id=run_id,
+            network=MONITOR_SEARCHES.get(entry.capability or ""),
         )
 
     def _charts(self, entry: TraceEntry, result: Mapping[str, Any], run_id: str) -> None:
@@ -418,7 +423,7 @@ def _monitors_line(found: LedgerMonitors, areas: Mapping[str, LedgerArea]) -> st
         where = f"near {found.point[0]:g}, {found.point[1]:g}"
     else:
         where = "near a point"
-    what = " ".join(part for part in (found.pollutant, "monitors") if part)
+    what = " ".join(part for part in (found.pollutant, found.network, "monitors") if part)
     when = f", {found.period}" if found.period else ""
     ids = ", ".join(found.monitor_ids) if found.monitor_ids else "none listed"
     return f"- {found.handle}: {len(found.monitor_ids)} {what} {where}{when}; monitor ids {ids} (run {found.run_id})"

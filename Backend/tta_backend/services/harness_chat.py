@@ -473,7 +473,7 @@ def earthdata_ready(manager: Any) -> bool:
 
 def connector_reachable(manager: Any) -> Reachable:
     """Which connectors' services are up, read from the connection state at each call.
-    Only the earthdata service can be down; EPA AQS is always reachable."""
+    Only the earthdata service can be down; EPA AQS and AirNow are always reachable."""
 
     def reachable(connector: str) -> bool:
         return connector != CONNECTOR_TYPE_EARTHDATA or earthdata_ready(manager)
@@ -529,7 +529,7 @@ def payload_root(settings: Settings) -> str:
 
 
 # The connectors the frontend can open its connect flow for.
-CONNECT_LINKED: frozenset[str] = frozenset({CONNECTOR_TYPE_EARTHDATA, CONNECTOR_TYPE_EPA_AQS})
+CONNECT_LINKED: frozenset[str] = frozenset({CONNECTOR_TYPE_EARTHDATA, CONNECTOR_TYPE_EPA_AQS, CONNECTOR_TYPE_AIRNOW})
 
 
 class StoppedConnectors:

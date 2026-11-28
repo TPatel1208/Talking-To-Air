@@ -26,6 +26,10 @@ SNAPSHOT = {
         "render.profile",
         "render.table",
         "render.timeseries",
+        "sources.airnow.daily",
+        "sources.airnow.find",
+        "sources.airnow.forecast",
+        "sources.airnow.hourly",
         "sources.areas.resolve",
         "sources.monitors.annual_summary",
         "sources.monitors.daily_summary",
@@ -60,6 +64,7 @@ SNAPSHOT = {
         "render.timeseries",
     ],
     "find-data": [
+        "sources.airnow.find",
         "sources.monitors.find",
         "sources.satellite.check_availability",
         "sources.satellite.describe",
@@ -157,7 +162,7 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(sorted({c.group for c in bundle.capabilities(registry)}), [g.name for g in groups])
             self.assertEqual([g.name for g in groups], sorted(g.name for g in groups))
         self.assertEqual(
-            ["sources.monitors", "sources.satellite"],
+            ["sources.airnow", "sources.monitors", "sources.satellite"],
             [g.name for g in BUNDLES["find-data"].groups(registry)],
         )
 
