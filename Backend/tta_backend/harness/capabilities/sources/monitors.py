@@ -928,6 +928,8 @@ RECENT_DAYS = 183
 AIRNOW_MAX_DAYS = 31
 # AirNow is used only when AQS has nothing on any of the period's last this many days.
 TAIL_DAYS = 7
+# Pads the box around the listed monitors so a single monitor still has an area.
+_BOX_PAD_DEGREES = 0.01
 
 # Fixed wording for the network rule.
 AIRNOW_USED = "EPA AQS has no readings for {days}, so AirNow preliminary data was used for the whole period."
@@ -951,7 +953,11 @@ async def _days_with_readings(
     call: Call[NetworkParams], pollutant: AqsPollutant, first: datetime.date, last: datetime.date,
 ) -> tuple[int, set[str]]:
     """How many monitors ``find`` would list for the period, and the days from ``first`` to ``last``
-    on which AQS has daily readings at them."""
+    on which AQS has daily readings at them.
+
+    The days come from one daily request over the box around those monitors (one per calendar
+    year), not one per monitor, since AQS paces each key to a few requests a minute.
+    """
     p = call.params
     area = await _area_target(call)
     assert area.bounds is not None
@@ -962,18 +968,26 @@ async def _days_with_readings(
         p.start.strftime("%Y%m%d"), p.end.strftime("%Y%m%d"), MAX_MONITORS, count_sites=True,
     )
     nearest = parsing.nearest_k(found, (south + north) / 2, (west + east) / 2, len(found))
-    ids = tuple(dict.fromkeys(parsing.site_id(m) for m in nearest))[:MAX_MONITORS]
+    listed: dict[str, dict[str, Any]] = {}
+    for monitor in nearest:
+        listed.setdefault(parsing.site_id(monitor), monitor)
+    ids = tuple(listed)[:MAX_MONITORS]
     if not ids:
         return 0, set()
+    lats = [float(listed[i]["latitude"]) for i in ids]
+    lons = [float(listed[i]["longitude"]) for i in ids]
+    box = (min(lons) - _BOX_PAD_DEGREES, min(lats) - _BOX_PAD_DEGREES,
+           max(lons) + _BOX_PAD_DEGREES, max(lats) + _BOX_PAD_DEGREES)
+    target = _Target((), box, {"monitors": list(ids)})
+    spans = _check_size(call, target, first, last)
     standard = pollutant.standard()
-    target = _Target(ids, None, {"monitors": list(ids)})
-    rows = (await _summary_rows(
-        fetch, "dailyData", pollutant, standard, target, parsing.year_spans(first, last), call.today,
-    )).rows
+    rows = (await _summary_rows(fetch, "dailyData", pollutant, standard, target, spans, call.today)).rows
     wanted = {(first + datetime.timedelta(days=n)).isoformat() for n in range((last - first).days + 1)}
+    # The box can hold other monitors; only those find would list count.
     days = {
         str(row.get("date_local")) for row in rows
-        if str(row.get("date_local")) in wanted and _field_value(standard.daily_field, row) is not None
+        if parsing.site_id(row) in ids
+        and str(row.get("date_local")) in wanted and _field_value(standard.daily_field, row) is not None
     }
     return len(ids), days
 

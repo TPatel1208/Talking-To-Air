@@ -438,9 +438,10 @@ class NetworkRuleRuns(PackRun):
         return check.result["summary"]
 
     def checked_days(self) -> list[str]:
-        """The days of the AQS daily requests, in the order sent."""
+        """The AQS daily requests, as endpoint and days, in the order sent."""
         return [
-            f"{r.url.params['bdate']}-{r.url.params['edate']}" for r in self.aqs.requests if "dailyData" in r.url.path
+            f"{r.url.path.removeprefix('/data/api/')} {r.url.params['bdate']}-{r.url.params['edate']}"
+            for r in self.aqs.requests if "dailyData" in r.url.path
         ]
 
     def aqs_entries(self) -> list[tuple[str, str | None, str | None, str]]:
@@ -541,8 +542,8 @@ class NetworkRuleRuns(PackRun):
         )
         self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
         self.assertEqual(await self.products(result), {"AirNow"})
-        # AQS was asked about the last 7 days, once per monitor, and only by the check.
-        self.assertEqual(set(self.checked_days()), {"20261119-20261125"})
+        # AQS was asked about the last 7 days in one box request, and only by the check.
+        self.assertEqual(self.checked_days(), ["dailyData/byBox 20261119-20261125"])
         self.assertEqual(self.api.requests, [])
         self.assert_charts_stored(result)
 
@@ -552,7 +553,7 @@ class NetworkRuleRuns(PackRun):
         self.assertEqual(result.status, "done", result.reason)
         self.assertEqual(entries, self.airnow_daily_entries())
         self.assertIn(self.AIRNOW_USED.format(days="2026-11-25"), result.disclosures)
-        self.assertEqual(set(self.checked_days()), {"20261125-20261125"})
+        self.assertEqual(self.checked_days(), ["dailyData/byBox 20261125-20261125"])
 
     async def test_a_recent_short_period_aqs_has_on_one_of_its_last_7_days_stays_on_aqs(self):
         self.aqs_has("2026-11-20")

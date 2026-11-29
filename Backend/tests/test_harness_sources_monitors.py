@@ -647,8 +647,12 @@ class ChooseNetworkTests(_MonitorCase):
         return await invoke(env, monitors.choose_network,
                             {"pollutant": "o3", "area": area.id, "start": start, "end": end, "network": network})
 
-    def daily_requests(self) -> set[tuple[str, str]]:
-        return {(r.url.params["bdate"], r.url.params["edate"]) for r in self.aqs.requests if "dailyData" in r.url.path}
+    def daily_requests(self) -> list[tuple[str, str, str]]:
+        """Each daily request sent, as (endpoint, bdate, edate)."""
+        return [
+            (r.url.path.removeprefix("/data/api/"), r.url.params["bdate"], r.url.params["edate"])
+            for r in self.aqs.requests if "dailyData" in r.url.path
+        ]
 
     async def test_a_named_network_is_used_and_aqs_is_asked_nothing(self):
         for network in ("aqs", "airnow"):
@@ -682,8 +686,13 @@ class ChooseNetworkTests(_MonitorCase):
             "EPA AQS has no readings for 2024-06-03 to 2024-06-09, so AirNow preliminary data was used for the "
             "whole period.",
         ))
-        # The monitors find would list for the whole period, then their daily rows for the last 7 days only.
-        self.assertEqual(self.daily_requests(), {("20240603", "20240609")})
+        # The monitors find would list for the whole period, then one box request for the last 7 days only.
+        self.assertEqual(self.daily_requests(), [("dailyData/byBox", "20240603", "20240609")])
+        sent = next(r.url.params for r in self.aqs.requests if "dailyData" in r.url.path)
+        # The box is around the listed monitors, the farthest of them included.
+        self.assertLessEqual(float(sent["minlat"]), SITE_A["latitude"])
+        self.assertGreaterEqual(float(sent["maxlat"]), SITE_FAR["latitude"])
+        self.assertGreaterEqual(float(sent["maxlon"]), SITE_FAR["longitude"])
         self.assertEqual(result.summary["monitors"], 3)
         self.assertIn("The airnow monitor network was chosen for o3", result.method)
 
@@ -691,7 +700,7 @@ class ChooseNetworkTests(_MonitorCase):
         result = await self.choose("2024-06-04", "2024-06-05", today=JUNE_10)
 
         self.assertEqual(result.values, {"network": "airnow"})
-        self.assertEqual(self.daily_requests(), {("20240604", "20240605")})
+        self.assertEqual(self.daily_requests(), [("dailyData/byBox", "20240604", "20240605")])
         self.assertIn("for 2024-06-04 to 2024-06-05, so AirNow", result.disclosures[0])
 
     async def test_one_day_with_readings_in_the_last_7_keeps_aqs_and_says_what_is_missing(self):
@@ -700,6 +709,26 @@ class ChooseNetworkTests(_MonitorCase):
         self.assertEqual(result.values, {"network": "aqs"})
         self.assertEqual(result.disclosures, (monitors.AQS_NOT_YET.format(days="2024-06-03 to 2024-06-05"),))
         self.assertEqual(result.summary["tail_days_with_readings"], 2)
+        self.assertEqual(self.daily_requests(), [("dailyData/byBox", "20240601", "20240605")])
+
+    async def test_a_tail_across_a_year_boundary_is_asked_for_one_year_at_a_time(self):
+        result = await self.choose("2023-12-20", "2024-01-03", today=datetime.datetime(2024, 1, 5, tzinfo=datetime.UTC))
+
+        self.assertEqual(result.values, {"network": "airnow"})
+        self.assertEqual(self.daily_requests(), [
+            ("dailyData/byBox", "20231228", "20231231"), ("dailyData/byBox", "20240101", "20240103"),
+        ])
+
+    async def test_readings_in_the_box_from_a_monitor_find_would_not_list_do_not_count(self):
+        # A monitor between A and B, inside the box but not listed for ozone, with a reading in the tail.
+        unlisted = {**SITE_A, "site_number": "9999", "latitude": 34.1, "longitude": -118.2}
+        self.aqs.rows["dailyData"].append(daily_row(unlisted, "2024-06-04", 0.05))
+
+        result = await self.choose("2024-06-03", "2024-06-05", today=JUNE_10)
+
+        self.assertEqual(result.values, {"network": "airnow"})
+        self.assertEqual(result.summary["tail_days_with_readings"], 0)
+        self.assertEqual(len(self.daily_requests()), 1)
 
     async def test_readings_through_the_last_day_keep_aqs_without_a_disclosure(self):
         result = await self.choose("2024-06-01", "2024-06-02", today=JUNE_10)
