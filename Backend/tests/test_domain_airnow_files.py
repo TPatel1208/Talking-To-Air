@@ -410,10 +410,89 @@ class DownloadTests(_StoreTest):
         with patch.object(airnow_files.os, "replace", failing_replace):
             result = await self.store.site_list()
 
-        self.assertTrue(result.stale)
+        self.assertEqual((len(result.rows), result.kept, result.stale), (4, False, False))
+        self.assertEqual(result.provenance.last_modified, NEWER)
         self.assertEqual(self.record(relpath), record_before)
         self.assertEqual((self.root / relpath).read_bytes(), SITES)
         self.assertEqual(list((self.root / "staging").iterdir()), [])
+
+
+class UnwritableStoreTests(_StoreTest):
+    LOGGER = "tta_backend.domain.monitors.airnow_files"
+
+    def write_failures(self, logs):
+        return [line for line in logs.output if "airnow_file_write_failed" in line]
+
+    async def test_a_store_that_cannot_write_staging_serves_the_download_unkept(self):
+        # A file where the staging directory belongs, as an unwritable directory would be.
+        (self.root / "staging").write_bytes(b"")
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+
+        with self.assertLogs(self.LOGGER, "WARNING") as logs:
+            first = await self.store.site_list()
+            self.clock.advance(hours=11)
+            again = await self.store.site_list()
+
+        self.assertEqual((len(first.rows), first.kept, first.stale), (97, False, False))
+        self.assertEqual(first.provenance.sha256, hashlib.sha256(SITES).hexdigest())
+        self.assertEqual((again.rows, again.kept), (first.rows, False))
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertEqual(len(self.write_failures(logs)), 1)
+        self.assertFalse((self.root / "sites/Monitoring_Site_Locations_V2.dat").exists())
+
+    async def test_the_held_rows_lapse_with_the_file_s_freshness(self):
+        (self.root / "staging").write_bytes(b"")
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+        await self.store.site_list()
+        self.clock.advance(days=1)
+
+        with self.assertLogs(self.LOGGER, "WARNING") as logs:
+            result = await self.store.site_list()
+
+        self.assertEqual(len(self.fake.requests), 2)
+        self.assertNotIn("If-Modified-Since", self.fake.requests[1].headers)
+        self.assertFalse(result.kept)
+        self.assertEqual(len(self.write_failures(logs)), 1)
+
+    async def test_a_store_root_that_cannot_be_created_serves_all_three_files(self):
+        blocked = self.root / "not-a-directory"
+        blocked.write_bytes(b"")
+        store = self.make_store(root=blocked / "airnow_store")
+        day = NOW.date() - timedelta(days=1)
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+        self.fake.serve(airnow_files.REPORTING_AREA_URL, REPORTING)
+        self.fake.serve(airnow_files.daily_url(day), DAILY)
+
+        with self.assertLogs(self.LOGGER, "WARNING") as logs:
+            results = [await store.site_list(), await store.reporting_areas(), await store.daily(day)]
+            self.clock.advance(minutes=20)
+            again = [await store.site_list(), await store.reporting_areas(), await store.daily(day)]
+
+        self.assertEqual([(len(r.rows), r.kept) for r in results], [(97, False), (18, False), (33, False)])
+        self.assertEqual([r.kept for r in again], [False, False, False])
+        self.assertEqual(len(self.fake.requests), 3)
+        self.assertEqual(len(self.write_failures(logs)), 3)
+
+        self.clock.advance(minutes=15)
+        await store.reporting_areas()
+        await store.daily(day)
+        self.assertEqual(len(self.fake.requests), 4)
+        self.clock.advance(minutes=30)
+        await store.daily(day)
+        self.assertEqual(len(self.fake.requests), 5)
+
+    async def test_a_later_write_that_succeeds_keeps_the_file_again(self):
+        (self.root / "staging").write_bytes(b"")
+        self.fake.serve(airnow_files.SITE_LIST_URL, SITES)
+        await self.store.site_list()
+        (self.root / "staging").unlink()
+        self.clock.advance(days=1)
+
+        result = await self.store.site_list()
+
+        self.assertTrue(result.kept)
+        self.assertEqual((self.root / "sites/Monitoring_Site_Locations_V2.dat").read_bytes(), SITES)
+        self.assertEqual(self.store._held, {})
 
 
 class SiteListFreshnessTests(_StoreTest):

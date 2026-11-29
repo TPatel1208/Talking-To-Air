@@ -407,13 +407,16 @@ class Provenance:
 class FileResult(Generic[RowT]):
     """Parsed rows of one file. ``stale`` is set when a refresh failed and a
     kept copy was used; ``stale_age`` is then the time since AirNow last
-    confirmed it. ``skipped_rows`` counts lines that could not be read."""
+    confirmed it. ``skipped_rows`` counts lines that could not be read.
+    ``kept`` is False when the rows come from a download the store could not
+    write to disk; they are then held in memory only."""
 
     rows: tuple[RowT, ...]
     provenance: Provenance
     stale: bool = False
     stale_age: timedelta | None = None
     skipped_rows: int = 0
+    kept: bool = True
 
 
 @dataclass(frozen=True)
@@ -453,6 +456,26 @@ class _Fetched:
     rows: _Rows
     # Kept files removed to make room, whose parsed rows are then forgotten.
     removed: tuple[str, ...] = ()
+    # False when the download could not be written to the store.
+    kept: bool = True
+
+
+@dataclass(frozen=True)
+class _Held:
+    """Rows held in memory with a provenance newer than any record on disk:
+    a download that could not be written (``kept`` False), or a 304 whose
+    new check time could not be written (``kept`` True)."""
+
+    provenance: Provenance
+    rows: _Rows
+    kept: bool
+
+    def result(self, stale_since: datetime | None = None) -> FileResult[Any]:
+        stale_age = None if stale_since is None else stale_since - self.provenance.checked_at
+        return FileResult(
+            rows=self.rows.rows, provenance=self.provenance, stale=stale_since is not None, stale_age=stale_age,
+            skipped_rows=self.rows.skipped, kept=self.kept,
+        )
 
 
 _NOT_MODIFIED = object()
@@ -500,6 +523,8 @@ class AirNowFileStore:
         self._parsed: dict[str, _Rows] = {}
         self._parsed_daily: OrderedDict[str, _Rows] = OrderedDict()
         self._not_published_until: dict[date, datetime] = {}
+        # Rows the disk does not have, by relpath; at most _PARSED_DAILY_KEPT daily files.
+        self._held: OrderedDict[str, _Held] = OrderedDict()
         self._layout_ready = False
         # Held by every write to the store and by eviction, which run in
         # worker threads, and by the first-use clearing of staging.
@@ -513,16 +538,16 @@ class AirNowFileStore:
         spec = _SITE_LIST
         async with self._lock(spec.relpath):
             now = self._now()
-            record = self._copy(spec)
-            if record is not None and record.checked_at.date() >= now.date():
-                served = await self._serve(spec, record)
+            current = self._current(spec)
+            if current is not None and current.checked_at.date() >= now.date():
+                served = await self._serve_current(spec, current)
                 if served is not None:
                     return served
-                record = None
+                current = None
             try:
-                return await self._refresh(spec, record, now)
+                return await self._refresh(spec, self._copy(spec), now)
             except _RefreshFailed as exc:
-                stale = None if record is None else await self._serve(spec, record, stale_since=now)
+                stale = None if current is None else await self._serve_current(spec, current, stale_since=now)
                 if stale is None:
                     raise AirNowFileUnavailable(f"the AirNow site list could not be fetched: {exc.reason}") from None
                 logger.warning("airnow_site_list_stale reason=%s", exc.reason)
@@ -538,19 +563,19 @@ class AirNowFileStore:
             raise AirNowDailyNotPublished(day)
         async with self._lock(spec.relpath):
             now = self._now()
-            record = self._copy(spec)
-            if record is not None and (self._is_final(day, record) or now - record.checked_at < _DAILY_RECHECK):
-                served = await self._serve(spec, record)
+            current = self._current(spec)
+            if current is not None and (self._is_final(day, current) or now - current.checked_at < _DAILY_RECHECK):
+                served = await self._serve_current(spec, current)
                 if served is not None:
                     return served
-                record = None
+                current = None
             until = self._not_published_until.get(day)
-            if record is None and until is not None and now < until:
+            if current is None and until is not None and now < until:
                 raise AirNowDailyNotPublished(day)
             try:
-                result = await self._refresh(spec, record, now)
+                result = await self._refresh(spec, self._copy(spec), now)
             except _NotFound:
-                if record is None:
+                if current is None:
                     self._not_published_until[day] = now + _NOT_PUBLISHED_FOR
                     raise AirNowDailyNotPublished(day) from None
                 raise AirNowFileUnavailable(f"AirNow no longer serves daily values for {day.isoformat()}") from None
@@ -567,18 +592,18 @@ class AirNowFileStore:
         spec = _REPORTING
         async with self._lock(spec.relpath):
             now = self._now()
-            record = self._copy(spec)
-            if record is not None and now - record.checked_at < _FORECAST_REFRESH:
-                served = await self._serve(spec, record)
+            current = self._current(spec)
+            if current is not None and now - current.checked_at < _FORECAST_REFRESH:
+                served = await self._serve_current(spec, current)
                 if served is not None:
                     return served
-                record = None
+                current = None
             try:
-                return await self._refresh(spec, record, now)
+                return await self._refresh(spec, self._copy(spec), now)
             except _RefreshFailed as exc:
                 stale = None
-                if record is not None and now - record.checked_at < _FORECAST_STALE_LIMIT:
-                    stale = await self._serve(spec, record, stale_since=now)
+                if current is not None and now - current.checked_at < _FORECAST_STALE_LIMIT:
+                    stale = await self._serve_current(spec, current, stale_since=now)
                 if stale is None:
                     raise AirNowFileUnavailable(f"AirNow forecasts could not be fetched: {exc.reason}") from None
                 logger.warning("airnow_forecasts_stale reason=%s", exc.reason)
@@ -688,6 +713,30 @@ class AirNowFileStore:
         self._parsed.pop(relpath, None)
         self._parsed_daily.pop(relpath, None)
 
+    def _current(self, spec: _FileSpec) -> Provenance | None:
+        """The file's newest provenance: rows held in memory, or the kept copy's record."""
+        record = self._copy(spec)
+        held = self._held.get(spec.relpath)
+        if held is not None and (record is None or held.provenance.checked_at >= record.checked_at):
+            self._held.move_to_end(spec.relpath)
+            return held.provenance
+        return record
+
+    async def _serve_current(
+        self, spec: _FileSpec, current: Provenance, *, stale_since: datetime | None = None,
+    ) -> FileResult[Any] | None:
+        held = self._held.get(spec.relpath)
+        if held is not None and held.provenance is current:
+            return held.result(stale_since)
+        return await self._serve(spec, current, stale_since=stale_since)
+
+    def _hold(self, relpath: str, held: _Held) -> None:
+        self._held[relpath] = held
+        self._held.move_to_end(relpath)
+        daily = [key for key in self._held if key.startswith("daily/")]
+        for key in daily[: max(0, len(daily) - _PARSED_DAILY_KEPT)]:
+            del self._held[key]
+
     def _remove_copy_files(self, relpath: str) -> None:
         with self._disk_lock:
             self._remove_files(relpath)
@@ -734,13 +783,27 @@ class AirNowFileStore:
             if served is None:
                 # The copy AirNow confirmed is gone; fetch the whole file.
                 return await self._refresh(spec, None, now)
-            await asyncio.to_thread(self._write_record_locked, spec.relpath, checked)
+            try:
+                await asyncio.to_thread(self._write_record_locked, spec.relpath, checked)
+            except OSError as exc:
+                # Held in memory, so the copy is not checked again on every call.
+                logger.warning("airnow_record_write_failed file=%s error=%s", spec.relpath, exc)
+                rows = _Rows(checked.sha256, served.rows, served.skipped_rows)
+                self._hold(spec.relpath, _Held(checked, rows, kept=True))
+            else:
+                self._held.pop(spec.relpath, None)
             return served
         assert isinstance(outcome, _Fetched)
         for relpath in outcome.removed:
             self._forget(relpath)
-        self._remember(spec.relpath, outcome.rows)
-        return FileResult(rows=outcome.rows.rows, provenance=outcome.provenance, skipped_rows=outcome.rows.skipped)
+        if outcome.kept:
+            self._held.pop(spec.relpath, None)
+            self._remember(spec.relpath, outcome.rows)
+        else:
+            self._hold(spec.relpath, _Held(outcome.provenance, outcome.rows, kept=False))
+        return FileResult(
+            rows=outcome.rows.rows, provenance=outcome.provenance, skipped_rows=outcome.rows.skipped, kept=outcome.kept,
+        )
 
     async def _download(self, spec: _FileSpec, record: Provenance | None, now: datetime) -> object:
         headers = {}
@@ -778,13 +841,12 @@ class AirNowFileStore:
         except AirNowFileInvalid as exc:
             logger.warning("airnow_file_refused file=%s reason=%s", spec.relpath, exc)
             raise _RefreshFailed(f"the downloaded file was refused: {exc}") from None
-        except OSError as exc:
-            logger.warning("airnow_file_write_failed file=%s", spec.relpath, exc_info=True)
-            raise _RefreshFailed(f"the downloaded file could not be stored ({type(exc).__name__})") from None
 
     def _install(self, spec: _FileSpec, content: bytes, last_modified: str | None, now: datetime) -> _Fetched:
         """Validate a download, then move it over the kept copy from staging.
-        The old copy stays in place unless the new one is complete and valid."""
+        The old copy stays in place unless the new one is complete and valid.
+        A valid download the store cannot write is returned with ``kept``
+        False; one log line per download records why."""
         if not content:
             raise AirNowFileInvalid("the file is empty")
         rows = _parse(spec, content)
@@ -797,16 +859,21 @@ class AirNowFileStore:
             size=len(content), sha256=rows.sha256,
         )
         with self._disk_lock:
-            return self._write_copy(spec, content, record, rows)
+            try:
+                return self._write_copy(spec, content, record, rows)
+            except OSError as exc:
+                logger.warning("airnow_file_write_failed file=%s error=%s", spec.relpath, exc)
+                return _Fetched(provenance=record, rows=rows, kept=False)
 
     def _write_copy(self, spec: _FileSpec, content: bytes, record: Provenance, rows: _Rows) -> _Fetched:
+        """Raises OSError when the store cannot be written."""
         self._ensure_layout()
         incoming = len(content) + len(json.dumps(record.to_json(), indent=1))
         fits, evicted = self._make_room(spec.relpath, incoming)
         if not fits:
             # Served from this download alone; the old copy, if any, stays.
             logger.warning("airnow_store_full file=%s bytes=%s cap=%s", spec.relpath, incoming, self._max_bytes)
-            return _Fetched(provenance=record, rows=rows, removed=evicted)
+            return _Fetched(provenance=record, rows=rows, removed=evicted, kept=False)
         path = self._path(spec.relpath)
         path.parent.mkdir(parents=True, exist_ok=True)
         staging = self._staging_path(path.name)
@@ -825,7 +892,10 @@ class AirNowFileStore:
             # The old record does not describe the new file: keep neither.
             self._remove_files(spec.relpath)
             raise
-        stamp_access(str(path))
+        try:
+            stamp_access(str(path))
+        except OSError:
+            pass
         return _Fetched(provenance=record, rows=rows, removed=evicted)
 
     def _write_record_locked(self, relpath: str, record: Provenance) -> None:
