@@ -908,6 +908,68 @@ class HarnessChecksTests(unittest.TestCase):
         self.assertEqual(case_record(score(case, _outcome(), harness=True))["check_set"], "harness")
         self.assertEqual(case_record(score(case, _outcome()))["check_set"], "default")
 
+    def test_an_exploration_is_scored_on_the_explore_checks_where_a_case_has_them(self):
+        from benchmark.scoring import score
+
+        case = self._case("forecast_nyc_tomorrow")
+        other = self._case("plotting_point_timeseries")
+
+        self.assertEqual(score(case, _outcome(), harness=True, explore=True).check_set, "explore")
+        self.assertEqual(score(case, _outcome(), harness=True).check_set, "default")
+        self.assertEqual(score(other, _outcome(), harness=True, explore=True).check_set, "harness")
+
+    def test_an_exploration_that_names_its_own_findings_passes_the_airnow_cases(self):
+        from benchmark.cases import AIRNOW_FORECASTS, AIRNOW_PRELIMINARY
+        from benchmark.scoring import score
+
+        site_list = ("https://files.airnowtech.org/airnow/today/Monitoring_Site_Locations_V2.dat", {})
+        forecast = _outcome(
+            elapsed_seconds=1.0,
+            airnow_calls=[("https://files.airnowtech.org/airnow/today/reportingarea.dat", {})],
+            disclosures=[AIRNOW_FORECASTS, "This forecast was issued on 2026-11-25."],
+            answer_text="Yes - the forecast for tomorrow is Good; the highest AQI in the outlook is 42.",
+            artifact_ids=["artifact_1"],
+            findings=[{"name": "Highest AQI value in 2-day forecast window", "value": 42}],
+        )
+        recent = _outcome(
+            elapsed_seconds=1.0,
+            airnow_calls=[site_list],
+            aqs_calls=[("dailyData/bySite", {})],
+            disclosures=[AIRNOW_PRELIMINARY],
+            answer_text="AirNow's daily OZONE-8HR values ranged from 0.024 to 0.029 ppm.",
+        )
+        certified = _outcome(
+            elapsed_seconds=1.0,
+            aqs_calls=[("dailyData/bySite", {})],
+            answer_text="Daily readings ranged from 0.04 to 0.07 ppm over July 1-7, 2024.",
+            findings=[{"name": "Daily max 8-hr ozone", "value": "0.04 / 0.055 / 0.07", "source_handle": "series_1"}],
+            finding_products={"series_1": "EPA AQS"},
+        )
+        for case_id, outcome in (
+            ("forecast_nyc_tomorrow", forecast),
+            ("ground_network_airnow_recent_day", recent),
+            ("ground_network_aqs_certified", certified),
+        ):
+            with self.subTest(case=case_id):
+                case = self._case(case_id)
+                result = score(case, outcome, harness=True, explore=True)
+                self.assertTrue(result.passed, [r.reason for r in result.check_results if not r.passed])
+                self.assertFalse(score(case, outcome, harness=True).passed)
+
+    def test_the_explore_checks_want_the_reading_itself(self):
+        from benchmark.cases import AIRNOW_PRELIMINARY
+        from benchmark.scoring import score
+
+        case = self._case("ground_network_airnow_recent_day")
+        wrong = _outcome(
+            elapsed_seconds=1.0,
+            airnow_calls=[("https://files.airnowtech.org/airnow/today/Monitoring_Site_Locations_V2.dat", {})],
+            disclosures=[AIRNOW_PRELIMINARY],
+            answer_text="AirNow's daily values ranged from 0.024 to 0.0295 ppm.",
+        )
+
+        self.assertFalse(score(case, wrong, harness=True, explore=True).passed)
+
     def test_the_current_system_keeps_the_original_checks(self):
         from benchmark.scoring import score
 

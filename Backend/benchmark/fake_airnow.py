@@ -31,11 +31,13 @@ AIRNOW_KEY = "benchmark-airnow-key"
 # The days whose daily file was recorded.
 DAILY_DAYS: tuple[date, ...] = (date(2026, 11, 25),)
 
-# The recorded /aq/data/ replies; together they cover 2026-11-18 to 2026-11-27 05:00 UTC over New York City.
+# The recorded /aq/data/ replies over New York City: every pollutant 2026-11-18 to 2026-11-25 17:00 UTC,
+# ozone to 2026-11-27 05:00 and NO2 through 2026-11-26.
 _HOURLY_REPLIES = (
     "data_hourly_nyc_2026112515-17.json",
     "data_ozone_nyc_2026112420-2026112705.json",
     "data_week_nyc_2026111800-2026112423.json",
+    "data_no2_nyc_2026112600-23.json",
 )
 _DAILY_FILES = {date(2026, 11, 25): "daily_data_v2_20261125_nyc.dat"}
 

@@ -114,6 +114,9 @@ class BenchmarkCase:
     checks: tuple[Check, ...]
     # Replaces ``checks`` when a harness adapter (workflow or explore) runs the case.
     harness_checks: tuple[Check, ...] | None = None
+    # Replaces both when the exploration adapter runs the case: an exploration names its own
+    # findings and never runs a workflow step, so these check the answer instead.
+    explore_checks: tuple[Check, ...] | None = None
     # Stub for the EPA AQS request function; None answers every request with an empty success.
     aqs_get: AqsGetHandler | None = None
     patches: tuple[PatchSpec, ...] = field(default_factory=tuple)
@@ -971,6 +974,12 @@ def build_cases(volume) -> list[BenchmarkCase]:
                 FindingsFromProduct("AirNow"),
                 FindingReported("reading_max", AIRNOW_OZONE_MAX, tolerance=1e-9),
             ),
+            explore_checks=(
+                Completed(),
+                AirNowSourceUsed(),
+                Disclosed(AIRNOW_PRELIMINARY),
+                AnswerMatches(r"\b0\.029\b|\b29(?:\.0+)?\s*ppb", "reports the highest reading, 0.029 ppm"),
+            ),
             aqs_get=_unpublished_ozone_aqs_get,
             workflow="monitor-readings",
             workflow_inputs={"pollutant": "o3", "area": "Newark NJ", "dates": _dates(AIRNOW_DAY), "view": "series"},
@@ -989,6 +998,13 @@ def build_cases(volume) -> list[BenchmarkCase]:
                 AirNowSourceNotUsed(),
                 FindingsFromProduct("EPA AQS"),
                 FindingReported("reading_max", max(_OZONE_WEEK.values()), tolerance=1e-9),
+            ),
+            explore_checks=(
+                Completed(),
+                GroundSourceUsed(),
+                AirNowSourceNotUsed(),
+                FindingsFromProduct("EPA AQS"),
+                AnswerMatches(r"\b0\.070?\b", "reports the highest reading, 0.07 ppm"),
             ),
             aqs_get=_certified_ozone_aqs_get,
             workflow="monitor-readings",
@@ -1013,6 +1029,17 @@ def build_cases(volume) -> list[BenchmarkCase]:
                 Disclosed("This forecast was issued on 2026-11-25."),
                 FindingReported("highest_forecast_aqi", 42),
                 FindingReported("worst_forecast_category", "Good"),
+                ChartProduced(),
+            ),
+            explore_checks=(
+                Completed(),
+                AirNowSourceUsed(),
+                GroundSourceNotUsed(),
+                SatelliteSourceNotUsed(),
+                Disclosed(AIRNOW_FORECASTS),
+                Disclosed("This forecast was issued on 2026-11-25."),
+                AnswerMatches(r"\b42\b", "reports the highest forecast AQI, 42"),
+                AnswerMentionsAny(("good",)),
                 ChartProduced(),
             ),
             workflow="aqi-forecast",
