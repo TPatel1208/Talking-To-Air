@@ -203,6 +203,10 @@ services:
       # off every chart ever plotted while the frame axis persists in Postgres
       # and goes on advertising it — and D8 forbids rebuilding the blob.
       - frame_store:/app/frame_store
+      # AirNow's public site list, daily values and forecast files, shared by
+      # every user. Without a volume, a recreate refetches every daily file.
+      # Bounded by AIRNOW_STORE_MAX_BYTES (512 MiB), LRU by last read.
+      - airnow_store:/app/airnow_store
       # Payload files of the harness's derived handles (means, differences,
       # tables), under the path the chat host derives from CUBE_STORE_DIR.
       # Without a volume, a container recreate evicts every derived handle the
@@ -370,6 +374,7 @@ services:
       CUBE_STORE_DIR: /tmp/benchmark/cube_store
       OVERLAY_STORE_DIR: /tmp/benchmark/overlay_store/overlays
       FRAME_STORE_DIR: /tmp/benchmark/frame_store
+      AIRNOW_STORE_DIR: /tmp/benchmark/airnow_store
     volumes:
       - ./Backend:/app
     # The table and each case's details are also saved under
@@ -441,6 +446,8 @@ volumes:
   cube_store:
     driver: local
   frame_store:
+    driver: local
+  airnow_store:
     driver: local
   harness_payloads:
     driver: local

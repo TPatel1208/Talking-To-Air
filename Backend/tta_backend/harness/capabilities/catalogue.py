@@ -7,7 +7,7 @@ from tta_backend.harness.capabilities.operations import group as operations_grou
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
 from tta_backend.harness.capabilities.render import maps, monitor_map, polygon_map, profiles, tables, timeseries
 from tta_backend.harness.capabilities.render import group as render_group
-from tta_backend.harness.capabilities.sources import areas, monitors, satellite, smoke
+from tta_backend.harness.capabilities.sources import airnow, areas, monitors, satellite, smoke
 
 
 def build_registry() -> CapabilityRegistry:
@@ -16,6 +16,7 @@ def build_registry() -> CapabilityRegistry:
         areas.GROUP,
         satellite.GROUP,
         monitors.GROUP,
+        airnow.GROUP,
         smoke.GROUP,
         operations_group.GROUP,
         render_group.GROUP,
@@ -26,6 +27,7 @@ def build_registry() -> CapabilityRegistry:
         areas.CAPABILITIES,
         satellite.CAPABILITIES,
         monitors.CAPABILITIES,
+        airnow.CAPABILITIES,
         smoke.CAPABILITIES,
         reduce.CAPABILITIES,
         compare.CAPABILITIES,

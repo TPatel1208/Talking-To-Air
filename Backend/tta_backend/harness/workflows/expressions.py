@@ -783,6 +783,67 @@ def evaluate_condition(node: Expr, scope: Scope) -> bool:
     return _boolean(evaluate(node, scope), "a condition")
 
 
+class _Unknown:
+    """A value that is not known before the steps run."""
+
+
+_UNKNOWN = _Unknown()
+
+
+def _known(node: Expr, inputs: Mapping[str, Any], limits: Mapping[str, Any]) -> Any:
+    """``node``'s value from the inputs and limits alone, or _UNKNOWN."""
+    if isinstance(node, Const):
+        return node.value
+    if isinstance(node, LimitRef):
+        return limits.get(node.name, _UNKNOWN)
+    if isinstance(node, Ref):
+        if node.root != "input" or node.name not in inputs:
+            return _UNKNOWN
+        value = inputs[node.name]
+        if not node.path:
+            return value
+        try:
+            return walk_path(value, node.dotted_path())
+        except LookupError:
+            return _UNKNOWN
+    if isinstance(node, Func):
+        value = _known(node.arg, inputs, limits)
+        if value is _UNKNOWN:
+            return _UNKNOWN
+        if node.name == "exists":
+            return value is not None
+        return len(value) if isinstance(value, list | tuple) else _UNKNOWN
+    decided = decide(node, inputs, limits)
+    return _UNKNOWN if decided is None else decided
+
+
+def decide(node: Expr, inputs: Mapping[str, Any], limits: Mapping[str, Any]) -> bool | None:
+    """Whether a bound condition holds from the inputs and limits alone, before any step runs.
+
+    None when it turns on a step's result or on an input not in ``inputs``;
+    ``and`` and ``or`` are decided when one side settles them.
+    """
+    if isinstance(node, Not):
+        inner = decide(node.operand, inputs, limits)
+        return None if inner is None else not inner
+    if isinstance(node, And | Or):
+        left, right = decide(node.left, inputs, limits), decide(node.right, inputs, limits)
+        settles = isinstance(node, Or)
+        if settles in (left, right):
+            return settles
+        return None if None in (left, right) else not settles
+    if isinstance(node, Compare):
+        left, right = _known(node.left, inputs, limits), _known(node.right, inputs, limits)
+        if left is _UNKNOWN or right is _UNKNOWN:
+            return None
+        try:
+            return _compare(node.op, left, right)
+        except EvaluationError:
+            return None
+    value = _known(node, inputs, limits)
+    return value if isinstance(value, bool) else None
+
+
 def evaluate_value(node: Value, scope: Scope) -> Any:
     """The plain value of a bound ``with``-style value."""
     if isinstance(node, Const):

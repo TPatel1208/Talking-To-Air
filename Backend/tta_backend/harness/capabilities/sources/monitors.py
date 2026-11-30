@@ -920,6 +920,132 @@ exceedance_days = Capability(
 )
 
 
+# choose_network
+
+# AQS can still lag for a period that ends this recently; an older one is treated as published.
+RECENT_DAYS = 183
+# AirNow serves at most this many days, so a longer period stays on AQS.
+AIRNOW_MAX_DAYS = 31
+# AirNow is used only when AQS has nothing on any of the period's last this many days.
+TAIL_DAYS = 7
+# Pads the box around the listed monitors so a single monitor still has an area.
+_BOX_PAD_DEGREES = 0.01
+
+# Fixed wording for the network rule.
+AIRNOW_USED = "EPA AQS has no readings for {days}, so AirNow preliminary data was used for the whole period."
+AQS_NOT_CONNECTED = (
+    "EPA AQS is not connected for this account, so AirNow preliminary data was used for the whole period."
+)
+AQS_NOT_YET = (
+    "EPA AQS has no readings yet for {days}; recent data usually reaches AQS within a few months, "
+    "and AirNow preliminary data is not mixed with certified data."
+)
+
+
+class NetworkParams(_Dates):
+    area: Annotated[str, handle_param("polygons")]
+    network: Literal["auto", "aqs", "airnow"] = Field(
+        default="auto", description="The network the user named, or auto to choose by the rule.",
+    )
+
+
+async def _days_with_readings(
+    call: Call[NetworkParams], pollutant: AqsPollutant, first: datetime.date, last: datetime.date,
+) -> tuple[int, set[str]]:
+    """How many monitors ``find`` would list for the period, and the days from ``first`` to ``last``
+    on which AQS has daily readings at them.
+
+    The days come from one daily request over the box around those monitors (one per calendar
+    year), not one per monitor, since AQS paces each key to a few requests a minute.
+    """
+    p = call.params
+    area = await _area_target(call)
+    assert area.bounds is not None
+    west, south, east, north = area.bounds
+    fetch = _fetch(call)
+    found = await queries.fetch_active_monitors(
+        fetch, parsing.enforce_min_bbox([south, north, west, east]), pollutant.param_code,
+        p.start.strftime("%Y%m%d"), p.end.strftime("%Y%m%d"), MAX_MONITORS, count_sites=True,
+    )
+    nearest = parsing.nearest_k(found, (south + north) / 2, (west + east) / 2, len(found))
+    listed: dict[str, dict[str, Any]] = {}
+    for monitor in nearest:
+        listed.setdefault(parsing.site_id(monitor), monitor)
+    ids = tuple(listed)[:MAX_MONITORS]
+    if not ids:
+        return 0, set()
+    lats = [float(listed[i]["latitude"]) for i in ids]
+    lons = [float(listed[i]["longitude"]) for i in ids]
+    box = (min(lons) - _BOX_PAD_DEGREES, min(lats) - _BOX_PAD_DEGREES,
+           max(lons) + _BOX_PAD_DEGREES, max(lats) + _BOX_PAD_DEGREES)
+    target = _Target((), box, {"monitors": list(ids)})
+    spans = _check_size(call, target, first, last)
+    standard = pollutant.standard()
+    rows = (await _summary_rows(fetch, "dailyData", pollutant, standard, target, spans, call.today)).rows
+    wanted = {(first + datetime.timedelta(days=n)).isoformat() for n in range((last - first).days + 1)}
+    # The box can hold other monitors; only those find would list count.
+    days = {
+        str(row.get("date_local")) for row in rows
+        if parsing.site_id(row) in ids
+        and str(row.get("date_local")) in wanted and _field_value(standard.daily_field, row) is not None
+    }
+    return len(ids), days
+
+
+async def _choose_network(call: Call[NetworkParams]) -> CapabilityResult:
+    """EPA AQS or AirNow for the whole period, and the disclosure that explains the choice.
+
+    A named network is used as named. Otherwise AirNow only when the period ends within
+    RECENT_DAYS of today, is at most AIRNOW_MAX_DAYS long, and AQS has no readings on any of
+    its last TAIL_DAYS days; or when the user has no epa_aqs connector, in which case nothing
+    is asked of AQS.
+    """
+    p = call.params
+    if p.network != "auto":
+        return CapabilityResult(status="done", summary={"named": True}, values={"network": p.network})
+    if not call.connected:
+        return CapabilityResult(
+            status="done", summary={"named": False, "connected": False}, values={"network": "airnow"},
+            disclosures=(AQS_NOT_CONNECTED,),
+        )
+    length = (p.end - p.start).days + 1
+    recent = (call.today - p.end).days <= RECENT_DAYS
+    summary: dict[str, JsonValue] = {"named": False, "connected": True, "recent": recent, "days": length}
+    if not recent:
+        return CapabilityResult(status="done", summary=summary, values={"network": "aqs"})
+    first = max(p.start, p.end - datetime.timedelta(days=TAIL_DAYS - 1))
+    monitors, days = await _days_with_readings(call, _pollutant(p.pollutant), first, p.end)
+    summary.update({"monitors": monitors, "tail_start": first.isoformat(), "tail_days_with_readings": len(days)})
+    if not days and length <= AIRNOW_MAX_DAYS:
+        return CapabilityResult(
+            status="done", summary=summary, values={"network": "airnow"},
+            disclosures=(AIRNOW_USED.format(days=_period_text(first, p.end)),),
+        )
+    # AQS, saying so when the end of the period has not reached it yet.
+    latest = max((datetime.date.fromisoformat(day) for day in days), default=first - datetime.timedelta(days=1))
+    disclosures: tuple[str, ...] = ()
+    if latest < p.end:
+        disclosures = (AQS_NOT_YET.format(days=_period_text(latest + datetime.timedelta(days=1), p.end)),)
+    return CapabilityResult(status="done", summary=summary, values={"network": "aqs"}, disclosures=disclosures)
+
+
+choose_network = Capability(
+    name="sources.monitors.choose_network",
+    description="Choose EPA AQS or AirNow for a pollutant near an area over a period, by the monitor network rule, with the disclosure that explains the choice.",
+    params=NetworkParams,
+    output_kind=None,
+    label="Choosing the monitor network",
+    method="The {network} monitor network was chosen for {pollutant} from {start} to {end}.",
+    retrieves=True,
+    retry_safe=True,
+    connector=CONNECTOR,
+    # Without the connector it chooses AirNow and says why.
+    connector_required=False,
+    workflow_only=True,
+    run=_choose_network,
+)
+
+
 CAPABILITIES: tuple[Capability[Any], ...] = (
     find,
     readings,
@@ -927,4 +1053,5 @@ CAPABILITIES: tuple[Capability[Any], ...] = (
     quarterly_summary,
     annual_summary,
     exceedance_days,
+    choose_network,
 )

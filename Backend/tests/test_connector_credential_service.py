@@ -260,5 +260,58 @@ class AqsCredentialInjectorTests(unittest.IsolatedAsyncioTestCase):
         set_status.assert_awaited_once_with("user-1", "epa_aqs", "error")
 
 
+class AirNowKeyInjectorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resolves_the_users_bare_key_from_their_airnow_row(self):
+        from tta_backend.services.connector_credential_service import AirNowKeyInjector
+
+        settings = _settings_with_key()
+        fetch = AsyncMock(return_value=_aqs_row(settings, secret="my-airnow-key"))
+        with patch("tta_backend.services.connector_credential_service.get_connector_secret_row", fetch):
+            key = await AirNowKeyInjector(settings).resolve_key("user-1")
+
+        self.assertEqual(key, "my-airnow-key")
+        fetch.assert_awaited_once_with("user-1", "airnow")
+
+    async def test_a_row_without_expiry_is_live(self):
+        from tta_backend.services.connector_credential_service import AirNowKeyInjector
+
+        settings = _settings_with_key()
+        row = _aqs_row(settings, secret="k", expires_at=None)
+        with patch("tta_backend.services.connector_credential_service.get_connector_secret_row", AsyncMock(return_value=row)):
+            self.assertEqual(await AirNowKeyInjector(settings).resolve_key("user-1"), "k")
+
+    async def test_no_row_or_an_errored_row_resolves_to_none(self):
+        from tta_backend.services.connector_credential_service import AirNowKeyInjector
+
+        settings = _settings_with_key()
+        errored = _aqs_row(settings, secret="k", status="error")
+        for row in (None, errored):
+            with patch("tta_backend.services.connector_credential_service.get_connector_secret_row", AsyncMock(return_value=row)):
+                self.assertIsNone(await AirNowKeyInjector(settings).resolve_key("user-1"))
+
+    async def test_invalidate_drops_the_cached_row(self):
+        from tta_backend.services.connector_credential_service import AirNowKeyInjector
+
+        settings = _settings_with_key()
+        fetch = AsyncMock(side_effect=[_aqs_row(settings, secret="old"), None])
+        injector = AirNowKeyInjector(settings)
+        with patch("tta_backend.services.connector_credential_service.get_connector_secret_row", fetch):
+            self.assertEqual(await injector.resolve_key("user-1"), "old")
+            self.assertEqual(await injector.resolve_key("user-1"), "old")
+            injector.invalidate("user-1")
+            self.assertIsNone(await injector.resolve_key("user-1"))
+
+        self.assertEqual(fetch.await_count, 2)
+
+    async def test_mark_invalid_flips_the_airnow_row(self):
+        from tta_backend.services.connector_credential_service import AirNowKeyInjector
+
+        set_status = AsyncMock()
+        with patch("tta_backend.services.connector_credential_service.set_connector_status", set_status):
+            await AirNowKeyInjector(_settings_with_key()).mark_invalid("user-1")
+
+        set_status.assert_awaited_once_with("user-1", "airnow", "error")
+
+
 if __name__ == "__main__":
     unittest.main()

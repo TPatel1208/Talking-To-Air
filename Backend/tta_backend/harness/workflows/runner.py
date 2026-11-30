@@ -244,7 +244,7 @@ class WorkflowRunner:
     async def _run(self, env: RunEnv, workflow: CompiledWorkflow, raw: Mapping[str, Any]) -> Result:
         spec = workflow.spec
         self._announce(env, spec)
-        missing = [name for name in sorted(spec.connectors(self._capabilities))
+        missing = [name for name in sorted(spec.required_connectors(self._capabilities, raw))
                    if not await env.context.credentials.secret(name)]
         if missing:
             return await self._finish(env, spec, "needs_input", reason=connect_reason(missing))

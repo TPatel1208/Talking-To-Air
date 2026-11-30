@@ -10,8 +10,8 @@ from benchmark.outcome import Outcome
 from benchmark.pricing import CostEstimate, estimate_cost
 
 # Passing needs this many of TOTAL_CASES. Provisional until a live run confirms it.
-PASS_THRESHOLD = 20
-TOTAL_CASES = 23
+PASS_THRESHOLD = 23
+TOTAL_CASES = 26
 
 # Per-category wall-clock budgets in seconds. They apply against the fake data
 # service, so they measure the system's own overhead, not NASA's. A case over
@@ -36,6 +36,9 @@ CATEGORY_BUDGETS: dict[str, float] = {
     "region_refusal": 45.0,
     # Two turns, the second answering the first's question; not measured on the chat system, so provisional.
     "event_comparison": 90.0,
+    # AirNow cases, not measured on the chat system: provisional until a live run measures them.
+    "ground_network": 20.0,
+    "forecast": 15.0,
 }
 
 
@@ -46,7 +49,7 @@ class CaseResult:
     check_results: list[CheckResult] = field(default_factory=list)
     within_budget: bool = True
     passed: bool = False
-    # Which checks scored it: "harness" when the case's harness_checks did, else "default".
+    # Which checks scored it: "explore" or "harness" when the case's explore_checks or harness_checks did, else "default".
     check_set: str = "default"
 
     @property
@@ -54,10 +57,14 @@ class CaseResult:
         return next((result for result in self.check_results if not result.passed), None)
 
 
-def score(case: BenchmarkCase, outcome: Outcome, *, harness: bool = False) -> CaseResult:
-    """Score ``outcome``; a harness adapter's run uses the case's ``harness_checks`` when it has them."""
-    use_harness = harness and case.harness_checks is not None
-    checks = case.harness_checks if use_harness else case.checks
+def score(case: BenchmarkCase, outcome: Outcome, *, harness: bool = False, explore: bool = False) -> CaseResult:
+    """Score ``outcome``; a harness adapter's run uses the case's ``harness_checks`` when it has them,
+    and the exploration adapter's run its ``explore_checks`` before those."""
+    check_set, checks = "default", case.checks
+    if explore and case.explore_checks is not None:
+        check_set, checks = "explore", case.explore_checks
+    elif harness and case.harness_checks is not None:
+        check_set, checks = "harness", case.harness_checks
     check_results = [check.evaluate(outcome) for check in checks]
     within_budget = outcome.elapsed_seconds <= CATEGORY_BUDGETS[case.category]
     return CaseResult(
@@ -66,7 +73,7 @@ def score(case: BenchmarkCase, outcome: Outcome, *, harness: bool = False) -> Ca
         check_results=check_results,
         within_budget=within_budget,
         passed=all(result.passed for result in check_results) and within_budget,
-        check_set="harness" if use_harness else "default",
+        check_set=check_set,
     )
 
 

@@ -1,7 +1,8 @@
 """Resolves a connected user's decrypted connector secret for per-call
 injection -- the Earthdata token into the workspace-binding wrapper
 (earthdata_mcp/workspace.py), the EPA AQS email + key into the harness's
-monitor sources (services/harness_chat.py's ConnectorCredentials). There is
+monitor sources, the AirNow key into the AirNow source (both through
+services/harness_chat.py's ConnectorCredentials). There is
 no application-level fallback: a user without the connector has no secret.
 
 A short-TTL in-process cache holds the *encrypted* row per user; decryption
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 CONNECTOR_TYPE_EARTHDATA = "earthdata"
 CONNECTOR_TYPE_EPA_AQS = "epa_aqs"
+CONNECTOR_TYPE_AIRNOW = "airnow"
 DEFAULT_CACHE_TTL_SECONDS = 30.0
 
 
@@ -177,3 +179,23 @@ def get_aqs_credential_injector() -> AqsCredentialInjector:
     """The one process-wide instance, shared by the chat host (which
     resolves through it) and api.py (which invalidates it)."""
     return AqsCredentialInjector(get_settings())
+
+
+class AirNowKeyInjector(_ConnectorSecretInjector):
+    """Resolves a researcher's own AirNow API key, stored as the bare key by
+    api.py's PUT /connectors/airnow/key."""
+
+    connector_type = CONNECTOR_TYPE_AIRNOW
+    expiry_required = False
+    decrypt_failed_event = "airnow_key_decrypt_failed"
+
+    async def resolve_key(self, user_id: str) -> str | None:
+        secret = await self._resolve_secret(user_id)
+        return secret or None
+
+
+@cache
+def get_airnow_key_injector() -> AirNowKeyInjector:
+    """The one process-wide instance, shared by the chat host (which
+    resolves through it) and api.py (which invalidates it)."""
+    return AirNowKeyInjector(get_settings())

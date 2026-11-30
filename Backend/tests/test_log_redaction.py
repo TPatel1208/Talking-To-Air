@@ -177,6 +177,19 @@ class BackendLogLineTests(_LoggingSandbox):
         self.assertIn("key=REDACTED", output)
         self.assertNotIn(AQS_KEY, output)
 
+    def test_the_airnow_api_key_in_a_request_line_is_redacted(self):
+        stream = self._configure_capturing()
+
+        logging.getLogger("httpx").info(
+            "HTTP Request: GET https://www.airnowapi.org/aq/data/?parameters=OZONE&BBOX=-74.3,40.5,-73.7,40.95"
+            "&API_KEY=%s \"HTTP/1.1 200 OK\"", AQS_KEY,
+        )
+
+        output = stream.getvalue()
+        self.assertIn("API_KEY=REDACTED", output)
+        self.assertIn("parameters=OZONE", output)
+        self.assertNotIn(AQS_KEY, output)
+
     def test_reconfiguring_does_not_stack_filters(self):
         from tta_backend.infrastructure.logging import configure_logging
 

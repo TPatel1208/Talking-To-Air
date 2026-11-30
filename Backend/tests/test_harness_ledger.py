@@ -6,7 +6,9 @@ from typing import Any
 
 from tests.test_harness_sources_satellite import NO2
 from tests.test_harness_specialists import Model, call_on_area, choice_of, final
-from tests.test_harness_workflow_packs_run import JULY, JUNE, SMOKE_DATE, PackRun
+from tests.test_harness_sources_airnow import KEY as AIRNOW_KEY
+from tests.test_harness_sources_airnow import NOW as AIRNOW_NOW
+from tests.test_harness_workflow_packs_run import AQS_SECRET, EDL_SECRET, JULY, JUNE, SMOKE_DATE, PackRun, use_airnow_fakes
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.context import Ledger, LedgerArea, LedgerChart, LedgerHandle, build_ledger, render_ledger
 from tta_backend.harness.context.ledger import ANSWER_ADVICE, ANSWER_SHAPES, EMPTY, HEADING
@@ -16,13 +18,14 @@ from tta_backend.harness.models import NO_BACKOFF
 from tta_backend.harness.results import Result
 from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.specialists import ExploreLimits, ExploreTask, explore
-from tta_backend.harness.testing import TEST_LIMITS, ScriptedModels, box_region, env_factory, tool_call
+from tta_backend.harness.testing import TEST_LIMITS, ScriptedModels, StaticCredentials, box_region, env_factory, tool_call
 from tta_backend.harness.trace import TraceEntry
 from tta_backend.harness.workflows.runner import JOB_WAITING
 
 GET_DATA = "sources.satellite.get_data"
 RESOLVE = "sources.areas.resolve"
 FIND = "sources.monitors.find"
+FIND_AIRNOW = "sources.airnow.find"
 MAP = {"quantity": NO2, "area": "NJ", "dates": JUNE}
 GROUND = {"pollutant": "o3", "area": "NJ", "dates": {"start": "2024-06-01", "end": "2024-06-02"}, "view": "map"}
 # A retrieval that never finishes, for runs that end waiting.
@@ -167,6 +170,30 @@ class SectionTests(LedgerCase):
         self.assertNotIn(points, [h.id for h in ledger.handles])
         self.assertEqual(self.section(render_ledger(ledger), "Monitors:"), [
             f"- {points}: 2 o3 monitors in New Jersey ({area}), 2024-06-01 to 2024-06-02; "
+            f"monitor ids {', '.join(ids)} (run {run})",
+        ])
+
+    async def test_airnow_monitors_are_listed_with_their_ids_and_the_network_named(self):
+        use_airnow_fakes(self)
+        self.f.context = dataclasses.replace(
+            self.f.context, clock=TickingClock(AIRNOW_NOW),
+            credentials=StaticCredentials({"earthdata": EDL_SECRET, "epa_aqs": AQS_SECRET, "airnow": AIRNOW_KEY}),
+        )
+        inputs = {**GROUND, "dates": {"start": "2026-11-25", "end": "2026-11-25"}, "view": "series", "network": "airnow"}
+        result = await self.f.runner.start(self.f.context, self.f.build, "monitor-readings", 4, inputs)
+        self.assertEqual(result.status, "done", result.reason)
+        run, area = result.trace_id, await self.area_of(result.trace_id)
+        [find] = await self.done_entries(run, FIND_AIRNOW)
+        points, ids = find.result["handle"], find.result["values"]["monitor_ids"]
+        self.assertTrue(ids)
+
+        ledger = await self.ledger()
+        [monitors] = ledger.monitors
+        self.assertEqual((monitors.handle, monitors.monitor_ids, monitors.area, monitors.pollutant, monitors.network),
+                         (points, tuple(ids), area, "o3", "AirNow"))
+        self.assertNotIn(points, [h.id for h in ledger.handles])
+        self.assertEqual(self.section(render_ledger(ledger), "Monitors:"), [
+            f"- {points}: {len(ids)} o3 AirNow monitors in New Jersey ({area}); "
             f"monitor ids {', '.join(ids)} (run {run})",
         ])
 

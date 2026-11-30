@@ -20,7 +20,7 @@ def _contains_nul(value: Any) -> bool:
 
 
 # The connectors a result can stop for, as the frontend's connectors UI names them.
-ConnectorName = Literal["earthdata", "epa_aqs"]
+ConnectorName = Literal["earthdata", "epa_aqs", "airnow"]
 
 
 class TranscriptResult(BaseModel):

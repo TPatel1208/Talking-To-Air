@@ -2,8 +2,9 @@
 
 On disk a pack holds ``<root>/<pack>/notes/<id>.md``: YAML frontmatter, then a
 short markdown body. The frontmatter has ``id`` (the file stem), ``title`` and
-at least one of ``datasets`` (dataset registry keys), ``quantities`` (the
-registry's canonical quantities) and ``pollutants`` (keys of ``standards.yaml``).
+at least one of ``datasets`` (dataset registry keys, or a ``SOURCE_PRODUCTS``
+name), ``quantities`` (the registry's canonical quantities) and ``pollutants``
+(keys of ``standards.yaml``).
 A note applies when any of its keys is in play.
 
 Every problem found is a ``NoteError``; all of them under a root are raised
@@ -33,6 +34,9 @@ MAX_BODY_CHARS = 1000
 _ID = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
 _FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z", re.DOTALL)
 _ERROR_PREFIX = "Value error, "
+# Products a source records on its results that are not in the dataset
+# registry; a note keyed to one applies to that source's results.
+SOURCE_PRODUCTS = frozenset({"AirNow"})
 
 
 class NoteError(Exception):
@@ -215,7 +219,7 @@ def load_note(
     known_quantities = {cfg.quantity for cfg in datasets.values() if cfg.quantity is not None}
     known_pollutants = set(load_standards()) if pollutants is None else set(pollutants)
     for key in front.datasets:
-        if key not in datasets:
+        if key not in datasets and key not in SOURCE_PRODUCTS:
             add(f"dataset {key} is not in the dataset registry")
     for key in front.quantities:
         if key not in known_quantities:

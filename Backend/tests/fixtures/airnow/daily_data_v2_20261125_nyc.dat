@@ -1,0 +1,33 @@
+11/25/26|340030010|Fort Lee Near Road|CO-8hr|PPM|0.3|1|New Jersey Dept. of Environmental Protection|3|0|40.853550|-73.966100|840340030010
+11/25/26|340030010|Fort Lee Near Road|PM2.5-24hr|UG/M3|4.1|24|New Jersey Dept. of Environmental Protection|23|0|40.853550|-73.966100|840340030010
+11/25/26|340170006|Bayonne|OZONE-1HR|PPB|24|1|New Jersey Dept. of Environmental Protection|-999|-999|40.670250|-74.126083|840340170006
+11/25/26|340170006|Bayonne|OZONE-8HR|PPB|27|8|New Jersey Dept. of Environmental Protection|25|0|40.670250|-74.126083|840340170006
+11/25/26|340170006|Bayonne|SO2-24HR|PPB|0|24|New Jersey Dept. of Environmental Protection|-999|-999|40.670250|-74.126083|840340170006
+11/25/26|340171002|Jersey City|CO-8hr|PPM|0.4|1|New Jersey Dept. of Environmental Protection|5|0|40.731689|-74.066566|840340171002
+11/25/26|340171002|Jersey City|SO2-24HR|PPB|0|24|New Jersey Dept. of Environmental Protection|-999|-999|40.731689|-74.066566|840340171002
+11/25/26|340171003|Jersey City FH|PM2.5-24hr|UG/M3|6.3|24|New Jersey Dept. of Environmental Protection|35|0|40.725452|-74.052292|840340171003
+11/25/26|340390004|Elizabeth Trailer|CO-8hr|PPM|0.3|1|New Jersey Dept. of Environmental Protection|3|0|40.641441|-74.208366|840340390004
+11/25/26|340390004|Elizabeth Trailer|PM2.5-24hr|UG/M3|3|24|New Jersey Dept. of Environmental Protection|17|0|40.641441|-74.208366|840340390004
+11/25/26|340390004|Elizabeth Trailer|SO2-24HR|PPB|0.9|24|New Jersey Dept. of Environmental Protection|-999|-999|40.641441|-74.208366|840340390004
+11/25/26|340392003|Rahway PM|PM2.5-24hr|UG/M3|5.7|24|New Jersey Dept. of Environmental Protection|32|0|40.603943|-74.276176|840340392003
+11/25/26|360050110|Bronx - IS52|OZONE-1HR|PPB|27|1|New York Dept. of Environmental Conservation|-999|-999|40.816101|-73.902199|840360050110
+11/25/26|360050110|Bronx - IS52|OZONE-8HR|PPB|26|8|New York Dept. of Environmental Conservation|24|0|40.816101|-73.902199|840360050110
+11/25/26|360050110|Bronx - IS52|PM2.5-24hr|UG/M3|4.1|24|New York Dept. of Environmental Conservation|23|0|40.816101|-73.902199|840360050110
+11/25/26|360050112|Bronx - IS74|PM2.5-24hr|UG/M3|4.1|24|New York Dept. of Environmental Conservation|23|0|40.814701|-73.886703|840360050112
+11/25/26|360050133|Pfizer Lab|OZONE-1HR|PPB|32|1|New York Dept. of Environmental Conservation|-999|-999|40.868000|-73.878200|840360050133
+11/25/26|360050133|Pfizer Lab|OZONE-8HR|PPB|29|8|New York Dept. of Environmental Conservation|27|0|40.868000|-73.878200|840360050133
+11/25/26|360470052|Bklyn - PS 314|PM2.5-24hr|UG/M3|4.2|24|New York Dept. of Environmental Conservation|23|0|40.641819|-74.018707|840360470052
+11/25/26|360470118|Bklyn - PS274|PM2.5-24hr|UG/M3|4.2|24|New York Dept. of Environmental Conservation|23|0|40.694401|-73.928596|840360470118
+11/25/26|360610115|Manhattan/IS143|PM2.5-24hr|UG/M3|4.6|24|New York Dept. of Environmental Conservation|26|0|40.849200|-73.931900|840360610115
+11/25/26|360610135|CCNY|OZONE-1HR|PPB|26|1|New York Dept. of Environmental Conservation|-999|-999|40.819700|-73.948100|840360610135
+11/25/26|360610135|CCNY|OZONE-8HR|PPB|24|8|New York Dept. of Environmental Conservation|22|0|40.819700|-73.948100|840360610135
+11/25/26|360610135|CCNY|PM2.5-24hr|UG/M3|3.8|24|New York Dept. of Environmental Conservation|21|0|40.819700|-73.948100|840360610135
+11/25/26|360810120|Maspeth|PM2.5-24hr|UG/M3|4.8|24|New York Dept. of Environmental Conservation|27|0|40.726900|-73.893300|840360810120
+11/25/26|360810124|Queens|PM2.5-24hr|UG/M3|3.1|24|New York Dept. of Environmental Conservation|17|0|40.737500|-73.824400|840360810124
+11/25/26|360810125|Queens Near-road|PM2.5-24hr|UG/M3|3.7|24|New York Dept. of Environmental Conservation|21|0|40.739264|-73.817694|840360810125
+11/25/26|840340130017|Newark Chestnut|OZONE-1HR|PPB|25|1|New Jersey Dept. of Environmental Protection|-999|-999|40.727360|-74.174470|840340130017
+11/25/26|840340130017|Newark Chestnut|OZONE-8HR|PPB|27|8|New Jersey Dept. of Environmental Protection|25|0|40.727360|-74.174470|840340130017
+11/25/26|840340130017|Newark Chestnut|PM2.5-24hr|UG/M3|5.8|24|New Jersey Dept. of Environmental Protection|32|0|40.727360|-74.174470|840340130017
+11/25/26|840340170008|Union City High School|PM2.5-24hr|UG/M3|4.7|24|New Jersey Dept. of Environmental Protection|26|0|40.770908|-74.036218|840340170008
+11/25/26|840340310005|Paterson|PM2.5-24hr|UG/M3|4.5|24|New Jersey Dept. of Environmental Protection|25|0|40.918381|-74.168092|840340310005
+11/25/26|840360850055|Port Richmond|PM2.5-24hr|UG/M3|4.8|24|New York Dept. of Environmental Conservation|27|0|40.633060|-74.137156|840360850055

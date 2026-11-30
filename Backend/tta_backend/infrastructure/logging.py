@@ -8,12 +8,12 @@ from datetime import datetime, timezone
 
 from tta_backend.infrastructure.settings import Settings, get_settings
 
-# EPA AQS authenticates with email= and key= query parameters, so every AQS
-# request URL carries the credential -- in httpx's INFO request line, in the
-# Header EPA echoes back, and in httpx exception messages. Only the values
-# go; the rest of the query stays readable for debugging. The [?&] anchor
-# keeps look-alikes such as monkey= or api_key= untouched.
-_CREDENTIAL_QUERY_PARAM = re.compile(r"([?&](?:email|key)=)[^&\s'\"#]+")
+# EPA AQS authenticates with email= and key= query parameters and AirNow
+# with API_KEY=, so their request URLs carry the credential -- in httpx's INFO
+# request line, in the Header EPA echoes back, and in httpx exception
+# messages. Only the values go; the rest of the query stays readable for
+# debugging. The [?&] anchor keeps look-alikes such as monkey= untouched.
+_CREDENTIAL_QUERY_PARAM = re.compile(r"([?&](?:email|key|api_key)=)[^&\s'\"#]+", re.IGNORECASE)
 
 # Loggers whose records can carry request URLs. A filter here redacts the
 # record itself, so it holds for every handler, including ones added later.

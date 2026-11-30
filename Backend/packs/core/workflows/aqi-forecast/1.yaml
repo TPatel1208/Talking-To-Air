@@ -1,0 +1,30 @@
+name: aqi-forecast
+version: 1
+status: draft
+description: The AQI forecasts state and local agencies issue through AirNow for the reporting areas near a place, for today and the following days, as a table.
+examples:
+  - Is tomorrow's air quality forecast to be good in New York City?
+  - What is the AQI forecast for Newark for the next three days?
+  - Will there be an air quality alert in Houston tomorrow?
+
+inputs:
+  area: {type: area, ask: "Which place?"}
+  # How many days of forecast, counting today.
+  days: {type: number, default: 2, min: 1, max: 6}
+
+steps:
+  - id: forecast
+    use: sources.airnow.forecast
+    with: {area: $area, days: $days}
+  - id: figure
+    use: render.table
+    with: {table: $forecast}
+
+outputs:
+  findings:
+    - {name: reporting_areas, value: $forecast.summary.areas, unit: areas}
+    - {name: highest_forecast_aqi, value: $forecast.summary.highest_aqi, unit: AQI, when: $forecast.summary.highest_aqi_date, optional: true}
+    - {name: highest_forecast_aqi_category, value: $forecast.summary.highest_aqi_category, when: $forecast.summary.highest_aqi_date, optional: true}
+    - {name: worst_forecast_category, value: $forecast.summary.worst_category, optional: true}
+  figures: [$figure]
+  data: [$forecast]

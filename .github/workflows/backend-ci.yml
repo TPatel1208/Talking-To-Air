@@ -102,6 +102,10 @@ jobs:
       - name: Type check backend
         run: python -m mypy Backend/tta_backend --config-file Backend/mypy.ini
 
+      # The benchmark, under the same strict settings.
+      - name: Type check benchmark
+        run: python -m mypy Backend/benchmark --config-file Backend/mypy.ini
+
       # pytest, not `unittest discover`: the suite's bootstrap lives in
       # Backend/conftest.py, which only pytest loads. Under unittest CI ran
       # without it and paid for it three ways:

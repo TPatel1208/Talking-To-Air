@@ -27,13 +27,17 @@ export function isConnectorLinked(connector) {
 }
 
 // The inputs a card's form shows, by the registry's auth_method: "token"
-// pastes one token, "email_key" (EPA AQS) takes the signup email and key.
+// pastes one token, "email_key" (EPA AQS) takes the signup email and key,
+// "api_key" (AirNow) takes one key.
 export function credentialFields(connector) {
   if (connector?.auth_method === 'email_key') {
     return [
       { name: 'email', type: 'email', placeholder: 'Email you signed up with', autoComplete: 'email' },
       { name: 'key', type: 'password', placeholder: 'API key EPA emailed you', autoComplete: 'off' },
     ]
+  }
+  if (connector?.auth_method === 'api_key') {
+    return [{ name: 'key', type: 'password', placeholder: 'API key AirNow emailed you', autoComplete: 'off' }]
   }
   return [{ name: 'token', type: 'password', placeholder: 'Paste your token', autoComplete: 'off' }]
 }
@@ -47,7 +51,8 @@ export function buildCredentialRequest(connector, values) {
     if (!value) return null
     body[field.name] = value
   }
-  const endpoint = connector?.auth_method === 'email_key' ? 'credentials' : 'token'
+  const endpoints = { email_key: 'credentials', api_key: 'key' }
+  const endpoint = endpoints[connector?.auth_method] || 'token'
   return { path: `/connectors/${connector.connector_type}/${endpoint}`, body }
 }
 

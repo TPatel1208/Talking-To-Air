@@ -16,7 +16,9 @@ Derived facts the compiler and runner use:
 - ``runnable`` / ``not_runnable_reason``: ``for_each`` and the ``workflow``
   kind are parsed and checked but the runner refuses them.
 - ``approved_for(step_id)``: the products the runner passes as ``approved``.
-- ``connectors(capabilities)`` and ``mode()``.
+- ``connectors(capabilities)``, every connector a step may need;
+  ``required_connectors(capabilities, inputs)``, those a run needs before it
+  starts; and ``mode()``.
 
 Output entries in ``figures``, ``data`` and ``interpretation`` are written as a
 reference (``$figure``) or as ``{from: $figure, optional: true}`` for one that
@@ -68,6 +70,7 @@ from tta_backend.harness.workflows.expressions import (
     Template,
     Value,
     bind,
+    decide,
     parse_condition,
     parse_reference,
     parse_template,
@@ -588,9 +591,19 @@ class Outputs(_Model):
     def _something(self) -> Self:
         if not (self.findings or self.figures or self.data or self.interpretation):
             raise ValueError("outputs declare at least one finding, figure, data entry or interpretation")
-        names = [finding.name for finding in self.findings]
-        if len(set(names)) != len(names):
-            raise ValueError("finding names are unique")
+        by_name: dict[str, list[FindingSpec]] = {}
+        for finding in self.findings:
+            by_name.setdefault(finding.name, []).append(finding)
+        for same in by_name.values():
+            if len(same) == 1:
+                continue
+            # One name for the same value from alternative branches, such as two networks' readings.
+            if not all(finding.optional for finding in same):
+                raise ValueError("a finding name is used more than once only when every finding of that name is optional")
+            read = [parse_reference(finding.value) for finding in same]
+            names = [node.name for node in read if isinstance(node, Ref)]
+            if len(names) != len(read) or len(set(names)) != len(names):
+                raise ValueError("findings that share a name read different steps")
         return self
 
 
@@ -984,10 +997,51 @@ class WorkflowSpec(_Model):
         return REGISTRY_DEFAULT if isinstance(listed, str) else list(listed)
 
     def connectors(self, capabilities: CapabilityRegistry) -> frozenset[str]:
-        """The connectors the ``use`` steps' capabilities require."""
+        """The connectors the ``use`` steps' capabilities require, whichever steps run."""
         found: set[str] = set()
         for step in self.steps:
             if isinstance(step, UseStep):
+                capability = capabilities.get(step.use)
+                if capability.connector is not None and capability.connector_required:
+                    found.add(capability.connector)
+        return frozenset(found)
+
+    def required_connectors(
+        self, capabilities: CapabilityRegistry, inputs: Mapping[str, Any] | None = None,
+    ) -> frozenset[str]:
+        """The connectors a run with ``inputs`` needs before its first step.
+
+        Those of the ``use`` steps sure to run: required, with a ``when`` that
+        holds on the inputs alone (an input not given takes its default), and
+        reading only steps sure to run. A condition that turns on a step's
+        result is not decided yet, so a step behind it needs its connector only
+        if it runs, and fails as not connected then.
+        """
+        given = inputs or {}
+        known: dict[str, Any] = {}
+        for name, declared in self.inputs.items():
+            if given.get(name) is not None:
+                known[name] = given[name]
+            elif declared.optional:
+                known[name] = declared.default
+        memo: dict[str, bool] = {}
+
+        def sure(step_id: str) -> bool:
+            if step_id not in memo:
+                # Set first, so a step in a cycle is never sure to run.
+                memo[step_id] = False
+                step = self._by_id[step_id]
+                when = self._compiled[step_id].when
+                memo[step_id] = (
+                    step.required
+                    and (when is None or decide(when, known, self.limits) is True)
+                    and all(sure(dep) for dep in self.reads(step_id))
+                )
+            return memo[step_id]
+
+        found: set[str] = set()
+        for step in self.steps:
+            if isinstance(step, UseStep) and sure(step.id):
                 capability = capabilities.get(step.use)
                 if capability.connector is not None and capability.connector_required:
                     found.add(capability.connector)

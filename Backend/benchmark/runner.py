@@ -7,18 +7,22 @@ import logging
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from benchmark.cases import BenchmarkCase, build_cases
 from benchmark.outcome import Outcome
 from benchmark.scoring import CaseResult, score
 
+if TYPE_CHECKING:
+    from benchmark.fake_earthdata import HandleVolume
+
 
 class SystemAdapter(Protocol):
-    async def run(self, case: BenchmarkCase, volume) -> Outcome: ...
+    async def run(self, case: BenchmarkCase, volume: HandleVolume) -> Outcome: ...
 
 
 class RateLimitDetected(RuntimeError):
@@ -35,7 +39,7 @@ _RATE_LIMIT_LOG_PATTERN = re.compile(r"retrying request|\b429\b|too many request
 
 
 class _RateLimitLogHandler(logging.Handler):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
         self.matches: list[str] = []
 
@@ -46,7 +50,7 @@ class _RateLimitLogHandler(logging.Handler):
 
 
 @contextmanager
-def capture_rate_limit_evidence():
+def capture_rate_limit_evidence() -> Iterator[_RateLimitLogHandler]:
     """Watch the groq, openai, httpx and google_genai loggers for retry or 429 evidence.
 
     Yields the handler; ``handler.matches`` lists what it saw. One user at a
@@ -68,7 +72,7 @@ def capture_rate_limit_evidence():
             logger.setLevel(previous_level)
 
 
-async def run_suite(adapter: SystemAdapter, volume, *, harness: bool = False) -> list[CaseResult]:
+async def run_suite(adapter: SystemAdapter, volume: HandleVolume, *, harness: bool = False) -> list[CaseResult]:
     """Run every case in order and score it; raise if any rate-limit evidence was logged.
 
     ``harness`` scores a harness system with the cases' harness checks where they have them.
@@ -91,18 +95,21 @@ class WorkflowSuiteRun:
     uncovered: list[str] = field(default_factory=list)
 
 
-async def run_workflow_suite(adapter, volume) -> WorkflowSuiteRun:
-    """Run every case the harness adapter covers and score it with the case's harness checks; a case without one is listed, never run."""
+async def run_workflow_suite(adapter: Any, volume: HandleVolume, *, explore: bool = False) -> WorkflowSuiteRun:
+    """Run every case the harness adapter covers and score it with the case's harness checks; a case without one is listed, never run.
+
+    ``explore`` scores with the case's exploration checks where it has them.
+    """
     run = WorkflowSuiteRun()
     for case in build_cases(volume):
         if not adapter.covers(case):
             run.uncovered.append(case.id)
             continue
-        run.results.append(score(case, await adapter.run(case, volume), harness=True))
+        run.results.append(score(case, await adapter.run(case, volume), harness=True, explore=explore))
     return run
 
 
-def starter_prompts_missing_cases(volume) -> list[str]:
+def starter_prompts_missing_cases(volume: HandleVolume) -> list[str]:
     """Ids of starter prompts that name no benchmark case.
 
     The empty-chat starter list promises what the system can do, so each
@@ -140,7 +147,7 @@ async def _main(system: str, results_dir: str) -> int:
             from benchmark.report import estimated_cost, write_explore_report
             from benchmark.scoring import format_explore_table
 
-            run = await run_workflow_suite(ExploreAdapter(), volume)
+            run = await run_workflow_suite(ExploreAdapter(), volume, explore=True)
             dollars, unpriced = estimated_cost(run.results)
             print(format_explore_table(run.results, run.uncovered, dollars))
             if unpriced:

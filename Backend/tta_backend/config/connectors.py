@@ -5,7 +5,8 @@ Adding a connector type is a registry entry, not a schema redesign -- the
 list endpoint and the frontend cards are both registry-driven. auth_method
 picks the endpoint and form: "token" pastes one token
 (PUT /connectors/{type}/token), "email_key" submits an email + API key pair
-(PUT /connectors/{type}/credentials).
+(PUT /connectors/{type}/credentials), "api_key" submits one API key
+(PUT /connectors/{type}/key).
 """
 from __future__ import annotations
 
@@ -30,6 +31,17 @@ CONNECTOR_REGISTRY: list[dict[str, str]] = [
         "description": (
             "Ground monitor data from the EPA Air Quality System, on your own"
             " request budget. Enter the email you signed up with and the key EPA emailed you."
+        ),
+    },
+    {
+        "connector_type": "airnow",
+        "display_name": "AirNow",
+        "auth_method": "api_key",
+        "token_docs_url": "https://docs.airnowapi.org/account/request/",
+        "docs_link_label": "Request an AirNow API account",
+        "description": (
+            "Recent hourly monitor readings from AirNow, on your own request budget."
+            " Paste the API key AirNow emailed you."
         ),
     },
 ]

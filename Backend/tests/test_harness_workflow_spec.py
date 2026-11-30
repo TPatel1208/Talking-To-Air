@@ -317,6 +317,32 @@ class RunnerFactsTests(unittest.TestCase):
         validated = spec(status="validated", benchmark=["map_1"], validated_by="Science team", validated_on="2026-11-01")
         self.assertEqual(validated.mode(), Mode.validated("map", 1))
 
+    def test_findings_share_a_name_only_when_each_is_optional_and_reads_its_own_step(self):
+        findings = [
+            {"name": "level", "value": "$data.unit", "optional": True},
+            {"name": "level", "value": "$figure.summary.n", "optional": True},
+        ]
+        spec(outputs={**BASE["outputs"], "findings": findings})
+        not_optional = [findings[0], {**findings[1], "optional": False}]
+        self.assertIn("only when every finding of that name is optional",
+                      " ".join(shape_errors({**BASE, "outputs": {**BASE["outputs"], "findings": not_optional}})))
+        same_step = [findings[0], {**findings[0], "value": "$data.product"}]
+        self.assertIn("read different steps",
+                      " ".join(shape_errors({**BASE, "outputs": {**BASE["outputs"], "findings": same_step}})))
+
+    def test_required_connectors_are_those_of_steps_sure_to_run_on_the_inputs(self):
+        registry = build_registry()
+        branched = spec(
+            inputs={**BASE["inputs"], "mode": {"type": "choice", "options": ["map", "none"], "default": "map"}},
+            steps=[{**BASE["steps"][0], "when": 'mode == "map"'}, *BASE["steps"][1:]],
+        )
+        self.assertEqual(branched.required_connectors(registry), {"earthdata"})
+        self.assertEqual(branched.required_connectors(registry, {"mode": "map"}), {"earthdata"})
+        self.assertEqual(branched.required_connectors(registry, {"mode": "none"}), frozenset())
+        self.assertEqual(branched.connectors(registry), {"earthdata"})
+        optional = spec(steps=[{**BASE["steps"][0], "required": False}, *BASE["steps"][1:]])
+        self.assertEqual(optional.required_connectors(registry), frozenset())
+
     def test_connectors_are_derived(self):
         registry = build_registry()
         self.assertEqual(spec().connectors(registry), {"earthdata"})
