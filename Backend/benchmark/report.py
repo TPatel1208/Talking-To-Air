@@ -11,7 +11,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from benchmark.pricing import estimate_cost
 from benchmark.scoring import CaseResult, format_explore_table, format_results_table, format_workflow_table
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from benchmark.runner import WorkflowSuiteRun
 
 
-def case_record(result: CaseResult) -> dict:
+def case_record(result: CaseResult) -> dict[str, Any]:
     outcome = result.outcome
     cost = estimate_cost(outcome)
     return {
@@ -118,8 +118,8 @@ def write_explore_report(run: WorkflowSuiteRun, directory: str | Path, *, now: d
     (folder / "cases.json").write_text(json.dumps(records, indent=2, default=str) + "\n", encoding="utf-8")
     (folder / "uncovered.json").write_text(json.dumps(run.uncovered, indent=2) + "\n", encoding="utf-8")
     costs = [cost for result in run.results if (cost := estimate_cost(result.outcome)) is not None]
-    cost = {"covered": len(run.results), "est_cost_dollars": None if dollars is None else round(dollars, 6),
-            "unpriced_models": unpriced,
-            "inconsistent_models": sorted({model for c in costs for model in c.inconsistent_models})}
-    (folder / "cost.json").write_text(json.dumps(cost, indent=2) + "\n", encoding="utf-8")
+    cost_summary = {"covered": len(run.results), "est_cost_dollars": None if dollars is None else round(dollars, 6),
+                    "unpriced_models": unpriced,
+                    "inconsistent_models": sorted({model for c in costs for model in c.inconsistent_models})}
+    (folder / "cost.json").write_text(json.dumps(cost_summary, indent=2) + "\n", encoding="utf-8")
     return folder

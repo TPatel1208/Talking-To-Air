@@ -15,7 +15,7 @@ import pathlib
 import socket
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 
 import uvicorn
 from fastmcp import FastMCP
@@ -57,11 +57,16 @@ HIDDEN_RAW_TOOL_NAMES = (
 )
 ALL_RAW_TOOL_NAMES = CURATED_RAW_TOOL_NAMES + INTERNAL_RAW_TOOL_NAMES + HIDDEN_RAW_TOOL_NAMES
 
-Handler = Callable[..., Awaitable[dict]]
+Handler = Callable[..., Awaitable[dict[str, Any]]]
+# One Dataset factory per HDF5 group; the key None is the root group.
+_Groups = dict[str | None, Callable[[], Any]]
+# What a handle's file is built from: a factory, a raw writer taking the path, one factory per group,
+# or a set of those per bundle member.
+_Factory = Callable[..., Any] | _Groups | dict[str, _Groups]
 
 
 def _default_handler(name: str) -> Handler:
-    async def _handler(**kwargs: Any) -> dict:
+    async def _handler(**kwargs: Any) -> dict[str, Any]:
         return {"tool": name, "echo": kwargs}
 
     return _handler
@@ -90,7 +95,7 @@ def build_fake_mcp(
         if recorder is None:
             return handler
 
-        async def recording(**kwargs: Any) -> dict:
+        async def recording(**kwargs: Any) -> dict[str, Any]:
             try:
                 result = await handler(**kwargs)
             except Exception as exc:
@@ -102,11 +107,11 @@ def build_fake_mcp(
         return recording
 
     @mcp.tool(name="search_datasets")
-    async def search_datasets(query: str, filters: dict | None = None, workspace_id: str = "default") -> dict:
+    async def search_datasets(query: str, filters: dict[str, Any] | None = None, workspace_id: str = "default") -> dict[str, Any]:
         return await h("search_datasets")(query=query, filters=filters, workspace_id=workspace_id)
 
     @mcp.tool(name="describe_dataset")
-    async def describe_dataset(dataset_handle: str, detail: bool = False, workspace_id: str = "default") -> dict:
+    async def describe_dataset(dataset_handle: str, detail: bool = False, workspace_id: str = "default") -> dict[str, Any]:
         return await h("describe_dataset")(dataset_handle=dataset_handle, detail=detail, workspace_id=workspace_id)
 
     @mcp.tool(name="preview_dataset")
@@ -116,7 +121,7 @@ def build_fake_mcp(
         time_range: str | None = None,
         layer: str | None = None,
         workspace_id: str = "default",
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("preview_dataset")(
             dataset_handle=dataset_handle,
             aoi_handle=aoi_handle,
@@ -126,17 +131,17 @@ def build_fake_mcp(
         )
 
     @mcp.tool(name="summarize_dataset")
-    async def summarize_dataset(handle: str, workspace_id: str = "default") -> dict:
+    async def summarize_dataset(handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("summarize_dataset")(handle=handle, workspace_id=workspace_id)
 
     @mcp.tool(name="define_area_of_interest")
-    async def define_area_of_interest(location: str, workspace_id: str = "default") -> dict:
+    async def define_area_of_interest(location: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("define_area_of_interest")(location=location, workspace_id=workspace_id)
 
     @mcp.tool(name="check_availability")
     async def check_availability(
         dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str = "default"
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("check_availability")(
             dataset_handle=dataset_handle, aoi_handle=aoi_handle, time_range=time_range, workspace_id=workspace_id
         )
@@ -144,7 +149,7 @@ def build_fake_mcp(
     @mcp.tool(name="check_coverage")
     async def check_coverage(
         dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str = "default"
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("check_coverage")(
             dataset_handle=dataset_handle, aoi_handle=aoi_handle, time_range=time_range, workspace_id=workspace_id
         )
@@ -156,7 +161,7 @@ def build_fake_mcp(
         time_range: str,
         workspace_id: str = "default",
         limit: int = 10,
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("inspect_granules")(
             dataset_handle=dataset_handle,
             aoi_handle=aoi_handle,
@@ -166,7 +171,7 @@ def build_fake_mcp(
         )
 
     @mcp.tool(name="get_retrieval_status")
-    async def get_retrieval_status(job_handle: str, workspace_id: str = "default") -> dict:
+    async def get_retrieval_status(job_handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("get_retrieval_status")(job_handle=job_handle, workspace_id=workspace_id)
 
     @mcp.tool(name="retrieve_timeseries")
@@ -178,7 +183,7 @@ def build_fake_mcp(
         output_format: str | None = None,
         point_sample: bool = False,
         workspace_id: str = "default",
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("retrieve_timeseries")(
             dataset_handle=dataset_handle,
             time_range=time_range,
@@ -190,11 +195,11 @@ def build_fake_mcp(
         )
 
     @mcp.tool(name="cite_dataset")
-    async def cite_dataset(dataset_handle: str, workspace_id: str = "default") -> dict:
+    async def cite_dataset(dataset_handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("cite_dataset")(dataset_handle=dataset_handle, workspace_id=workspace_id)
 
     @mcp.tool(name="get_provenance")
-    async def get_provenance(handle: str, workspace_id: str = "default") -> dict:
+    async def get_provenance(handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("get_provenance")(handle=handle, workspace_id=workspace_id)
 
     @mcp.tool(name="retrieve_subset")
@@ -205,7 +210,7 @@ def build_fake_mcp(
         variables: list[str],
         output_format: str | None = None,
         workspace_id: str = "default",
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("retrieve_subset")(
             dataset_handle=dataset_handle,
             aoi_handle=aoi_handle,
@@ -218,37 +223,37 @@ def build_fake_mcp(
     @mcp.tool(name="estimate_retrieval_size")
     async def estimate_retrieval_size(
         dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str = "default"
-    ) -> dict:
+    ) -> dict[str, Any]:
         return await h("estimate_retrieval_size")(
             dataset_handle=dataset_handle, aoi_handle=aoi_handle, time_range=time_range, workspace_id=workspace_id
         )
 
     @mcp.tool(name="export_result")
-    async def export_result(handle: str, workspace_id: str = "default") -> dict:
+    async def export_result(handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("export_result")(handle=handle, workspace_id=workspace_id)
 
     @mcp.tool(name="rematerialize")
-    async def rematerialize(handle: str, workspace_id: str = "default") -> dict:
+    async def rematerialize(handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("rematerialize")(handle=handle, workspace_id=workspace_id)
 
     @mcp.tool(name="retrieve_data")
-    async def retrieve_data(dataset_handle: str, workspace_id: str = "default") -> dict:
+    async def retrieve_data(dataset_handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("retrieve_data")(dataset_handle=dataset_handle, workspace_id=workspace_id)
 
     @mcp.tool(name="align")
-    async def align(source_handles: list[str], method: str = "outer", workspace_id: str = "default") -> dict:
+    async def align(source_handles: list[str], method: str = "outer", workspace_id: str = "default") -> dict[str, Any]:
         return await h("align")(source_handles=source_handles, method=method, workspace_id=workspace_id)
 
     @mcp.tool(name="cancel_retrieval")
-    async def cancel_retrieval(job_handle: str, workspace_id: str = "default") -> dict:
+    async def cancel_retrieval(job_handle: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("cancel_retrieval")(job_handle=job_handle, workspace_id=workspace_id)
 
     @mcp.tool(name="convert_format")
-    async def convert_format(source_handle: str, output_format: str, workspace_id: str = "default") -> dict:
+    async def convert_format(source_handle: str, output_format: str, workspace_id: str = "default") -> dict[str, Any]:
         return await h("convert_format")(source_handle=source_handle, output_format=output_format, workspace_id=workspace_id)
 
     @mcp.tool(name="list_workspace")
-    async def list_workspace(workspace_id: str = "default") -> dict:
+    async def list_workspace(workspace_id: str = "default") -> dict[str, Any]:
         return await h("list_workspace")(workspace_id=workspace_id)
 
     for name in exclude:
@@ -268,15 +273,15 @@ class HandleVolume:
     get_retrieval_status reports the job ready.
     """
 
-    def __init__(self, root):
+    def __init__(self, root: str | pathlib.Path) -> None:
         self.root = pathlib.Path(root)
-        self._factories: dict[str, tuple[str, Callable[[], Any]]] = {}
+        self._factories: dict[str, tuple[str, _Factory]] = {}
         self.rematerialize_calls: dict[str, int] = {}
         self.export_calls: dict[str, int] = {}
         # Handles with no entry here are *legacy* handles: their ready export
         # carries no content_digest. That is the default on purpose — it keeps
         # most tests on the verify-first ordering.
-        self._delivered: dict[str, dict] = {}
+        self._delivered: dict[str, dict[str, Any]] = {}
         # Handles registered with ``lazy``, written on their first export.
         self._unwritten: set[str] = set()
 
@@ -291,7 +296,7 @@ class HandleVolume:
         }[media_type]
         return self.root / f"{handle}{ext}"
 
-    def _write_netcdf_groups(self, path: pathlib.Path, groups) -> None:
+    def _write_netcdf_groups(self, path: pathlib.Path, groups: _Groups) -> None:
         # groups is a dict of group name (None for root) -> Dataset factory,
         # all written into one file -- models grouped providers like TEMPO
         # (root empty, variables under /product).
@@ -308,7 +313,7 @@ class HandleVolume:
             # to_netcdf can't produce (e.g. GPM's scale-less datasets).
             factory(str(path))
         elif media_type == "zarr":
-            factory().to_zarr(path, mode="w")
+            cast(Callable[[], Any], factory)().to_zarr(path, mode="w")
         elif media_type == "application/zarr":
             # Written exactly the way the MCP's transform tools serialize a
             # derived cube (harmony-retrieval-mcp tools/_dataio.py
@@ -319,13 +324,13 @@ class HandleVolume:
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 store_dir = pathlib.Path(tmpdir) / "store"
-                factory().to_zarr(store_dir, mode="w", consolidated=False)
+                cast(Callable[[], Any], factory)().to_zarr(store_dir, mode="w", consolidated=False)
                 with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for member in sorted(store_dir.rglob("*")):
                         if member.is_file():
                             zf.write(member, member.relative_to(store_dir))
         elif media_type == "netcdf":
-            self._write_netcdf_groups(path, factory)
+            self._write_netcdf_groups(path, cast(_Groups, factory))
         elif media_type == "application/netcdf-bundle+zip":
             # factory is a dict of member filename -> per-group factory dict,
             # all zipped into one archive -- models the MCP's netCDF bundle
@@ -335,14 +340,14 @@ class HandleVolume:
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 with zipfile.ZipFile(path, "w") as zf:
-                    for member_name, groups in factory.items():
+                    for member_name, groups in cast(dict[str, _Groups], factory).items():
                         member_path = pathlib.Path(tmpdir) / member_name
                         self._write_netcdf_groups(member_path, groups)
                         zf.write(member_path, arcname=member_name)
         else:
             import pyarrow.parquet as pq
 
-            pq.write_table(factory(), path)
+            pq.write_table(cast(Callable[[], Any], factory)(), path)
 
     def add_zarr(self, handle: str, make_dataset: Callable[[], Any], *, lazy: bool = False) -> None:
         """Register a Zarr directory handle. ``lazy`` writes it on its first
@@ -422,7 +427,7 @@ class HandleVolume:
         bytes."""
         self._delivered[handle] = {"content_digest": content_digest, "partial": partial}
 
-    async def export_result(self, handle: str, workspace_id: str = "default") -> dict:
+    async def export_result(self, handle: str, workspace_id: str = "default") -> dict[str, Any]:
         self.export_calls[handle] = self.export_calls.get(handle, 0) + 1
         if handle not in self._factories:
             return {"handle": handle, "status": "not_found", "message": f"Unknown handle '{handle}'."}
@@ -446,14 +451,14 @@ class HandleVolume:
             **self._delivered.get(handle, {}),
         }
 
-    async def rematerialize(self, handle: str, workspace_id: str = "default") -> dict:
+    async def rematerialize(self, handle: str, workspace_id: str = "default") -> dict[str, Any]:
         if handle not in self._factories:
             return {"handle": handle, "status": "not_found", "message": f"Unknown handle '{handle}'."}
         self.rematerialize_calls[handle] = self.rematerialize_calls.get(handle, 0) + 1
         self._write(handle)
         return {"job_handle": f"job_{handle}", "obs_handle": handle, "status": "ready"}
 
-    async def get_retrieval_status(self, job_handle: str, workspace_id: str = "default") -> dict:
+    async def get_retrieval_status(self, job_handle: str, workspace_id: str = "default") -> dict[str, Any]:
         handle = job_handle[len("job_"):] if job_handle.startswith("job_") else job_handle
         return {"job_handle": job_handle, "status": "ready", "obs_handle": handle}
 
@@ -461,7 +466,7 @@ class HandleVolume:
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        return int(sock.getsockname()[1])
 
 
 class InitializeCountingMiddleware:
@@ -475,16 +480,21 @@ class InitializeCountingMiddleware:
     real FastMCP handling is unaffected. Non-HTTP scopes (lifespan) pass
     straight through."""
 
-    def __init__(self, app):
+    def __init__(self, app: Any) -> None:
         self.app = app
         self.initialize_count = 0
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        chunks = []
+        chunks: list[bytes] = []
         more = True
         while more:
             message = await receive()
@@ -502,7 +512,7 @@ class InitializeCountingMiddleware:
 
         replayed = False
 
-        async def _replay():
+        async def _replay() -> dict[str, Any]:
             nonlocal replayed
             if not replayed:
                 replayed = True
@@ -532,17 +542,18 @@ class FakeEarthdataMCPServer:
         if self._app_wrapper is not None:
             app = self._app_wrapper(app)
         config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning", lifespan="on")
-        self._server = uvicorn.Server(config)
+        server = uvicorn.Server(config)
+        self._server = server
 
         def _run() -> None:
-            asyncio.run(self._server.serve())
+            asyncio.run(server.serve())
 
         self._thread = threading.Thread(target=_run, daemon=True)
         self._thread.start()
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self._server.started:
+            if server.started:
                 return
             time.sleep(0.02)
         raise RuntimeError("fake earthdata MCP server did not start in time")

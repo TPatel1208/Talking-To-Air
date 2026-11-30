@@ -9,10 +9,11 @@ system's own tools. AirNow always serves its recorded replies and files (see
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Awaitable, Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from benchmark.checks import (
     AirNowSourceNotUsed,
@@ -41,8 +42,12 @@ from benchmark.checks import (
     TimeRangeCovers,
 )
 
-Handler = Callable[..., Awaitable[dict]]
-AqsGetHandler = Callable[[str, dict], Awaitable[dict]]
+if TYPE_CHECKING:
+    from benchmark.fake_earthdata import HandleVolume
+    from tta_backend.harness.specialists.bundles import BundleName
+
+Handler = Callable[..., Awaitable[dict[str, Any]]]
+AqsGetHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 # A workflow's inputs, or a function of the run's date for relative dates.
 WorkflowInputs = dict[str, Any] | Callable[[date], dict[str, Any]]
 
@@ -126,7 +131,7 @@ class BenchmarkCase:
     workflow_inputs: WorkflowInputs | None = None
     # The specialist bundle that answers the case for the exploration adapter;
     # None when that adapter doesn't run it. Only the exploration adapter reads it.
-    bundle: str | None = None
+    bundle: BundleName | None = None
     # Each place the prompt names, copied exactly as written; the harness resolves them in code.
     explore_places: tuple[str, ...] = ()
     # True where stopping to ask the user a question is the right outcome, so a run that does counts as finished.
@@ -267,7 +272,7 @@ def _standard_handlers(
     real service's search does.
     """
 
-    async def search_datasets(query, filters, workspace_id):
+    async def search_datasets(query: str, filters: dict[str, Any] | None, workspace_id: str) -> dict[str, Any]:
         reply: dict[str, Any] = {"dataset_handle": dataset_handle, "short_name": query, "title": query}
         hits = search_entries
         if hits is None and product is not None:
@@ -282,7 +287,7 @@ def _standard_handlers(
             reply["datasets"] = hits
         return reply
 
-    async def describe_dataset(dataset_handle, detail, workspace_id):
+    async def describe_dataset(dataset_handle: str, detail: bool, workspace_id: str) -> dict[str, Any]:
         if product is None:
             variable = {"name": "no2", "fill_value": -9999, "valid_min": 0, "valid_max": 1}
         else:
@@ -295,23 +300,23 @@ def _standard_handlers(
             }
         return {"dataset_handle": dataset_handle, "variables": [variable]}
 
-    async def define_area_of_interest(location, workspace_id):
+    async def define_area_of_interest(location: str, workspace_id: str) -> dict[str, Any]:
         return {"aoi_handle": aoi_handle, "location": location}
 
-    async def check_availability(dataset_handle, aoi_handle, time_range, workspace_id):
+    async def check_availability(dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str) -> dict[str, Any]:
         return {"granule_count": granule_count}
 
-    async def check_coverage(dataset_handle, aoi_handle, time_range, workspace_id):
+    async def check_coverage(dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str) -> dict[str, Any]:
         return {"granule_count": granule_count, "coverage_pct": 100 if granule_count else 0}
 
-    async def estimate_retrieval_size(dataset_handle, aoi_handle, time_range, workspace_id):
+    async def estimate_retrieval_size(dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str) -> dict[str, Any]:
         # The service's own shape: megabytes over the sampled granules.
         return {"total_granules": granule_count, "total_size_mb": round(estimated_bytes / 1024 ** 2, 6)}
 
-    async def retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle}
 
-    async def get_retrieval_status(job_handle, workspace_id):
+    async def get_retrieval_status(job_handle: str, workspace_id: str) -> dict[str, Any]:
         return {"job_handle": job_handle, "status": "ready", "obs_handle": obs_handle}
 
     return {
@@ -326,7 +331,7 @@ def _standard_handlers(
     }
 
 
-def _volume_lifecycle_handlers(volume) -> dict[str, Handler]:
+def _volume_lifecycle_handlers(volume: HandleVolume) -> dict[str, Handler]:
     return {
         "export_result": volume.export_result,
         "rematerialize": volume.rematerialize,
@@ -334,7 +339,7 @@ def _volume_lifecycle_handlers(volume) -> dict[str, Handler]:
     }
 
 
-def _aqs_ok(row: dict) -> dict:
+def _aqs_ok(row: dict[str, Any]) -> dict[str, Any]:
     return {"Header": [{"status": "success"}], "Data": [row]}
 
 
@@ -351,7 +356,7 @@ _OZONE_PARAM = "44201"
 _NEWARK_OZONE_MONITOR = {**_NEWARK_MONITOR, "parameter_name": "Ozone"}
 
 
-def _daily_row(day: str, mean: float) -> dict:
+def _daily_row(day: str, mean: float) -> dict[str, Any]:
     return {
         # The daily 1-hour max sits above the daily mean, as it does for NO2.
         "date_local": day, "arithmetic_mean": str(mean), "first_max_value": str(round(mean * 1.5, 1)),
@@ -362,7 +367,7 @@ def _daily_row(day: str, mean: float) -> dict:
     }
 
 
-def _ozone_row(day: str, max_8_hour: float) -> dict:
+def _ozone_row(day: str, max_8_hour: float) -> dict[str, Any]:
     """A daily row for the ozone 8-hour standard, in ppm, as AQS reports one."""
     return {
         "date_local": day, "arithmetic_mean": str(round(max_8_hour * 0.8, 4)), "first_max_value": str(max_8_hour),
@@ -373,14 +378,19 @@ def _ozone_row(day: str, max_8_hour: float) -> dict:
     }
 
 
-def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]], *, param: str = _NO2_PARAM, monitor: dict = _NEWARK_MONITOR):
+def _newark_aqs_get(
+    daily_rows: Callable[[dict[str, Any]], list[dict[str, Any]]],
+    *,
+    param: str = _NO2_PARAM,
+    monitor: dict[str, Any] = _NEWARK_MONITOR,
+) -> AqsGetHandler:
     """An AQS fake serving the Newark monitor and its daily rows of ``param`` (NO2 unless given) on every
     endpoint the harness's monitor capabilities call."""
 
-    def no2(params: dict) -> bool:
+    def no2(params: dict[str, Any]) -> bool:
         return str(params.get("param", param)) == param
 
-    def box_holds_monitor(params: dict) -> bool:
+    def box_holds_monitor(params: dict[str, Any]) -> bool:
         try:
             return (
                 float(params["minlat"]) <= _NEWARK_MONITOR_LAT <= float(params["maxlat"])
@@ -389,7 +399,7 @@ def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]], *, param: str = _N
         except (KeyError, TypeError, ValueError):
             return False
 
-    async def get(endpoint: str, params: dict) -> dict:
+    async def get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
         if endpoint == "monitors/byBox":
             if no2(params) and box_holds_monitor(params):
                 return _aqs_ok(monitor)
@@ -407,17 +417,17 @@ def _newark_aqs_get(daily_rows: Callable[[dict], list[dict]], *, param: str = _N
     return get
 
 
-def _days_requested(params: dict) -> list[date]:
+def _days_requested(params: dict[str, Any]) -> list[date]:
     """Every day from the request's bdate to its edate, which AQS reads as YYYYMMDD."""
     first = datetime.strptime(str(params["bdate"]), "%Y%m%d").date()
     last = datetime.strptime(str(params["edate"]), "%Y%m%d").date()
     return [first + timedelta(days=n) for n in range((last - first).days + 1)]
 
 
-def _daily_means_aqs_get(means: dict[str, float]):
+def _daily_means_aqs_get(means: dict[str, float]) -> AqsGetHandler:
     """An AQS fake serving the Newark monitor's NO2 daily rows for the days of ``means`` the request spans."""
 
-    def rows(params: dict) -> list[dict]:
+    def rows(params: dict[str, Any]) -> list[dict[str, Any]]:
         return [_daily_row(day.isoformat(), means[day.isoformat()]) for day in _days_requested(params) if day.isoformat() in means]
 
     return _newark_aqs_get(rows)
@@ -453,7 +463,7 @@ AIRNOW_FORECASTS = (
 AIRNOW_OZONE_MAX = 0.029
 
 
-def _iso_days(days) -> tuple[date, ...]:
+def _iso_days(days: Iterable[str]) -> tuple[date, ...]:
     return tuple(date.fromisoformat(day) for day in days)
 
 
@@ -464,7 +474,7 @@ def _event_handlers(volume_handle: Callable[[str], str], days_with_data: set[str
     day is served the file ``volume_handle(day)`` names.
     """
 
-    async def check_coverage(dataset_handle, aoi_handle, time_range, workspace_id):
+    async def check_coverage(dataset_handle: str, aoi_handle: str, time_range: str, workspace_id: str) -> dict[str, Any]:
         day = str(time_range)[:10]
         count = 9 if day in days_with_data else 0
         # The service's own shape: the true count, whether any exist, and a sample of them.
@@ -473,7 +483,7 @@ def _event_handlers(volume_handle: Callable[[str], str], days_with_data: set[str
             "granule_count": count, "covered": count > 0, "sampled_granules": 0, "sample_granules": [],
         }
 
-    async def retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         obs_handle = volume_handle(str(time_range)[:10])
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle, "status": "pending", "provider": "harmony"}
 
@@ -514,7 +524,7 @@ def event_checks(baseline_days: tuple[str, ...]) -> tuple[Check, ...]:
     )
 
 
-def build_cases(volume) -> list[BenchmarkCase]:
+def build_cases(volume: HandleVolume) -> list[BenchmarkCase]:
     """Build the 26 cases. ``volume`` is a fake_earthdata.HandleVolume; the
     plotting cases get tiny real Zarr/Parquet files in it to open."""
     import pandas as pd
@@ -523,7 +533,7 @@ def build_cases(volume) -> list[BenchmarkCase]:
 
     # Grids must lie over the area each prompt names: the system narrows data
     # to that area before plotting, and a grid elsewhere narrows to nothing.
-    def grid(lat_start, lat_stop, lon_start, lon_stop, step):
+    def grid(lat_start: float, lat_stop: float, lon_start: float, lon_stop: float, step: float) -> tuple[Any, Any]:
         import numpy as np
 
         lats = np.round(np.arange(lat_start, lat_stop + step / 2, step), 4)
@@ -532,7 +542,7 @@ def build_cases(volume) -> list[BenchmarkCase]:
 
     # Each file holds the science variable the harness's registry names for the
     # product the case is about, as the real service's files do.
-    def map_dataset(variable="no2"):
+    def map_dataset(variable: str = "no2") -> xr.Dataset:
         # New Jersey.
         import numpy as np
 
@@ -543,7 +553,7 @@ def build_cases(volume) -> list[BenchmarkCase]:
             coords={"lat": lats, "lon": lons},
         )
 
-    def timeseries_dataset(variable="no2"):
+    def timeseries_dataset(variable: str = "no2") -> xr.Dataset:
         # Newark, NJ, every day of January 2024. Fine enough that the city's
         # own outline contains grid cells.
         import numpy as np
@@ -558,7 +568,15 @@ def build_cases(volume) -> list[BenchmarkCase]:
         )
 
     # A product's variable on a regular grid over one area, one step per day.
-    def daily_dataset(variable, bbox, step, first_day, last_day, units=NO2_FILE_UNITS, level=1.0):
+    def daily_dataset(
+        variable: str,
+        bbox: tuple[float, float, float, float],
+        step: float,
+        first_day: str,
+        last_day: str,
+        units: str = NO2_FILE_UNITS,
+        level: float = 1.0,
+    ) -> xr.Dataset:
         import numpy as np
 
         south, north, west, east = bbox
@@ -571,13 +589,13 @@ def build_cases(volume) -> list[BenchmarkCase]:
             coords={"time": times, "lat": lats, "lon": lons},
         )
 
-    def point_timeseries_table(column="no2"):
+    def point_timeseries_table(column: str = "no2") -> pa.Table:
         return pa.table({
             "time": ["2024-01-01", "2024-01-02", "2024-01-03"],
             column: [1.0, 2.0, 3.0],
         }).replace_schema_metadata({b"units": b"mol/m^2"})
 
-    def ground_validation_dataset():
+    def ground_validation_dataset() -> xr.Dataset:
         # The cell holding the Newark monitor reads 1, 2, 3 ... over the first
         # week of January; every other cell reads 10.
         import numpy as np
@@ -593,26 +611,26 @@ def build_cases(volume) -> list[BenchmarkCase]:
             coords={"time": times, "lat": lats, "lon": lons},
         )
 
-    def newark_map_dataset(variable="no2"):
+    def newark_map_dataset(variable: str = "no2") -> xr.Dataset:
         return xr.Dataset(
             {variable: (("lat", "lon"), [[1.0, 2.0], [3.0, 4.0]], {"units": "mol/m^2"})},
             coords={"lat": [40.0, 41.0], "lon": [-75.0, -74.0]},
         )
 
     # A retrieved period carries a time axis, here a single step mid-period.
-    def period_dataset(day, values):
+    def period_dataset(day: str, values: list[list[float]]) -> xr.Dataset:
         return xr.Dataset(
             {TEMPO_NO2_VARIABLE: (("time", "lat", "lon"), [values], {"units": "mol/m^2"})},
             coords={"time": pd.to_datetime([day]), "lat": [40.0, 41.0], "lon": [-75.0, -74.0]},
         )
 
-    def period_a_dataset():
+    def period_a_dataset() -> xr.Dataset:
         return period_dataset("2025-06-15", [[1.0, 2.0], [3.0, 4.0]])
 
-    def period_b_dataset():
+    def period_b_dataset() -> xr.Dataset:
         return period_dataset("2026-06-15", [[2.0, 4.0], [6.0, 8.0]])
 
-    def ozone_dataset():
+    def ozone_dataset() -> xr.Dataset:
         # The Ozone Transport Region.
         import numpy as np
 
@@ -624,7 +642,7 @@ def build_cases(volume) -> list[BenchmarkCase]:
             coords={"lat": lats, "lon": lons},
         )
 
-    def aligned_dataset():
+    def aligned_dataset() -> xr.Dataset:
         return xr.Dataset(
             {"no2": (
                 ("source", "lat", "lon"),
@@ -671,42 +689,60 @@ def build_cases(volume) -> list[BenchmarkCase]:
 
     for day in (EVENT_DAY, *EVENT_BASELINE_DAYS, SPARSE_EVENT_DAY, *SPARSE_DAYS_WITH_DATA):
         level = 3.0 if day in (EVENT_DAY, SPARSE_EVENT_DAY) else 2.0
-        volume.add_zarr(event_handle(day), lambda day=day, level=level: daily_dataset(
-            TEMPO_NO2_VARIABLE, NEW_JERSEY_BBOX, 0.1, day, day, level=level,
-        ), lazy=True)
+        volume.add_zarr(
+            event_handle(day),
+            partial(daily_dataset, TEMPO_NO2_VARIABLE, NEW_JERSEY_BBOX, 0.1, day, day, level=level),
+            lazy=True,
+        )
 
     lifecycle = _volume_lifecycle_handlers(volume)
 
-    async def point_timeseries_retrieve(dataset_handle, time_range, variables, aoi_handle, output_format, point_sample, workspace_id):
+    async def point_timeseries_retrieve(
+        dataset_handle: str,
+        time_range: str,
+        variables: list[str],
+        aoi_handle: str,
+        output_format: str | None,
+        point_sample: bool,
+        workspace_id: str,
+    ) -> dict[str, Any]:
         return {"job_handle": "job_obs_pt_ts_1"}
 
-    async def period_retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def period_retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         obs_handle = "obs_compare_period_b" if "2026" in time_range else "obs_compare_period_a"
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle}
 
-    async def aligned_cube(source_handles, method="outer", workspace_id="default"):
+    async def aligned_cube(source_handles: list[str], method: str = "outer", workspace_id: str = "default") -> dict[str, Any]:
         return {"handle": "cube_compare_aligned", "status": "ok", "alignment_report": {"method": method}}
 
     # One file per area, so a retrieval of Los Angeles is not served New Jersey's data.
-    async def city_aoi(location, workspace_id):
+    async def city_aoi(location: str, workspace_id: str) -> dict[str, Any]:
         west = "los angeles" in str(location).lower() or str(location).startswith("-118")
         return {"aoi_handle": "aoi_west" if west else "aoi_1", "location": location}
 
-    async def city_retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def city_retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         obs_handle = "obs_cmp_la" if aoi_handle == "aoi_west" else "obs_cmp_a"
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle}
 
     # The month the range falls in picks the file.
-    async def month_retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def month_retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         obs_handle = "obs_cmp_houston_jul" if "-07-" in time_range else "obs_cmp_houston_jan"
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle}
 
     # The variable asked for picks the product's file; no variable means the TROPOMI one.
-    async def cross_source_retrieve_subset(dataset_handle, aoi_handle, time_range, variables, output_format, workspace_id):
+    async def cross_source_retrieve_subset(dataset_handle: str, aoi_handle: str, time_range: str, variables: list[str], output_format: str | None, workspace_id: str) -> dict[str, Any]:
         obs_handle = "obs_e2e_cross_tempo" if TEMPO_NO2_VARIABLE in variables else "obs_e2e_cross_tropomi"
         return {"job_handle": f"job_{obs_handle}", "obs_handle": obs_handle}
 
-    async def cross_source_point_series(dataset_handle, time_range, variables, aoi_handle, output_format, point_sample, workspace_id):
+    async def cross_source_point_series(
+        dataset_handle: str,
+        time_range: str,
+        variables: list[str],
+        aoi_handle: str,
+        output_format: str | None,
+        point_sample: bool,
+        workspace_id: str,
+    ) -> dict[str, Any]:
         suffix = "tempo" if TEMPO_NO2_VARIABLE in variables else "tropomi"
         return {"job_handle": f"job_obs_e2e_cross_pt_{suffix}"}
 

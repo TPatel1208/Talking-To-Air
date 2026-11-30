@@ -113,7 +113,7 @@ class Boundary:
     artifacts: Any
     stores: Any
     boundary_calls: list[BoundaryCall]
-    aqs_calls: list[tuple[str, dict]]
+    aqs_calls: list[tuple[str, dict[str, Any]]]
     clock: FixedClock
     run_day: date
     # Each request that reached the AirNow fake, without the key.
@@ -151,7 +151,7 @@ async def harness_boundary(case: BenchmarkCase, *, models: Any = None) -> AsyncI
     from tta_backend.utils.plotting import RegionResolver
 
     boundary_calls: list[BoundaryCall] = []
-    aqs_calls: list[tuple[str, dict]] = []
+    aqs_calls: list[tuple[str, dict[str, Any]]] = []
 
     def capturing_fetcher(credential: Any, *, transport: Any = None) -> Any:
         async def fetch(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -227,7 +227,7 @@ async def harness_boundary(case: BenchmarkCase, *, models: Any = None) -> AsyncI
         server.stop()
 
 
-def airnow_requests(boundary: Boundary) -> list[tuple[str, dict]]:
+def airnow_requests(boundary: Boundary) -> list[tuple[str, dict[str, Any]]]:
     """The AirNow requests as (url, params without the key), the way the checks read them."""
     return [(call.url, dict(call.params)) for call in boundary.airnow_calls]
 

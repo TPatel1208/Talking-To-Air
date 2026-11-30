@@ -24,12 +24,12 @@ class BoundaryCall:
 class Outcome:
     boundary_calls: list[BoundaryCall] = field(default_factory=list)
     # (endpoint, params) for each EPA AQS request.
-    aqs_calls: list[tuple[str, dict]] = field(default_factory=list)
+    aqs_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     # (url, params without the key) for each AirNow request: the web service and its files.
-    airnow_calls: list[tuple[str, dict]] = field(default_factory=list)
+    airnow_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     # Observation and derived handles the data service returned.
     handles: list[str] = field(default_factory=list)
-    charts: list[dict] = field(default_factory=list)
+    charts: list[dict[str, Any]] = field(default_factory=list)
     artifact_ids: list[str] = field(default_factory=list)
     answer_text: str = ""
     # Progress stage keys in the order they were narrated.
@@ -46,7 +46,7 @@ class Outcome:
     # Why a run that stopped without an answer stopped, e.g. a spent budget; Completed reports it.
     unfinished: str | None = None
     mode: str | None = None
-    findings: list = field(default_factory=list)
+    findings: list[Any] = field(default_factory=list)
     # The fixed-wording disclosures the results carried, in order.
     disclosures: list[str] = field(default_factory=list)
     # The product of each finding's source handle, by handle id.
