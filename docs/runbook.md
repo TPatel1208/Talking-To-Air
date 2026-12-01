@@ -35,11 +35,15 @@ A degraded service returns HTTP 503 and names the failed dependency:
 
 ## Metrics
 
-Prometheus-compatible metrics are available at:
+Prometheus-compatible metrics are served at the backend's `/metrics`, reachable only inside the compose network. nginx returns 404 for `/api/metrics`, so they are never public. Read them by hand with:
 
 ```bash
-curl https://localhost/api/metrics
+docker compose exec backend curl -s localhost:8000/metrics
 ```
+
+or start with `docker-compose.debug.yml` and use `curl http://127.0.0.1:8000/metrics`.
+
+For history, dashboards and alerts, start the `observability` profile; see [`observability/README.md`](../observability/README.md).
 
 Key metrics:
 
@@ -53,6 +57,12 @@ Key metrics:
 - `pipeline_phase_duration_seconds`: wall-clock duration of one retrieval/visualization pipeline phase, by `phase`.
 - `llm_tokens_total`: provider tokens billed for chat completions, by `model`, `agent_type` and `kind`. `agent_type` is the role the model serves: `supervisor` (the supervisor and exploration) or `satellite` (a workflow's agent steps). A series under `agent_type="unknown"` means a chat model was built without declaring one. `cache_read` is the **subset** of `input` that hit the provider prompt cache and billed at the cached rate — it is not additional to `input`, so do not sum the kinds. The prompt-cache hit rate for a model is `cache_read / input`; every model call re-sends a large constant prefix (system prompt plus bound tool schemas), so a persistently low ratio there is the signal that something is breaking the cached prefix. A model that has never been called has no series at all — unlike the metrics above, this labelset is not pre-declared, because the model ids are environment configuration rather than a closed vocabulary.
 - `db_pool_connections_active`: active PostgreSQL connections in the shared backend pool. It should stay below `DB_POOL_MAX_SIZE`.
+- `harness_steps_total`: harness steps by `kind` (`use`, `ask`, `agent`, `workflow`, `stop`, `explore`), `capability` (a registered capability name, or `none`), `status` (`done`, `failed`, `skipped`, `waiting`) and `failure_category` (a failure category on a failed step, `none` otherwise). Counted from the same entry the trace stores, so it agrees with `harness_trace_entries`. Every registered capability has a zero `use`/`done` series from startup.
+- `harness_step_duration_seconds`: tool latency, by `kind`, `capability` and `status`. A `workflow` step's time includes the steps inside it, so compare durations within one `kind`. A `waiting` step times only the submission; the wait for the job is in `harmony_fetch_duration_seconds`.
+- `harness_runs_total` / `harness_run_duration_seconds`: runs by `mode_kind` (`validated`, `draft`, `exploratory`), `nested` (`true` for a child run) and the `status` they finished or paused in. Pauses (`needs_input`, `waiting`) are counted under their own status; a resumed run that finishes is counted again, and its duration includes the pause.
+- `mcp_tool_call_duration_seconds`: one MCP round trip, by `tool` and `outcome`: `ok` (the transport answered; an error inside the reply is classified later), `unavailable` (transport failure, timeout or the circuit breaker), `cancelled` or `error`.
+
+Every duration histogram here has buckets reaching at least 10 minutes (`harmony_fetch_duration_seconds` reaches 30), so a percentile above 10 seconds is measured rather than capped. `POST /chat` only accepts a message and returns 202; the turn itself streams over `GET /chat/{thread_id}/stream`, and its length is best read from `harness_run_duration_seconds{nested="false"}`.
 
 ## Harmony Thread Pool Exhaustion
 

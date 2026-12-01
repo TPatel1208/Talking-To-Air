@@ -1,0 +1,12 @@
+# The JSON files in observability/grafana/dashboards are the source of truth:
+# a change made in the UI is exported back to its file and committed.
+apiVersion: 1
+
+providers:
+  - name: talking-to-air
+    folder: Talking to Air
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

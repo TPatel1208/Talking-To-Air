@@ -51,7 +51,7 @@ That's the whole picture you need to run it. For internals — storage layout, o
 
 5. **Open the chat interface** — https://localhost. It opens on a sign-in screen; these are app-level accounts in this stack's own Postgres, unrelated to the Earthdata/EPA credentials above. Click "Create account" the first time.
 
-   Also available through nginx: health check at `/api/health` and Prometheus metrics at `/api/metrics`, both open; interactive API docs at `/api/docs`, which require a signed-in session (they return `401` otherwise). The backend publishes no host port of its own — everything goes through the edge (see [Deploying](#deploying)).
+   Also available through nginx: health check at `/api/health`, open; interactive API docs at `/api/docs`, which require a signed-in session (they return `401` otherwise). The backend publishes no host port of its own — everything goes through the edge (see [Deploying](#deploying)).
 
 6. **Subsequent starts** (no rebuild unless dependencies changed): `docker compose up`
 7. **Stop and wipe volumes:** `docker compose down -v`
@@ -176,15 +176,17 @@ docker compose -f docker-compose.yml -f docker-compose.debug.yml up
 
 That overlay binds `127.0.0.1:8000` only, and is opt-in per invocation so it cannot leak into a deployment. Note that traffic arriving that way skips nginx, so anything you measure through it — rate limiting, client-IP attribution — is measuring a path real requests never take.
 
-**`/metrics` is intentionally unauthenticated** so a scraper can reach it. It is reachable at `/api/metrics` through nginx; put the edge on a private interface, or add an auth layer there, before exposing the stack publicly.
+**`/metrics` is not served at the edge.** The backend's `/metrics` is unauthenticated so a scraper on the compose network can reach it, and nginx returns 404 for `/api/metrics` so nothing outside the host can. Read it by hand with `docker compose exec backend curl -s localhost:8000/metrics`, or through the debug overlay.
 
-These four properties are pinned by `Backend/tests/test_deployment_contract.py`, which fails if the cert is baked back in, the port is republished, an image loses its tag, or the external resources lose their provisioner.
+These properties are pinned by `Backend/tests/test_deployment_contract.py`, which fails if the cert is baked back in, the port is republished, `/api/metrics` is reopened, an image loses its tag, or the external resources lose their provisioner.
 
 ---
 
 ## Operations
 
-`/health` (dependency-aware readiness) and `/metrics` (Prometheus text format) are exposed by the backend — `/metrics` is intentionally exempt from API-key auth so a scraper can reach it; bind or proxy it on a private interface in production. See [`docs/runbook.md`](docs/runbook.md) for response interpretation, key metrics, and diagnosing stalled requests or timeouts.
+`/health` (dependency-aware readiness) and `/metrics` (Prometheus text format) are exposed by the backend — `/metrics` is intentionally exempt from API-key auth so a scraper can reach it, and nginx does not serve it. See [`docs/runbook.md`](docs/runbook.md) for response interpretation, key metrics, and diagnosing stalled requests or timeouts.
+
+Prometheus, Grafana dashboards and Slack alerts run under the `observability` profile: `docker compose --profile observability up -d`, then http://127.0.0.1:3000. See [`observability/README.md`](observability/README.md).
 
 ---
 
@@ -192,4 +194,5 @@ These four properties are pinned by `Backend/tests/test_deployment_contract.py`,
 
 - [`docs/mcp-setup.md`](docs/mcp-setup.md) — joining the earthdata-retrieval MCP stack
 - [`docs/runbook.md`](docs/runbook.md) — health checks, metrics, stalled requests, the cube cache
+- [`observability/README.md`](observability/README.md) — Prometheus, Grafana dashboards and alerts
 - [`docs/storage-architecture.md`](docs/storage-architecture.md) — every Postgres table and Docker volume, and why each exists

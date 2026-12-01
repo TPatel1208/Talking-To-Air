@@ -1101,6 +1101,7 @@ async def build_harness_chat(
     from tta_backend.harness.storage import ensure_tables, postgres_stores
     from tta_backend.harness.workflows import WorkflowRunner
     from tta_backend.harness.workflows.loader import load_packs
+    from tta_backend.infrastructure.metrics import initialize_capability_labelsets
     from tta_backend.services.harness_models import AppModels
     from tta_backend.utils.db import get_checkpointer, pg_connection
     from tta_backend.utils.plotting import RegionResolver
@@ -1109,6 +1110,7 @@ async def build_harness_chat(
     await transcript_repository.ensure_transcript_table()
     datasets = load_registry()
     capabilities = build_registry()
+    initialize_capability_labelsets(capabilities.names())
     catalogue = load_packs(PACKS_ROOT, capabilities, datasets)
     notes = load_notes(PACKS_ROOT, datasets)
     checkpointer = await get_checkpointer()

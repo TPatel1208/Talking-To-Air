@@ -9,7 +9,7 @@ from tta_backend.harness.handles import registry
 from tta_backend.harness.handles.registry import HandleRegistry, InMemoryHandleRegistry, PostgresHandleRegistry
 from tta_backend.harness.job_store import InMemoryRetrievalJobStore, PostgresRetrievalJobStore, RetrievalJobStore
 from tta_backend.harness.results_store import InMemoryResultStore, PostgresResultStore, ResultStore
-from tta_backend.harness.trace import InMemoryTraceStore, PostgresTraceStore, TraceStore
+from tta_backend.harness.trace import InMemoryTraceStore, MeteredTraceStore, PostgresTraceStore, TraceStore
 
 
 @dataclass
@@ -31,7 +31,7 @@ async def ensure_tables(connect: Connect) -> None:
 def postgres_stores(connect: Connect) -> Stores:
     return Stores(
         handles=PostgresHandleRegistry(connect),
-        traces=PostgresTraceStore(connect),
+        traces=MeteredTraceStore(PostgresTraceStore(connect)),
         results=PostgresResultStore(connect),
         jobs=PostgresRetrievalJobStore(connect),
     )
@@ -41,7 +41,7 @@ def memory_stores() -> Stores:
     """Stores that live in the process, for tests and benchmarks."""
     return Stores(
         handles=InMemoryHandleRegistry(),
-        traces=InMemoryTraceStore(),
+        traces=MeteredTraceStore(InMemoryTraceStore()),
         results=InMemoryResultStore(),
         jobs=InMemoryRetrievalJobStore(),
     )

@@ -73,6 +73,9 @@ class CapabilityRegistry:
         except KeyError:
             raise UnknownGroup(name) from None
 
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._capabilities))
+
     def groups(self) -> tuple[Group, ...]:
         return tuple(self._groups[name] for name in sorted(self._groups))
 

@@ -1,0 +1,230 @@
+# promtool test rules observability/prometheus/tests/rules.test.yml
+rule_files:
+  - ../rules/recording.yml
+  - ../rules/alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: the backend is down after two minutes without a scrape
+    interval: 1m
+    input_series:
+      - series: 'up{job="backend", instance="backend:8000"}'
+        values: '1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: backend
+              instance: backend:8000
+            exp_annotations:
+              summary: The backend has not answered a scrape for 2 minutes.
+
+  - name: only system errors that are both frequent and a large share page
+    interval: 1m
+    input_series:
+      # Every step fails for a system reason: pages.
+      - series: 'harness_steps_total{kind="use", capability="sources.satellite.get_data", status="failed", failure_category="source_down"}'
+        values: '0+1x40'
+      - series: 'harness_steps_total{kind="use", capability="sources.satellite.get_data", status="done", failure_category="none"}'
+        values: '0x40'
+      # Frequent system errors, but under a tenth of the steps: does not page.
+      - series: 'harness_steps_total{kind="use", capability="render.map", status="failed", failure_category="internal_error"}'
+        values: '0+1x40'
+      - series: 'harness_steps_total{kind="use", capability="render.map", status="done", failure_category="none"}'
+        values: '0+10x40'
+      # Every step failed, but only twice: does not page.
+      - series: 'harness_steps_total{kind="use", capability="render.table", status="failed", failure_category="model_failure"}'
+        values: '0x28 1 2 2 2 2 2 2 2 2 2 2 2'
+      # Many failures, all expected: does not page.
+      - series: 'harness_steps_total{kind="use", capability="sources.monitors.readings", status="failed", failure_category="no_data"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CapabilitySystemErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              capability: sources.satellite.get_data
+            exp_annotations:
+              summary: sources.satellite.get_data failed for system reasons in more than 20% of its steps over 30 minutes.
+
+  - name: the success and system error ratios leave cancellations out
+    interval: 1m
+    input_series:
+      - series: 'harness_steps_total{kind="use", capability="operations.statistic", status="done", failure_category="none"}'
+        values: '0+3x20'
+      - series: 'harness_steps_total{kind="use", capability="operations.statistic", status="failed", failure_category="source_unavailable"}'
+        values: '0+1x20'
+      - series: 'harness_steps_total{kind="use", capability="operations.statistic", status="failed", failure_category="cancelled"}'
+        values: '0+4x20'
+      # Working, with no failures at all: its system error rate is 0, not missing.
+      - series: 'harness_steps_total{kind="use", capability="render.table", status="done", failure_category="none"}'
+        values: '0+2x20'
+    promql_expr_test:
+      - expr: capability:harness_step_success:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'capability:harness_step_success:ratio_rate5m{capability="operations.statistic"}'
+            value: 0.75
+          - labels: 'capability:harness_step_success:ratio_rate5m{capability="render.table"}'
+            value: 1
+      - expr: capability:harness_step_system_errors:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'capability:harness_step_system_errors:ratio_rate5m{capability="operations.statistic"}'
+            value: 0.25
+          - labels: 'capability:harness_step_system_errors:ratio_rate5m{capability="render.table"}'
+            value: 0
+
+  - name: server errors and retrieval timeouts warn
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{method="POST", path="/chat", status_code="500"}'
+        values: '0+1x20'
+      - series: 'http_requests_total{method="POST", path="/chat", status_code="200"}'
+        values: '0+9x20'
+      - series: 'harmony_timeouts_total'
+        values: '0 0 1 2 2 2'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 15 responses with a 5xx status in 15 minutes.
+      - eval_time: 5m
+        alertname: RetrievalTimeouts
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 2 retrieval timeouts in 30 minutes.
+
+  - name: a container near its memory limit warns, and one without a limit does not
+    interval: 1m
+    input_series:
+      - series: 'container_memory_working_set_bytes{job="cadvisor", name="tta-backend"}'
+        values: '950x10'
+      - series: 'container_spec_memory_limit_bytes{job="cadvisor", name="tta-backend"}'
+        values: '1000x10'
+      - series: 'container_memory_working_set_bytes{job="cadvisor", name="tta-db"}'
+        values: '950x10'
+      - series: 'container_spec_memory_limit_bytes{job="cadvisor", name="tta-db"}'
+        values: '0x10'
+      - series: 'container_oom_events_total{job="cadvisor", name="tta-backend"}'
+        values: '0 0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainerMemoryNearLimit
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ContainerMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: cadvisor
+              name: tta-backend
+            exp_annotations:
+              summary: tta-backend is using 95% of its memory limit.
+      - eval_time: 5m
+        alertname: ContainerOomKilled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: cadvisor
+              name: tta-backend
+            exp_annotations:
+              summary: tta-backend was killed for running out of memory.
+
+  - name: databases down, full, or unscraped
+    interval: 1m
+    input_series:
+      - series: 'pg_up{job="postgres"}'
+        values: '1 0 0 0 0 0'
+      - series: 'pg_stat_activity_count{job="postgres", datname="talking_to_air_memory", state="active"}'
+        values: '50x15'
+      - series: 'pg_stat_activity_count{job="postgres", datname="talking_to_air_memory", state="idle"}'
+        values: '40x15'
+      - series: 'pg_settings_max_connections{job="postgres"}'
+        values: '100x15'
+      - series: 'redis_up{job="redis"}'
+        values: '1x15'
+      - series: 'redis_memory_used_bytes{job="redis"}'
+        values: '350x15'
+      - series: 'redis_memory_max_bytes{job="redis"}'
+        values: '400x15'
+      - series: 'up{job="redis", instance="redis-exporter:9121"}'
+        values: '1x15'
+      - series: 'up{job="postgres", instance="postgres-exporter:9187"}'
+        values: '1 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: PostgresDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: postgres
+            exp_annotations:
+              summary: The Postgres exporter has not reached the database for 2 minutes.
+      - eval_time: 11m
+        alertname: PostgresConnectionsHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Postgres is at 90% of max_connections.
+      - eval_time: 4m
+        alertname: RedisDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RedisMemoryNearMax
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: redis
+            exp_annotations:
+              summary: Redis is using 87.5% of maxmemory; at the limit it refuses writes.
+      - eval_time: 7m
+        alertname: ExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: postgres
+              instance: postgres-exporter:9187
+            exp_annotations:
+              summary: Prometheus has not scraped postgres for 5 minutes, so its data is missing.
+
+  - name: data-service outages and admission shedding warn
+    interval: 1m
+    input_series:
+      - series: 'mcp_tool_call_duration_seconds_count{tool="retrieve_subset", outcome="unavailable"}'
+        values: '0+1x20'
+      - series: 'mcp_tool_call_duration_seconds_count{tool="retrieve_subset", outcome="ok"}'
+        values: '0+5x20'
+      - series: 'admission_shed_total{surface="chat"}'
+        values: '0 0 0 1 1 1'
+      - series: 'admission_shed_total{surface="export"}'
+        values: '0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: McpUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: 10 data-service calls failed to connect or timed out in 10 minutes.
+      - eval_time: 5m
+        alertname: AdmissionShedding
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              surface: chat
+            exp_annotations:
+              summary: Admission control refused chat requests in the last 15 minutes.

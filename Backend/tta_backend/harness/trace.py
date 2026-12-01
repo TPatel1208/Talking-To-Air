@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from tta_backend.harness.database import Connect
 from tta_backend.harness.release import HARNESS_RELEASE
 from tta_backend.harness.results import RUN_ID_PATTERN, Mode
+from tta_backend.infrastructure.metrics import record_harness_run, record_harness_step
 
 RunStatus = Literal[
     "running",
@@ -817,6 +818,50 @@ class PostgresTraceStore:
         return [str(row[0]) for row in rows]
 
 
+class MeteredTraceStore:
+    """A trace store that counts each run as it finishes or pauses."""
+
+    def __init__(self, inner: TraceStore) -> None:
+        self._inner = inner
+
+    async def start_run(self, run: Run) -> None:
+        await self._inner.start_run(run)
+
+    async def finish_run(
+        self, user_id: str, run_id: str, status: RunStatus, ended: datetime.datetime
+    ) -> Run:
+        run = await self._inner.finish_run(user_id, run_id, status, ended)
+        seconds = None if run.ended is None else max(0.0, (run.ended - run.started).total_seconds())
+        record_harness_run(run.mode.kind, run.parent_run_id is not None, run.status, seconds)
+        return run
+
+    async def resume_run(self, user_id: str, run_id: str) -> Run:
+        return await self._inner.resume_run(user_id, run_id)
+
+    async def reserve_seq(self, user_id: str, run_id: str) -> int:
+        return await self._inner.reserve_seq(user_id, run_id)
+
+    async def append(
+        self, user_id: str, entry: NewEntry, *, seq: int | None = None
+    ) -> TraceEntry:
+        return await self._inner.append(user_id, entry, seq=seq)
+
+    async def get_run(self, user_id: str, run_id: str) -> Run:
+        return await self._inner.get_run(user_id, run_id)
+
+    async def entries(self, user_id: str, run_id: str) -> list[TraceEntry]:
+        return await self._inner.entries(user_id, run_id)
+
+    async def list_runs(self, user_id: str, conversation_id: str) -> list[Run]:
+        return await self._inner.list_runs(user_id, conversation_id)
+
+    async def waiting_uses_elsewhere(self, user_id: str, conversation_id: str) -> list[TraceEntry]:
+        return await self._inner.waiting_uses_elsewhere(user_id, conversation_id)
+
+    async def delete_conversation(self, user_id: str, conversation_id: str) -> list[str]:
+        return await self._inner.delete_conversation(user_id, conversation_id)
+
+
 # Fixed wording, so the trace never carries text from an exception or a value.
 UNRECORDABLE_REASON = "the step's outcome could not be recorded"
 _CANCELLED_REASON = "the step was cancelled"
@@ -903,6 +948,8 @@ class StepRecorder:
                     failure_category=FailureCategory.INTERNAL_ERROR,
                     reason=UNRECORDABLE_REASON,
                 )
+            # Counted before the write, so a step still shows when its entry cannot be stored.
+            record_harness_step(entry.kind, entry.capability, entry.status, entry.failure_category, entry.seconds)
             await self._store.append(self._user_id, entry, seq=seq)
             return refused
 

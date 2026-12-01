@@ -1,0 +1,108 @@
+# Precomputed series the dashboards and alerts read.
+#
+# Every failure category belongs to exactly one class below, and
+# Backend/tests/test_observability_config.py fails when a category is missing
+# or listed twice. Only the system_error class pages.
+groups:
+  - name: harness_steps
+    rules:
+      # Steps that count toward a rate: finished, and not cancelled.
+      - record: capability:harness_steps_counted:rate5m
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status=~"done|failed", failure_category!="cancelled"}[5m])
+          )
+
+      - record: capability:harness_steps_done:rate5m
+        expr: sum by (capability) (rate(harness_steps_total{kind="use", status="done"}[5m]))
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: system_error
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"internal_error|model_failure|source_down|source_unavailable"}[5m])
+          )
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: capacity
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"input_evicted|budget_exhausted"}[5m])
+          )
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: product_gap
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"unsupported_shape"}[5m])
+          )
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: caller
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"bad_input|credential_invalid"}[5m])
+          )
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: expected
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"no_data|request_too_large"}[5m])
+          )
+
+      - record: capability_class:harness_step_failures:rate5m
+        labels:
+          class: excluded
+        expr: |
+          sum by (capability) (
+            rate(harness_steps_total{kind="use", status="failed", failure_category=~"cancelled"}[5m])
+          )
+
+      - record: capability:harness_step_success:ratio_rate5m
+        expr: capability:harness_steps_done:rate5m / capability:harness_steps_counted:rate5m
+
+      # 0, not absent, for a capability with steps but no system errors.
+      - record: capability:harness_step_system_errors:ratio_rate5m
+        expr: |
+          (
+            sum by (capability) (capability_class:harness_step_failures:rate5m{class="system_error"})
+            / capability:harness_steps_counted:rate5m
+          )
+          or on (capability)
+          (capability:harness_steps_counted:rate5m * 0)
+
+      - record: capability:harness_step_duration_seconds:p50_5m
+        expr: |
+          histogram_quantile(0.5,
+            sum by (capability, le) (rate(harness_step_duration_seconds_bucket{kind="use", status="done"}[5m])))
+
+      - record: capability:harness_step_duration_seconds:p95_5m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (capability, le) (rate(harness_step_duration_seconds_bucket{kind="use", status="done"}[5m])))
+
+  - name: http
+    rules:
+      - record: route:http_request_duration_seconds:p95_5m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (path, le) (rate(http_request_duration_seconds_bucket[5m])))
+
+      - record: job:http_5xx:ratio_rate5m
+        expr: |
+          sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m]))
+
+  - name: llm
+    rules:
+      # cache_read is a subset of input, so this is the prompt-cache hit rate.
+      - record: model:llm_cache_read:ratio_rate1h
+        expr: |
+          sum by (model) (rate(llm_tokens_total{kind="cache_read"}[1h]))
+          / sum by (model) (rate(llm_tokens_total{kind="input"}[1h]))

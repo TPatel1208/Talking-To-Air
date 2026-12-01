@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from collections import Counter as LegacyCounter
+from collections.abc import Iterable
 from threading import Lock
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
@@ -15,10 +16,18 @@ HTTP_REQUESTS_TOTAL = Counter(
     "Completed HTTP requests.",
     ["method", "path", "status_code"],
 )
+# prometheus_client's default buckets end at 10 s, which would flatten every
+# percentile of a turn, a retrieval or a model call at 10 s. These histograms
+# keep the default's fine low end and extend to the timeouts they can reach.
+_SECONDS_TO_TEN_MINUTES = (
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, float("inf"),
+)
+
 HTTP_REQUEST_DURATION_SECONDS = Histogram(
     "http_request_duration_seconds",
     "HTTP request wall-clock duration in seconds.",
     ["method", "path"],
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 HARMONY_FETCH_DURATION_SECONDS = Histogram(
     "harmony_fetch_duration_seconds",
@@ -26,6 +35,7 @@ HARMONY_FETCH_DURATION_SECONDS = Histogram(
     "the job reaching 'ready'. Ready jobs only -- a failed or cancelled job "
     "downloaded nothing, and folding those in would make these percentiles "
     "describe a different population than the name claims.",
+    buckets=(1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, float("inf")),
 )
 HARMONY_TIMEOUTS_TOTAL = Counter(
     "harmony_timeouts_total",
@@ -69,6 +79,7 @@ ADMISSION_SHED_TOTAL = Counter(
 ADMISSION_WAIT_SECONDS = Histogram(
     "admission_wait_seconds",
     "Time spent waiting for a memory permit, including admissions that did not wait.",
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 # A permit whose worker thread outlived the caller that asked for it. Python
 # cannot interrupt a running thread, so a cancelled reduction keeps its
@@ -166,6 +177,7 @@ PIPELINE_PHASE_DURATION_SECONDS = Histogram(
     "pipeline_phase_duration_seconds",
     "Wall-clock duration of one retrieval/visualization pipeline phase in seconds.",
     ["phase"],
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 
 # The closed vocabulary of phases, kept here (not in infrastructure.phase_timing) with
@@ -216,6 +228,47 @@ PIPELINE_PHASES = (
     # open+mask on a regional TEMPO bundle), and that cost should be visible
     # rather than smeared across "aggregate".
     "frames",
+)
+
+# The label value for a harness step with no capability or no failure category.
+NO_LABEL = "none"
+
+# Harness steps, counted from the entry StepRecorder builds for every way a step
+# ends, so the metric agrees with the trace. ``capability`` is a registered
+# capability name or "none", which keeps the label set bounded by the registry.
+HARNESS_STEPS_TOTAL = Counter(
+    "harness_steps_total",
+    "Harness steps by kind, capability, status and failure category.",
+    ["kind", "capability", "status", "failure_category"],
+)
+# From milliseconds (render.table) to minutes (a satellite retrieval). A
+# workflow step's time includes the steps inside it, so compare within a kind.
+HARNESS_STEP_DURATION_SECONDS = Histogram(
+    "harness_step_duration_seconds",
+    "Wall-clock duration of one harness step in seconds.",
+    ["kind", "capability", "status"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, float("inf")),
+)
+# One count per finish_run call, pauses included as their own statuses.
+# ``nested`` separates child runs so a request is not counted twice.
+HARNESS_RUNS_TOTAL = Counter(
+    "harness_runs_total",
+    "Harness runs by mode kind, nesting and the status they finished or paused in.",
+    ["mode_kind", "nested", "status"],
+)
+HARNESS_RUN_DURATION_SECONDS = Histogram(
+    "harness_run_duration_seconds",
+    "Seconds from a run's start to the status it finished or paused in.",
+    ["mode_kind", "nested", "status"],
+    buckets=(1, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, 3600, float("inf")),
+)
+# One MCP round trip. ``ok`` means the transport answered; an error the service
+# put in its reply is classified later, by parse_tool_result.
+MCP_TOOL_CALL_DURATION_SECONDS = Histogram(
+    "mcp_tool_call_duration_seconds",
+    "Wall-clock duration of one MCP tool call in seconds, by tool and outcome.",
+    ["tool", "outcome"],
+    buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, float("inf")),
 )
 
 _PROMETHEUS_COUNTER_ALIASES = {
@@ -281,6 +334,37 @@ def record_llm_tokens(model: str, agent_type: str, kind: str, tokens: int) -> No
     recorded as a zero.
     """
     LLM_TOKENS_TOTAL.labels(model=model, agent_type=agent_type, kind=kind).inc(tokens)
+
+
+def record_harness_step(
+    kind: str, capability: str | None, status: str, failure_category: str | None, seconds: float
+) -> None:
+    capability_label = capability or NO_LABEL
+    HARNESS_STEPS_TOTAL.labels(
+        kind=kind, capability=capability_label, status=status,
+        failure_category=str(failure_category) if failure_category else NO_LABEL,
+    ).inc()
+    HARNESS_STEP_DURATION_SECONDS.labels(kind=kind, capability=capability_label, status=status).observe(seconds)
+
+
+def record_harness_run(mode_kind: str, nested: bool, status: str, seconds: float | None) -> None:
+    """Count a run reaching ``status``; ``seconds`` is None when it has no end time."""
+    labels = {"mode_kind": mode_kind, "nested": "true" if nested else "false", "status": status}
+    HARNESS_RUNS_TOTAL.labels(**labels).inc()
+    if seconds is not None:
+        HARNESS_RUN_DURATION_SECONDS.labels(**labels).observe(seconds)
+
+
+def observe_mcp_tool_call(tool: str, outcome: str, seconds: float) -> None:
+    MCP_TOOL_CALL_DURATION_SECONDS.labels(tool=tool, outcome=outcome).observe(seconds)
+
+
+def initialize_capability_labelsets(names: Iterable[str]) -> None:
+    """Create zero-valued ``use``/``done`` series for each registered capability,
+    so rates over them work from the first scrape."""
+    for name in names:
+        HARNESS_STEPS_TOTAL.labels(kind="use", capability=name, status="done", failure_category=NO_LABEL)
+        HARNESS_STEP_DURATION_SECONDS.labels(kind="use", capability=name, status="done")
 
 
 def record_cache_hit(cache_level: str) -> None:

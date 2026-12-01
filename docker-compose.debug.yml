@@ -31,3 +31,8 @@ services:
   redis:
     ports:
       - "127.0.0.1:6379:6379"
+  # Prometheus's own UI and query API, for checking a rule or a raw query. Only
+  # starts with the observability profile.
+  prometheus:
+    ports:
+      - "127.0.0.1:9090:9090"
