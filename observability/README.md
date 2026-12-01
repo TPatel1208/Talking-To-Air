@@ -39,7 +39,7 @@ On a remote host, reach Grafana through an SSH tunnel: `ssh -L 3000:127.0.0.1:30
 | `grafana/provisioning/` | The Prometheus, Loki and harness trace data sources, and the dashboard loader |
 | `grafana/dashboards/` | Backend overview, Harness, LLM cost, Infrastructure, Logs |
 
-Prometheus keeps only the cAdvisor series the dashboards and alerts read, for containers named `tta-*`; cAdvisor itself exports thousands.
+Prometheus keeps only the cAdvisor series the dashboards and alerts read, for containers named `tta-*` other than the test suites' `tta-test-*` databases; cAdvisor itself exports thousands. Alloy leaves the `tta-test-*` logs out too.
 
 Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reaches `PROMETHEUS_RETENTION_SIZE` (5 GB by default). Loki keeps 15 days of logs in `loki_data`, and `alloy_data` records how far each container's log has been read. The `grafana_data` volume holds only Grafana's own database; dashboards and data sources are reloaded from this folder.
 
@@ -47,7 +47,7 @@ Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reache
 
 | Dashboard | Question it answers |
 | --- | --- |
-| Backend overview | Is the app up and healthy? Requests, 5xx, `/chat` turn time, admission control, retrieval and stores. |
+| Backend overview | Is the app up and healthy? Requests, 5xx, run duration, admission control, retrieval and stores. |
 | Harness | Are the tools working, and how fast? Success and system error rate per capability, failure mix, tool latency, run outcomes, MCP calls, pipeline phases, and tables of recent failed steps and runs from the trace. |
 | LLM cost | What do turns cost, and is the prompt cache working? Tokens by model and role, cache-read share, tokens per run, model latency. |
 | Infrastructure | Are the containers, Postgres and Redis healthy? Memory against each container's limit, CPU, OOM kills, Postgres connections, size and transactions, Redis memory against maxmemory, clients and keys. |
@@ -59,7 +59,7 @@ Alloy reads the logs of every container named `tta-*` and labels each line with 
 
 ## Harness trace in Grafana
 
-The Harness dashboard's Recent failures tables read `harness_runs` and `harness_trace_entries` directly, as `grafana_reader`. That role can read run ids, modes, statuses, step kinds, capabilities, failure categories, reasons and timings. It cannot read `user_id`, `conversation_id`, a step's `params` or `result`, or any other table, and every session it opens is read-only. `grafana-db-reader` applies `postgres/grafana-reader.sql` each time the stack starts, so a changed `GRAFANA_DB_PASSWORD` takes effect on the next `up`. `Backend/tests/test_observability_postgres.py` runs the grants and every dashboard query against real tables.
+The Harness dashboard's Recent failures tables read `harness_runs` and `harness_trace_entries` directly, as `grafana_reader`. That role can read run ids, modes, statuses, step kinds, capabilities, failure categories, reasons and timings. It cannot read `user_id`, `conversation_id`, a step's `params` or `result`, or any other table, and every session it opens is read-only. `grafana-db-reader` applies `postgres/grafana-reader.sql` each time the stack starts, so a changed `GRAFANA_DB_PASSWORD` takes effect on the next `up`. It waits only for the database, then up to two minutes for the backend to create the trace tables; if they are still missing it sets the role and leaves the grants for the next `up`. The script switches off statement logging for its session, so the password never reaches the Postgres log or Loki. Grafana itself waits for neither the backend nor the database, so the dashboards come up during an outage. `Backend/tests/test_observability_postgres.py` runs the grants and every dashboard query against real tables.
 
 The JSON files are the source of truth, and Grafana will not save a change to them. To change a dashboard:
 
@@ -103,7 +103,7 @@ A new `FailureCategory` fails `test_observability_config.py` until it is given a
 | `RedisMemoryNearMax` | Redis uses over 80% of `maxmemory` for 5 minutes; at the limit it refuses writes | Warning |
 | `ExporterDown` | cAdvisor, the Postgres or Redis exporter, Loki or Alloy misses scrapes for 5 minutes | Warning |
 
-While `BackendDown` fires, the warnings are held back. The thresholds are starting values. An alert on the prompt-cache hit rate is planned once a week of real data shows what normal looks like.
+While `BackendDown` fires, the warnings read from the backend's own metrics (`ServerErrors`, `AdmissionShedding`, `RetrievalTimeouts`, `McpUnavailable`) are held back. Database, Redis, container and exporter warnings still go out, since they may be the cause. The thresholds are starting values. An alert on the prompt-cache hit rate is planned once a week of real data shows what normal looks like.
 
 `increase()` cannot see the first sample of a new series, so a failure category seen for the first time counts from its second occurrence.
 
@@ -130,7 +130,7 @@ for t in cadvisor:8080 postgres-exporter:9187 redis-exporter:9121; do docker exe
 
 ## What the exporters can see
 
-- **cAdvisor** runs unprivileged and mounts the host's `/`, `/sys` and `/var/lib/docker` read-only, plus exactly two sockets: Docker's and containerd's. `:ro` does not limit a socket, and either one is as good as root on the host, so cAdvisor publishes no port and only Prometheus talks to it. A read-only Docker API proxy cannot take their place here: with Docker Desktop's containerd image store, cAdvisor reads containerd directly, and older releases that use only the Docker API cannot find the containers. If root-equivalent access is unacceptable on a host, Telegraf's Docker input through a read-only socket proxy reports the same memory and restart data without mounting either socket.
+- **cAdvisor** runs unprivileged and mounts the host's `/`, `/sys` and `/var/lib/docker` read-only, plus exactly two sockets: Docker's and containerd's. `:ro` does not limit a socket, and either one is as good as root on the host, so cAdvisor publishes no port and only Prometheus talks to it. A read-only Docker API proxy cannot take their place here: with Docker Desktop's containerd image store, cAdvisor reads containerd directly, and older releases that use only the Docker API cannot find the containers. If root-equivalent access is unacceptable on a host, Telegraf's Docker input through a read-only socket proxy reports the same memory and restart data without mounting either socket. Both sockets, and socket-proxy's, are mounted with `create_host_path: false`: where a socket is missing, compose refuses to start the service ("bind source path does not exist") rather than creating an empty directory that would leave cAdvisor without container names.
 - **The Postgres exporter** connects as `postgres` with `DB_PASSWORD`, the same user the backend uses, and reads only statistics views.
 - **The Redis exporter** reads `INFO` and key counts from the live Redis.
 - **socket-proxy** is the only other service that mounts the Docker socket. It passes Alloy GET requests for container lists, container details, logs and network lists, and refuses every other method and endpoint, so nothing reached through it can change the host. Container details include environment variables, so Alloy can read the backend's secrets; it publishes no port.

@@ -62,6 +62,8 @@ Key metrics:
 - `harness_runs_total` / `harness_run_duration_seconds`: runs by `mode_kind` (`validated`, `draft`, `exploratory`), `nested` (`true` for a child run) and the `status` they finished or paused in. Pauses (`needs_input`, `waiting`) are counted under their own status; a resumed run that finishes is counted again, and its duration includes the pause.
 - `mcp_tool_call_duration_seconds`: one MCP round trip, by `tool` and `outcome`: `ok` (the transport answered; an error inside the reply is classified later), `unavailable` (transport failure, timeout or the circuit breaker), `cancelled` or `error`.
 
+Every duration histogram here has buckets reaching at least 10 minutes (`harmony_fetch_duration_seconds` reaches 30), so a percentile above 10 seconds is measured rather than capped. `POST /chat` only accepts a message and returns 202; the turn itself streams over `GET /chat/{thread_id}/stream`, and its length is best read from `harness_run_duration_seconds{nested="false"}`.
+
 ## Harmony Thread Pool Exhaustion
 
 Look for repeated Harmony timeout warnings with the structured event `harmony_job_timeout`, especially when `elapsed_seconds` is near the configured Harmony processing timeout. If these appear alongside long-running requests and no successful `harmony_fetch_duration_seconds` observations, the Harmony wait/download worker may be saturated or stalled.

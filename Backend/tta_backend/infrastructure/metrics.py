@@ -16,10 +16,18 @@ HTTP_REQUESTS_TOTAL = Counter(
     "Completed HTTP requests.",
     ["method", "path", "status_code"],
 )
+# prometheus_client's default buckets end at 10 s, which would flatten every
+# percentile of a turn, a retrieval or a model call at 10 s. These histograms
+# keep the default's fine low end and extend to the timeouts they can reach.
+_SECONDS_TO_TEN_MINUTES = (
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, float("inf"),
+)
+
 HTTP_REQUEST_DURATION_SECONDS = Histogram(
     "http_request_duration_seconds",
     "HTTP request wall-clock duration in seconds.",
     ["method", "path"],
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 HARMONY_FETCH_DURATION_SECONDS = Histogram(
     "harmony_fetch_duration_seconds",
@@ -27,6 +35,7 @@ HARMONY_FETCH_DURATION_SECONDS = Histogram(
     "the job reaching 'ready'. Ready jobs only -- a failed or cancelled job "
     "downloaded nothing, and folding those in would make these percentiles "
     "describe a different population than the name claims.",
+    buckets=(1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, float("inf")),
 )
 HARMONY_TIMEOUTS_TOTAL = Counter(
     "harmony_timeouts_total",
@@ -70,6 +79,7 @@ ADMISSION_SHED_TOTAL = Counter(
 ADMISSION_WAIT_SECONDS = Histogram(
     "admission_wait_seconds",
     "Time spent waiting for a memory permit, including admissions that did not wait.",
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 # A permit whose worker thread outlived the caller that asked for it. Python
 # cannot interrupt a running thread, so a cancelled reduction keeps its
@@ -167,6 +177,7 @@ PIPELINE_PHASE_DURATION_SECONDS = Histogram(
     "pipeline_phase_duration_seconds",
     "Wall-clock duration of one retrieval/visualization pipeline phase in seconds.",
     ["phase"],
+    buckets=_SECONDS_TO_TEN_MINUTES,
 )
 
 # The closed vocabulary of phases, kept here (not in infrastructure.phase_timing) with

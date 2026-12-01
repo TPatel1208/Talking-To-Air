@@ -359,7 +359,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "p95 latency by route",
-      "description": "A /chat request is timed to the end of its stream, so it is the whole turn.",
+      "description": "POST /chat only accepts a message; a turn streams over /chat/{thread_id}/stream for as long as a reader stays.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -413,8 +413,8 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Chat turn duration",
-      "description": "POST /chat, timed to the end of its stream.",
+      "title": "Run duration",
+      "description": "Top-level harness runs, from start to the status they finished in; pauses are left out.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -432,7 +432,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(http_request_duration_seconds_bucket{path=\"/chat\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(harness_run_duration_seconds_bucket{nested=\"false\", status!~\"needs_input|waiting\"}[$__rate_interval])))",
           "legendFormat": "p50"
         },
         {
@@ -441,7 +441,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{path=\"/chat\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(harness_run_duration_seconds_bucket{nested=\"false\", status!~\"needs_input|waiting\"}[$__rate_interval])))",
           "legendFormat": "p95"
         }
       ],

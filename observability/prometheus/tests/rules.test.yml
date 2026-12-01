@@ -63,17 +63,24 @@ tests:
         values: '0+1x20'
       - series: 'harness_steps_total{kind="use", capability="operations.statistic", status="failed", failure_category="cancelled"}'
         values: '0+4x20'
+      # Working, with no failures at all: its system error rate is 0, not missing.
+      - series: 'harness_steps_total{kind="use", capability="render.table", status="done", failure_category="none"}'
+        values: '0+2x20'
     promql_expr_test:
       - expr: capability:harness_step_success:ratio_rate5m
         eval_time: 10m
         exp_samples:
           - labels: 'capability:harness_step_success:ratio_rate5m{capability="operations.statistic"}'
             value: 0.75
+          - labels: 'capability:harness_step_success:ratio_rate5m{capability="render.table"}'
+            value: 1
       - expr: capability:harness_step_system_errors:ratio_rate5m
         eval_time: 10m
         exp_samples:
           - labels: 'capability:harness_step_system_errors:ratio_rate5m{capability="operations.statistic"}'
             value: 0.25
+          - labels: 'capability:harness_step_system_errors:ratio_rate5m{capability="render.table"}'
+            value: 0
 
   - name: server errors and retrieval timeouts warn
     interval: 1m

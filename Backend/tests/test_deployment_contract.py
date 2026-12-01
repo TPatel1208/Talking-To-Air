@@ -127,6 +127,19 @@ def _executable_lines(script: str) -> str:
     return "\n".join(out)
 
 
+def _mount_source(mount: object) -> str:
+    """The host side of a volume entry, in either compose syntax."""
+    if isinstance(mount, dict):
+        return str(mount.get("source", ""))
+    return str(mount).split(":")[0]
+
+
+def _mount_read_only(mount: object) -> bool:
+    if isinstance(mount, dict):
+        return bool(mount.get("read_only"))
+    return str(mount).endswith(":ro")
+
+
 def _port_strings(service: dict) -> list[str]:
     """Every published port on ``service``, in both compose syntaxes."""
     entries = service.get("ports") or []
@@ -426,12 +439,14 @@ class BackendIsReachableOnlyThroughTheEdgeTests(unittest.TestCase):
         figures to anyone. Prometheus scrapes the backend directly instead.
         """
         conf = _executable_lines(_read(_repo_file("Frontend", "nginx.conf")))
-        self.assertRegex(
-            conf,
-            r"location\s+\^~\s+/api/metrics\s*\{\s*return\s+404\s*;\s*\}",
-            "nginx.conf no longer returns 404 for /api/metrics, so the /api/ "
-            "proxy serves the backend's metrics to the internet.",
-        )
+        for path in ("/api/metrics", "/api/metrics/"):
+            with self.subTest(path=path):
+                self.assertRegex(
+                    conf,
+                    rf"location\s*=\s*{re.escape(path)}\s*\{{\s*return\s+404\s*;\s*\}}",
+                    f"nginx.conf no longer returns 404 for {path}, so the /api/ "
+                    "proxy serves the backend's metrics to the internet.",
+                )
 
 
 class ObservabilityStaysOnTheHostTests(unittest.TestCase):
@@ -460,16 +475,27 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
         self.assertNotIn("devices", cadvisor)
         for mount in cadvisor["volumes"]:
             with self.subTest(mount=mount):
-                self.assertTrue(str(mount).endswith(":ro"), "cAdvisor only reads the host")
+                self.assertTrue(_mount_read_only(mount), "cAdvisor only reads the host")
 
     def test_cadvisor_mounts_only_the_two_sockets_it_needs(self):
         """Either socket is root on the host whatever the mount says, so no
         directory that holds other sockets is mounted, only these two."""
-        sources = {str(mount).split(":")[0] for mount in self.services["cadvisor"]["volumes"]}
+        sources = {_mount_source(mount) for mount in self.services["cadvisor"]["volumes"]}
         self.assertNotIn("/var/run", sources)
         self.assertNotIn("/run", sources)
         sockets = {source for source in sources if source.endswith(".sock")}
         self.assertEqual(sockets, {"/var/run/docker.sock", "/run/containerd/containerd.sock"})
+
+    def test_a_missing_socket_stops_compose(self):
+        """With the short syntax Docker creates an empty directory where a
+        socket is missing, and the service runs on without it."""
+        for name in ("cadvisor", "socket-proxy"):
+            for mount in self.services[name]["volumes"]:
+                if not _mount_source(mount).endswith(".sock"):
+                    continue
+                with self.subTest(service=name, socket=_mount_source(mount)):
+                    self.assertIsInstance(mount, dict, "use the long syntax, so create_host_path can be set")
+                    self.assertIs(mount.get("bind", {}).get("create_host_path"), False)
 
     def test_only_grafana_publishes_a_port(self):
         for name in self.SERVICES:
@@ -514,11 +540,12 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
 
     def test_only_the_proxy_and_cadvisor_mount_a_socket(self):
         for name in self.SERVICES:
-            mounts = [str(m) for m in self.services[name].get("volumes") or []]
-            sockets = [m for m in mounts if ".sock" in m.split(":")[0] or m.split(":")[0] in ("/var/run", "/run")]
+            sources = [_mount_source(m) for m in self.services[name].get("volumes") or []]
+            sockets = [s for s in sources if s.endswith(".sock") or s in ("/var/run", "/run")]
             with self.subTest(service=name):
                 if name == "socket-proxy":
-                    self.assertEqual(sockets, ["/var/run/docker.sock:/var/run/docker.sock:ro"])
+                    self.assertEqual(sockets, ["/var/run/docker.sock"])
+                    self.assertTrue(all(_mount_read_only(m) for m in self.services[name]["volumes"]))
                 elif name != "cadvisor":
                     self.assertEqual(sockets, [], f"{name} mounts a host socket; Alloy reaches Docker through socket-proxy")
 
@@ -533,15 +560,17 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
         self.assertTrue(self.services["socket-proxy"].get("read_only"))
         self.assertIn("tcp://socket-proxy:2375", _read(_repo_file("observability", "alloy", "config.alloy")))
 
-    def test_grafana_waits_for_its_read_only_database_role(self):
-        grafana = self.services["grafana"]
-        self.assertEqual(
-            grafana["depends_on"]["grafana-db-reader"]["condition"], "service_completed_successfully",
-            "without the role, the harness trace data source cannot sign in",
-        )
-        script = "\n".join(str(part) for part in self.services["grafana-db-reader"]["entrypoint"])
-        self.assertIn('[ -z "$$GRAFANA_DB_PASSWORD" ]', script)
-        self.assertIn("exit 1", script)
+    def test_grafana_starts_without_the_backend_or_database(self):
+        """The dashboards are needed most when the backend is down, so Grafana
+        waits only for its own data stores, and the role setup only for the
+        database."""
+        self.assertLessEqual(set(self.services["grafana"]["depends_on"]), {"prometheus", "loki"})
+        self.assertEqual(set(self.services["grafana-db-reader"]["depends_on"]), {"db"})
+        for name in ("grafana", "grafana-db-reader"):
+            script = "\n".join(str(part) for part in self.services[name]["entrypoint"])
+            with self.subTest(service=name):
+                self.assertIn('[ -z "$$GRAFANA_DB_PASSWORD" ]', script)
+                self.assertIn("exit 1", script)
 
     def test_ci_checks_the_rules_and_configs(self):
         workflow = re.sub(

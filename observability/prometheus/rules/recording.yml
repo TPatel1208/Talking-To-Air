@@ -67,10 +67,15 @@ groups:
       - record: capability:harness_step_success:ratio_rate5m
         expr: capability:harness_steps_done:rate5m / capability:harness_steps_counted:rate5m
 
+      # 0, not absent, for a capability with steps but no system errors.
       - record: capability:harness_step_system_errors:ratio_rate5m
         expr: |
-          sum by (capability) (capability_class:harness_step_failures:rate5m{class="system_error"})
-          / capability:harness_steps_counted:rate5m
+          (
+            sum by (capability) (capability_class:harness_step_failures:rate5m{class="system_error"})
+            / capability:harness_steps_counted:rate5m
+          )
+          or on (capability)
+          (capability:harness_steps_counted:rate5m * 0)
 
       - record: capability:harness_step_duration_seconds:p50_5m
         expr: |

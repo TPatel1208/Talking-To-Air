@@ -34,6 +34,10 @@ scrape_configs:
         separator: ;
         regex: "machine_memory_bytes;|container_(memory_working_set_bytes|spec_memory_limit_bytes|oom_events_total|cpu_usage_seconds_total);tta-.+"
         action: keep
+      # The test suites' throwaway databases share the prefix but are not the app.
+      - source_labels: [name]
+        regex: "tta-test-.+"
+        action: drop
 
   - job_name: postgres
     static_configs:

@@ -493,15 +493,20 @@ services:
       GF_NEWS_NEWS_FEED_ENABLED: "false"
       # The harness trace data source signs in as grafana_reader with this.
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-}
-    # Refuses to start without a password instead of falling back to
-    # admin/admin. Checked here because a required ${VAR:?} would fail every
-    # compose command, with or without this profile.
+    # Refuses to start without its passwords instead of falling back to
+    # admin/admin or a data source that cannot sign in. Checked here because a
+    # required ${VAR:?} would fail every compose command, with or without this
+    # profile.
     entrypoint:
       - /bin/sh
       - -c
       - |
         if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
           echo "Set GRAFANA_ADMIN_PASSWORD in .env before starting Grafana" >&2
+          exit 1
+        fi
+        if [ -z "$$GRAFANA_DB_PASSWORD" ]; then
+          echo "Set GRAFANA_DB_PASSWORD in .env before starting Grafana" >&2
           exit 1
         fi
         exec /run.sh
@@ -512,14 +517,14 @@ services:
       - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     mem_limit: ${GRAFANA_MEM_LIMIT:-512m}
+    # Nothing here waits on the backend or the database, so the dashboards come
+    # up during an outage; the harness trace data source fails until
+    # grafana-db-reader has created its role.
     depends_on:
       prometheus:
         condition: service_healthy
       loki:
         condition: service_started
-      # Fails, and so stops Grafana starting, while GRAFANA_DB_PASSWORD is unset.
-      grafana-db-reader:
-        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
       interval: 30s
@@ -546,8 +551,21 @@ services:
       - /:/rootfs:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+      # create_host_path: false makes a missing socket stop compose. Without it
+      # Docker creates an empty directory there, and cAdvisor runs on without
+      # container names, so the container alerts can never fire.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/containerd/containerd.sock
+        target: /run/containerd/containerd.sock
+        read_only: true
+        bind:
+          create_host_path: false
     mem_limit: ${CADVISOR_MEM_LIMIT:-256m}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
@@ -639,12 +657,19 @@ services:
       VERSION: "1"
       POST: "0"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
     mem_limit: ${SOCKET_PROXY_MEM_LIMIT:-64m}
 
   # Creates or updates grafana_reader, the role Grafana reads the harness trace
-  # tables as, then exits. It waits for the backend because the backend creates
-  # those tables. Uses the db service's image, so psql matches the server.
+  # tables as, then exits. The backend creates those tables at startup, so it
+  # waits up to two minutes for them; without them it still sets the role and
+  # leaves the grants for the next start. It waits only for the database, never
+  # for the backend's health. Uses the db service's image, so psql matches.
   grafana-db-reader:
     image: postgres:16
     container_name: tta-grafana-db-reader
@@ -664,11 +689,16 @@ services:
           echo "Set GRAFANA_DB_PASSWORD in .env before starting Grafana" >&2
           exit 1
         fi
+        for attempt in $$(seq 1 60); do
+          tables="$$(psql --no-psqlrc -tAc "SELECT to_regclass('public.harness_trace_entries') IS NOT NULL")"
+          [ "$$tables" = "t" ] && break
+          sleep 2
+        done
         exec psql --no-psqlrc --quiet -v reader_password="$$GRAFANA_DB_PASSWORD" -f /sql/grafana-reader.sql
     volumes:
       - ./observability/postgres:/sql:ro
     depends_on:
-      backend:
+      db:
         condition: service_healthy
 
 # ── Networks ───────────────────────────────────────────────────────────────────

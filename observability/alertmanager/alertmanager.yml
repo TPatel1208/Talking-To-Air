@@ -9,10 +9,11 @@ route:
   group_interval: 5m
   repeat_interval: 4h
 
-# While the backend is down, its other alerts are noise.
+# While the backend is down, the warnings read from its own metrics are noise.
+# Database, Redis, container and exporter warnings stay: they may be the cause.
 inhibit_rules:
   - source_matchers: [alertname="BackendDown"]
-    target_matchers: [severity="warning"]
+    target_matchers: [alertname=~"ServerErrors|AdmissionShedding|RetrievalTimeouts|McpUnavailable"]
 
 receivers:
   - name: slack

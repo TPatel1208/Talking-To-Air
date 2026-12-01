@@ -254,6 +254,31 @@ class DashboardTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertTrue(any(name.startswith(prefix) for name in names))
 
+    def test_backend_down_holds_back_only_the_backends_own_warnings(self) -> None:
+        """Database, Redis, container and exporter warnings may be the cause of
+        the outage, so BackendDown must not hide them."""
+        alerts = {rule["alert"]: rule for rule in _rules("alerts.yml") if "alert" in rule}
+        [inhibit] = _yaml("alertmanager", "alertmanager.yml")["inhibit_rules"]
+        self.assertEqual(inhibit["source_matchers"], ['alertname="BackendDown"'])
+        [target] = inhibit["target_matchers"]
+        match = re.fullmatch(r'alertname=~"([^"]+)"', target)
+        self.assertIsNotNone(match, "inhibit by alert name, not by severity")
+        assert match is not None
+        for name in match.group(1).split("|"):
+            with self.subTest(alert=name):
+                self.assertIn(name, alerts)
+                self.assertNotRegex(alerts[name]["expr"], r"\b(pg_|redis_|container_|up\{job=~)")
+
+    def test_the_role_script_keeps_the_password_out_of_the_log(self) -> None:
+        with open(_path("postgres", "grafana-reader.sql"), encoding="utf-8") as handle:
+            script = handle.read()
+        password_at = script.index("PASSWORD :'reader_password'")
+        for setting in ("SET log_statement = 'none';", "SET log_min_error_statement = panic;",
+                        "SET log_min_duration_statement = -1;"):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, script)
+                self.assertLess(script.index(setting), password_at)
+
     def test_the_provider_loads_the_folder_compose_mounts(self) -> None:
         [provider] = _yaml("grafana", "provisioning", "dashboards", "dashboards.yml")["providers"]
         self.assertEqual(provider["options"]["path"], "/etc/grafana/dashboards")

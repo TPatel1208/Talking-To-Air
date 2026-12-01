@@ -10,11 +10,17 @@ discovery.docker "containers" {
 discovery.relabel "containers" {
   targets = []
 
-  // Only this stack's containers.
+  // Only this stack's containers, without the test suites' throwaway databases.
   rule {
     source_labels = ["__meta_docker_container_name"]
     regex         = "/(tta-.+)"
     action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/tta-test-.+"
+    action        = "drop"
   }
 
   rule {
