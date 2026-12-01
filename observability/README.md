@@ -1,6 +1,6 @@
 # Observability
 
-Prometheus scrapes the backend's `/metrics`, Grafana shows it, and Alertmanager sends alerts to Slack. All three run under the `observability` compose profile, so a plain `docker compose up` does not start them.
+Prometheus scrapes the backend's `/metrics` and three exporters, Grafana shows it, and Alertmanager sends alerts to Slack. The exporters are cAdvisor (memory, CPU and OOM kills per container), the Postgres exporter and the Redis exporter. Everything here runs under the `observability` compose profile, so a plain `docker compose up` does not start it.
 
 ## Start it
 
@@ -26,13 +26,16 @@ On a remote host, reach Grafana through an SSH tunnel: `ssh -L 3000:127.0.0.1:30
 
 | Path | What it holds |
 | --- | --- |
-| `prometheus/prometheus.yml` | Scrape jobs (backend, Prometheus, Alertmanager) and the rule files |
+| `prometheus/prometheus.yml` | Scrape jobs (backend, Prometheus, Alertmanager, cAdvisor, Postgres, Redis) and the rule files |
 | `prometheus/rules/recording.yml` | Precomputed success and error ratios, latency percentiles, the prompt-cache hit rate |
 | `prometheus/rules/alerts.yml` | Alert rules |
 | `prometheus/tests/rules.test.yml` | `promtool` unit tests for the rules |
+| `prometheus/tests/exporter-series.txt` | Every series name the pinned exporters expose, for the config tests |
 | `alertmanager/alertmanager.yml` | Routing and the Slack receiver |
 | `grafana/provisioning/` | The Prometheus data source and the dashboard loader |
-| `grafana/dashboards/` | Backend overview, Harness, LLM cost |
+| `grafana/dashboards/` | Backend overview, Harness, LLM cost, Infrastructure |
+
+Prometheus keeps only the cAdvisor series the dashboards and alerts read, for containers named `tta-*`; cAdvisor itself exports thousands.
 
 Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reaches `PROMETHEUS_RETENTION_SIZE` (5 GB by default). The `grafana_data` volume holds only Grafana's own database; dashboards and the data source are reloaded from this folder.
 
@@ -43,6 +46,7 @@ Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reache
 | Backend overview | Is the app up and healthy? Requests, 5xx, `/chat` turn time, admission control, retrieval and stores. |
 | Harness | Are the tools working, and how fast? Success and system error rate per capability, failure mix, tool latency, run outcomes, MCP calls, pipeline phases. |
 | LLM cost | What do turns cost, and is the prompt cache working? Tokens by model and role, cache-read share, tokens per run, model latency. |
+| Infrastructure | Are the containers, Postgres and Redis healthy? Memory against each container's limit, CPU, OOM kills, Postgres connections, size and transactions, Redis memory against maxmemory, clients and keys. |
 
 The JSON files are the source of truth, and Grafana will not save a change to them. To change a dashboard:
 
@@ -51,7 +55,7 @@ The JSON files are the source of truth, and Grafana will not save a change to th
 3. Replace the file in `grafana/dashboards/` and commit it.
 4. Run `docker compose --profile observability restart grafana`, or wait for Grafana to reload it.
 
-`Backend/tests/test_observability_config.py` fails when a panel or rule reads a series the backend does not export, so a renamed metric shows up in CI rather than as an empty panel.
+`Backend/tests/test_observability_config.py` fails when a panel or rule reads a series that neither the backend nor an exporter exposes, so a renamed metric shows up in CI rather than as an empty panel.
 
 ## What counts as a failure
 
@@ -78,10 +82,19 @@ A new `FailureCategory` fails `test_observability_config.py` until it is given a
 | `AdmissionShedding` | Admission control refused any request in 15 minutes | Warning |
 | `RetrievalTimeouts` | At least 2 retrieval timeouts in 30 minutes | Warning |
 | `McpUnavailable` | At least 3 MCP calls failed to connect or timed out in 10 minutes | Warning |
+| `ContainerOomKilled` | A container was killed for running out of memory in the last 15 minutes | Critical |
+| `PostgresDown` | The Postgres exporter cannot reach the database for 2 minutes | Critical |
+| `RedisDown` | The Redis exporter cannot reach Redis for 2 minutes | Critical |
+| `ContainerMemoryNearLimit` | A container uses over 90% of its memory limit for 5 minutes | Warning |
+| `PostgresConnectionsHigh` | Connections are over 80% of `max_connections` for 10 minutes | Warning |
+| `RedisMemoryNearMax` | Redis uses over 80% of `maxmemory` for 5 minutes; at the limit it refuses writes | Warning |
+| `ExporterDown` | cAdvisor or the Postgres or Redis exporter misses scrapes for 5 minutes | Warning |
 
 While `BackendDown` fires, the warnings are held back. The thresholds are starting values. An alert on the prompt-cache hit rate is planned once a week of real data shows what normal looks like.
 
 `increase()` cannot see the first sample of a new series, so a failure category seen for the first time counts from its second occurrence.
+
+`ContainerMemoryNearLimit` covers only containers with a `mem_limit`; `db` has none, so its memory shows on the Infrastructure dashboard without an alert. `ContainerOomKilled` can miss a container killed and restarted between two scrapes; for the backend, `BackendDown` still fires if it does not come back.
 
 **Slack.** Create an incoming webhook for the alerts channel and put its URL in `.env` as `SLACK_WEBHOOK_URL`, then run `docker compose --profile observability up -d alertmanager`. Until it is set, alerts still fire and show in Prometheus, and Alertmanager logs each delivery it could not make.
 
@@ -94,6 +107,19 @@ docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" --entrypoi
 docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" -w /etc/prometheus/tests --entrypoint promtool prom/prometheus:v3.16.0 test rules rules.test.yml
 docker run --rm -v "$PWD/observability/alertmanager:/etc/alertmanager:ro" --entrypoint amtool prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
 ```
+
+After changing an exporter's image tag, regenerate `prometheus/tests/exporter-series.txt` with the stack running, keeping its three comment lines at the top:
+
+```bash
+for t in cadvisor:8080 postgres-exporter:9187 redis-exporter:9121; do docker exec tta-prometheus wget -qO- "http://$t/metrics"; done \
+  | grep -v '^#' | sed -E 's/[{ ].*//' | grep -E '^(container_|machine_|pg_|redis_)' | sort -u
+```
+
+## What the exporters can see
+
+- **cAdvisor** runs unprivileged and mounts the host's `/`, `/sys` and `/var/lib/docker` read-only, plus exactly two sockets: Docker's and containerd's. `:ro` does not limit a socket, and either one is as good as root on the host, so cAdvisor publishes no port and only Prometheus talks to it. A read-only Docker API proxy cannot take their place here: with Docker Desktop's containerd image store, cAdvisor reads containerd directly, and older releases that use only the Docker API cannot find the containers. If root-equivalent access is unacceptable on a host, Telegraf's Docker input through a read-only socket proxy reports the same memory and restart data without mounting either socket.
+- **The Postgres exporter** connects as `postgres` with `DB_PASSWORD`, the same user the backend uses, and reads only statistics views.
+- **The Redis exporter** reads `INFO` and key counts from the live Redis.
 
 ## Changing the Grafana password
 

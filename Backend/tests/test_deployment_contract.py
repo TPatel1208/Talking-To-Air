@@ -439,7 +439,7 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
     exports, so they are reachable from the host only and start only when
     asked for."""
 
-    SERVICES = ("prometheus", "alertmanager", "grafana")
+    SERVICES = ("prometheus", "alertmanager", "grafana", "cadvisor", "postgres-exporter", "redis-exporter")
 
     def setUp(self):
         self.services = _load(_compose_path())["services"]
@@ -449,14 +449,33 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
             with self.subTest(service=name):
                 self.assertEqual(self.services[name].get("profiles"), ["observability"])
 
-    def test_prometheus_and_alertmanager_publish_no_port(self):
-        for name in ("prometheus", "alertmanager"):
+    def test_cadvisor_runs_unprivileged_with_read_only_host_mounts(self):
+        cadvisor = self.services["cadvisor"]
+        self.assertFalse(cadvisor.get("privileged", False))
+        self.assertNotIn("devices", cadvisor)
+        for mount in cadvisor["volumes"]:
+            with self.subTest(mount=mount):
+                self.assertTrue(str(mount).endswith(":ro"), "cAdvisor only reads the host")
+
+    def test_cadvisor_mounts_only_the_two_sockets_it_needs(self):
+        """Either socket is root on the host whatever the mount says, so no
+        directory that holds other sockets is mounted, only these two."""
+        sources = {str(mount).split(":")[0] for mount in self.services["cadvisor"]["volumes"]}
+        self.assertNotIn("/var/run", sources)
+        self.assertNotIn("/run", sources)
+        sockets = {source for source in sources if source.endswith(".sock")}
+        self.assertEqual(sockets, {"/var/run/docker.sock", "/run/containerd/containerd.sock"})
+
+    def test_only_grafana_publishes_a_port(self):
+        for name in self.SERVICES:
+            if name == "grafana":
+                continue
             with self.subTest(service=name):
                 self.assertEqual(
                     _port_strings(self.services[name]), [],
-                    f"{name} publishes a port; Grafana reaches it over the compose "
-                    "network, and docker-compose.debug.yml maps Prometheus to "
-                    "loopback when you need its UI.",
+                    f"{name} publishes a port; Prometheus and Grafana reach it over "
+                    "the compose network, and docker-compose.debug.yml maps "
+                    "Prometheus to loopback when you need its UI.",
                 )
 
     def test_grafana_is_bound_to_loopback(self):

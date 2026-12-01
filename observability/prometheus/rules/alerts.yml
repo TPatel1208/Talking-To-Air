@@ -36,6 +36,69 @@ groups:
         annotations:
           summary: "{{ $value | printf \"%.0f\" }} retrieval timeouts in 30 minutes."
 
+  - name: infrastructure
+    rules:
+      # Containers without a limit report 0 and are left out.
+      - alert: ContainerMemoryNearLimit
+        expr: container_memory_working_set_bytes / (container_spec_memory_limit_bytes > 0) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.name }} is using {{ $value | humanizePercentage }} of its memory limit."
+
+      # A container killed and restarted between two scrapes can be missed;
+      # BackendDown still fires if the backend does not come back.
+      - alert: ContainerOomKilled
+        expr: increase(container_oom_events_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.name }} was killed for running out of memory."
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The Postgres exporter has not reached the database for 2 minutes.
+
+      - alert: PostgresConnectionsHigh
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Postgres is at {{ $value | humanizePercentage }} of max_connections."
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The Redis exporter has not reached Redis for 2 minutes.
+
+      # Redis runs with noeviction, so at its limit it refuses writes, turn
+      # locks included.
+      - alert: RedisMemoryNearMax
+        expr: redis_memory_used_bytes / (redis_memory_max_bytes > 0) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis is using {{ $value | humanizePercentage }} of maxmemory; at the limit it refuses writes."
+
+      # Without its exporter, a service's alerts cannot fire.
+      - alert: ExporterDown
+        expr: up{job=~"cadvisor|postgres|redis"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus has not scraped {{ $labels.job }} for 5 minutes, so its alerts cannot fire."
+
   - name: harness
     rules:
       # The categories here are the system_error class in recording.yml; a test

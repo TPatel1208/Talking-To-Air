@@ -81,6 +81,13 @@ def metric_names(expr: str) -> set[str]:
     return names
 
 
+def exporter_series() -> set[str]:
+    """The series cAdvisor and the Postgres and Redis exporters expose, captured
+    from the pinned images."""
+    with open(_path("prometheus", "tests", "exporter-series.txt"), encoding="utf-8") as handle:
+        return {line.strip() for line in handle if line.strip() and not line.startswith("#")}
+
+
 def exported_series() -> set[str]:
     """Every series name the backend's registry can expose, observed or not."""
     suffixes = {"counter": ("_total", "_created"), "histogram": ("_bucket", "_count", "_sum", "_created"),
@@ -132,7 +139,7 @@ class SeriesExistTests(unittest.TestCase):
 
     def setUp(self) -> None:
         recorded = {rule["record"] for rule in _rules("recording.yml") if "record" in rule}
-        self.known = exported_series() | recorded | PROMETHEUS_SERIES
+        self.known = exported_series() | exporter_series() | recorded | PROMETHEUS_SERIES
 
     def test_rules_read_only_known_series(self) -> None:
         for name in ("recording.yml", "alerts.yml"):
@@ -166,7 +173,9 @@ class DashboardTests(unittest.TestCase):
 
     def test_dashboards_have_unique_uids_and_fit_the_grid(self) -> None:
         boards = _dashboards()
-        self.assertEqual(sorted(boards), ["backend-overview.json", "harness.json", "llm-cost.json"])
+        self.assertEqual(
+            sorted(boards), ["backend-overview.json", "harness.json", "infrastructure.json", "llm-cost.json"]
+        )
         uids = [board["uid"] for board in boards.values()]
         self.assertEqual(len(uids), len(set(uids)))
         for file, board in boards.items():
@@ -176,6 +185,12 @@ class DashboardTests(unittest.TestCase):
                 with self.subTest(dashboard=file, panel=panel["title"]):
                     pos = panel["gridPos"]
                     self.assertLessEqual(pos["x"] + pos["w"], 24)
+
+    def test_the_exporter_fixture_covers_each_exporter(self) -> None:
+        names = exporter_series()
+        for prefix in ("container_", "machine_", "pg_", "redis_"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(any(name.startswith(prefix) for name in names))
 
     def test_the_provider_loads_the_folder_compose_mounts(self) -> None:
         [provider] = _yaml("grafana", "provisioning", "dashboards", "dashboards.yml")["providers"]

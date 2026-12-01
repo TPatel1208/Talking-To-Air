@@ -520,6 +520,62 @@ services:
       retries: 3
       start_period: 30s
 
+  # Memory, CPU and OOM kills per container. It reads the host's files read-only
+  # but needs the Docker and containerd sockets to name containers, and :ro does
+  # not limit what a socket can do: either one is as good as root on the host.
+  # It therefore publishes no port. A read-only Docker API proxy cannot replace
+  # them, because with containerd's image store cAdvisor reads containerd directly.
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.57.0
+    container_name: tta-cadvisor
+    profiles: ["observability"]
+    restart: unless-stopped
+    command:
+      - --docker_only=true
+      - --store_container_labels=false
+      - --housekeeping_interval=15s
+      - --enable_metrics=cpu,memory,oom_event
+    volumes:
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+    mem_limit: ${CADVISOR_MEM_LIMIT:-256m}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Connects as the same user the backend does; it only reads statistics views.
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: tta-postgres-exporter
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_URI: db:5432/talking_to_air_memory?sslmode=disable
+      DATA_SOURCE_USER: postgres
+      DATA_SOURCE_PASS: ${DB_PASSWORD}
+    mem_limit: ${POSTGRES_EXPORTER_MEM_LIMIT:-64m}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.99.0
+    container_name: tta-redis-exporter
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    mem_limit: ${REDIS_EXPORTER_MEM_LIMIT:-64m}
+    depends_on:
+      redis:
+        condition: service_healthy
+
 # ── Networks ───────────────────────────────────────────────────────────────────
 # Fixed name (not project-prefixed). Join it here as external so the backend
 # can reach the harmony-retrieval-mcp stack's `mcp` service at
