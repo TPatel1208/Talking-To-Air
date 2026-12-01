@@ -184,7 +184,9 @@ These properties are pinned by `Backend/tests/test_deployment_contract.py`, whic
 
 ## Operations
 
-`/health` (dependency-aware readiness) and `/metrics` (Prometheus text format) are exposed by the backend — `/metrics` is intentionally exempt from API-key auth so a scraper can reach it; bind or proxy it on a private interface in production. See [`docs/runbook.md`](docs/runbook.md) for response interpretation, key metrics, and diagnosing stalled requests or timeouts.
+`/health` (dependency-aware readiness) and `/metrics` (Prometheus text format) are exposed by the backend — `/metrics` is intentionally exempt from API-key auth so a scraper can reach it, and nginx does not serve it. See [`docs/runbook.md`](docs/runbook.md) for response interpretation, key metrics, and diagnosing stalled requests or timeouts.
+
+Prometheus, Grafana dashboards and Slack alerts run under the `observability` profile: `docker compose --profile observability up -d`, then http://127.0.0.1:3000. See [`observability/README.md`](observability/README.md).
 
 ---
 
@@ -192,4 +194,5 @@ These properties are pinned by `Backend/tests/test_deployment_contract.py`, whic
 
 - [`docs/mcp-setup.md`](docs/mcp-setup.md) — joining the earthdata-retrieval MCP stack
 - [`docs/runbook.md`](docs/runbook.md) — health checks, metrics, stalled requests, the cube cache
+- [`observability/README.md`](observability/README.md) — Prometheus, Grafana dashboards and alerts
 - [`docs/storage-architecture.md`](docs/storage-architecture.md) — every Postgres table and Docker volume, and why each exists

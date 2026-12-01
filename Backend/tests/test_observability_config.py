@@ -1,0 +1,186 @@
+"""The Prometheus rules and Grafana dashboards agree with the backend.
+
+These files are only read by Prometheus and Grafana, so a metric renamed in
+the backend, or a failure category added to the harness, would otherwise
+leave a panel or an alert silently empty. The files resolve through the same
+``../..`` path as test_deployment_contract.py; inside the test container the
+compose file mounts ./observability at /observability.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import unittest
+from typing import Any
+
+import yaml
+from prometheus_client import REGISTRY
+
+import tta_backend.infrastructure.metrics  # noqa: F401  (registers every backend metric)
+from tta_backend.harness.trace import FailureCategory
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.normpath(os.path.join(_HERE, "..", "..", "observability"))
+
+FAILURE_CLASSES = "capability_class:harness_step_failures:rate5m"
+# Prometheus's own series, present for every scrape target.
+PROMETHEUS_SERIES = {"up"}
+_KEYWORDS = {"by", "without", "on", "ignoring", "group_left", "group_right", "bool", "and", "or", "unless", "offset"}
+
+
+def _path(*parts: str) -> str:
+    path = os.path.join(_ROOT, *parts)
+    assert os.path.exists(path), (
+        f"{path} not found. Inside the test container this means backend-test "
+        "no longer mounts ./observability."
+    )
+    return path
+
+
+def _yaml(*parts: str) -> Any:
+    with open(_path(*parts), encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def _rules(name: str) -> list[dict[str, Any]]:
+    return [rule for group in _yaml("prometheus", "rules", name)["groups"] for rule in group["rules"]]
+
+
+def _dashboards() -> dict[str, dict[str, Any]]:
+    folder = _path("grafana", "dashboards")
+    boards = {}
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".json"):
+            with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                boards[name] = json.load(handle)
+    return boards
+
+
+def _panels(board: dict[str, Any]) -> list[dict[str, Any]]:
+    return [panel for panel in board["panels"] if panel["type"] != "row"]
+
+
+def _categories(expr: str) -> set[str]:
+    match = re.search(r'failure_category=~"([^"]+)"', expr)
+    assert match is not None, f"no failure_category matcher in {expr!r}"
+    return set(match.group(1).split("|"))
+
+
+def metric_names(expr: str) -> set[str]:
+    """The series names a PromQL expression reads."""
+    expr = re.sub(r'"(?:[^"\\]|\\.)*"', '""', expr)
+    expr = re.sub(r"\{[^}]*\}", "", expr)
+    expr = re.sub(r"\[[^\]]*\]", "", expr)
+    expr = re.sub(r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", "", expr)
+    names = set()
+    for match in re.finditer(r"[A-Za-z_:][A-Za-z0-9_:]*", expr):
+        if match.group() in _KEYWORDS or expr[match.end():].lstrip().startswith("("):
+            continue
+        names.add(match.group())
+    return names
+
+
+def exported_series() -> set[str]:
+    """Every series name the backend's registry can expose, observed or not."""
+    suffixes = {"counter": ("_total", "_created"), "histogram": ("_bucket", "_count", "_sum", "_created"),
+                "summary": ("_count", "_sum", "_created")}
+    names: set[str] = set()
+    for family in REGISTRY.collect():
+        names.add(family.name)
+        names.update(family.name + suffix for suffix in suffixes.get(family.type, ()))
+    return names
+
+
+class MetricNameExtractionTests(unittest.TestCase):
+    def test_functions_labels_ranges_and_grouping_are_not_metric_names(self) -> None:
+        expr = ('histogram_quantile(0.95, sum by (capability, le) '
+                '(rate(harness_step_duration_seconds_bucket{kind="use", capability=~"$capability"}[$__rate_interval])))'
+                ' / on (capability) recorded:name:rate5m * 60')
+        self.assertEqual(metric_names(expr), {"harness_step_duration_seconds_bucket", "recorded:name:rate5m"})
+
+
+class FailureClassTests(unittest.TestCase):
+    def test_every_failure_category_is_in_exactly_one_class(self) -> None:
+        by_class = {
+            rule["labels"]["class"]: _categories(rule["expr"])
+            for rule in _rules("recording.yml") if rule.get("record") == FAILURE_CLASSES
+        }
+        listed = [category for categories in by_class.values() for category in categories]
+        duplicated = sorted({c for c in listed if listed.count(c) > 1})
+        self.assertEqual(duplicated, [], f"categories in more than one class: {duplicated}")
+        self.assertEqual(
+            set(listed), {category.value for category in FailureCategory},
+            "recording.yml's failure classes and FailureCategory differ; a new category "
+            "must be given a class so it does not silently count as success.",
+        )
+
+    def test_the_paging_alert_uses_the_system_error_class(self) -> None:
+        [system] = [
+            _categories(rule["expr"]) for rule in _rules("recording.yml")
+            if rule.get("record") == FAILURE_CLASSES and rule["labels"]["class"] == "system_error"
+        ]
+        [alert] = [rule for rule in _rules("alerts.yml") if rule.get("alert") == "CapabilitySystemErrors"]
+        for line in alert["expr"].splitlines():
+            if "failure_category=~" in line:
+                with self.subTest(line=line.strip()):
+                    self.assertEqual(_categories(line), system)
+
+
+class SeriesExistTests(unittest.TestCase):
+    """A panel or rule naming a series the backend never exports draws nothing."""
+
+    def setUp(self) -> None:
+        recorded = {rule["record"] for rule in _rules("recording.yml") if "record" in rule}
+        self.known = exported_series() | recorded | PROMETHEUS_SERIES
+
+    def test_rules_read_only_known_series(self) -> None:
+        for name in ("recording.yml", "alerts.yml"):
+            for rule in _rules(name):
+                with self.subTest(rule=rule.get("record") or rule.get("alert")):
+                    self.assertEqual(metric_names(rule["expr"]) - self.known, set())
+
+    def test_dashboards_read_only_known_series(self) -> None:
+        for file, board in _dashboards().items():
+            for panel in _panels(board):
+                for target in panel["targets"]:
+                    with self.subTest(dashboard=file, panel=panel["title"], ref=target["refId"]):
+                        self.assertEqual(metric_names(target["expr"]) - self.known, set())
+            for variable in board["templating"]["list"]:
+                with self.subTest(dashboard=file, variable=variable["name"]):
+                    match = re.match(r"label_values\(([A-Za-z_:][A-Za-z0-9_:]*)", variable["definition"])
+                    self.assertIsNotNone(match)
+                    assert match is not None
+                    self.assertIn(match.group(1), self.known)
+
+
+class DashboardTests(unittest.TestCase):
+    def test_every_panel_uses_the_provisioned_data_source(self) -> None:
+        [source] = _yaml("grafana", "provisioning", "datasources", "datasources.yml")["datasources"]
+        for file, board in _dashboards().items():
+            for panel in _panels(board):
+                with self.subTest(dashboard=file, panel=panel["title"]):
+                    self.assertEqual(panel["datasource"]["uid"], source["uid"])
+                    for target in panel["targets"]:
+                        self.assertEqual(target["datasource"]["uid"], source["uid"])
+
+    def test_dashboards_have_unique_uids_and_fit_the_grid(self) -> None:
+        boards = _dashboards()
+        self.assertEqual(sorted(boards), ["backend-overview.json", "harness.json", "llm-cost.json"])
+        uids = [board["uid"] for board in boards.values()]
+        self.assertEqual(len(uids), len(set(uids)))
+        for file, board in boards.items():
+            ids = [panel["id"] for panel in board["panels"]]
+            self.assertEqual(len(ids), len(set(ids)), f"{file} repeats a panel id")
+            for panel in board["panels"]:
+                with self.subTest(dashboard=file, panel=panel["title"]):
+                    pos = panel["gridPos"]
+                    self.assertLessEqual(pos["x"] + pos["w"], 24)
+
+    def test_the_provider_loads_the_folder_compose_mounts(self) -> None:
+        [provider] = _yaml("grafana", "provisioning", "dashboards", "dashboards.yml")["providers"]
+        self.assertEqual(provider["options"]["path"], "/etc/grafana/dashboards")
+
+
+if __name__ == "__main__":
+    unittest.main()

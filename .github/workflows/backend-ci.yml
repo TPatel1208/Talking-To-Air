@@ -215,3 +215,31 @@ jobs:
           touch .env
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker-compose.debug.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.debug.yml --profile observability config --quiet
+
+  observability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: .
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The images come from docker-compose.yml, so CI checks with the same
+      # versions that run. `config` needs .env to exist, as in the steps above.
+      - name: Check Prometheus and Alertmanager configs and rule tests
+        env:
+          DB_PASSWORD: ci-placeholder
+        run: |
+          touch .env
+          images="$(docker compose --profile observability config --images)"
+          prometheus="$(echo "$images" | grep -m1 '^prom/prometheus:')"
+          alertmanager="$(echo "$images" | grep -m1 '^prom/alertmanager:')"
+          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool "$prometheus" check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" -w /etc/prometheus/tests \
+            --entrypoint promtool "$prometheus" test rules rules.test.yml
+          docker run --rm -v "$PWD/observability/alertmanager:/etc/alertmanager:ro" \
+            --entrypoint amtool "$alertmanager" check-config /etc/alertmanager/alertmanager.yml

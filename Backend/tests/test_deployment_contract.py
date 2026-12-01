@@ -434,6 +434,66 @@ class BackendIsReachableOnlyThroughTheEdgeTests(unittest.TestCase):
         )
 
 
+class ObservabilityStaysOnTheHostTests(unittest.TestCase):
+    """Prometheus, Alertmanager and Grafana hold every metric the backend
+    exports, so they are reachable from the host only and start only when
+    asked for."""
+
+    SERVICES = ("prometheus", "alertmanager", "grafana")
+
+    def setUp(self):
+        self.services = _load(_compose_path())["services"]
+
+    def test_the_stack_starts_only_with_its_profile(self):
+        for name in self.SERVICES:
+            with self.subTest(service=name):
+                self.assertEqual(self.services[name].get("profiles"), ["observability"])
+
+    def test_prometheus_and_alertmanager_publish_no_port(self):
+        for name in ("prometheus", "alertmanager"):
+            with self.subTest(service=name):
+                self.assertEqual(
+                    _port_strings(self.services[name]), [],
+                    f"{name} publishes a port; Grafana reaches it over the compose "
+                    "network, and docker-compose.debug.yml maps Prometheus to "
+                    "loopback when you need its UI.",
+                )
+
+    def test_grafana_is_bound_to_loopback(self):
+        published = _port_strings(self.services["grafana"])
+        self.assertTrue(published, "Grafana publishes no port at all")
+        for entry in published:
+            with self.subTest(mapping=entry):
+                self.assertTrue(entry.startswith("127.0.0.1:"), f"Grafana publishes {entry!r} beyond loopback")
+
+    def test_images_are_pinned(self):
+        for name in self.SERVICES:
+            image = str(self.services[name]["image"])
+            with self.subTest(service=name, image=image):
+                tag = image.rpartition(":")[2]
+                self.assertRegex(tag, r"\d+\.\d+\.\d+", "pin an exact version, so CI checks what runs")
+
+    def test_grafana_has_no_default_password(self):
+        grafana = self.services["grafana"]
+        self.assertEqual(grafana["environment"]["GF_SECURITY_ADMIN_PASSWORD"], "${GRAFANA_ADMIN_PASSWORD:-}")
+        script = "\n".join(str(part) for part in grafana["entrypoint"])
+        self.assertIn('[ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]', script)
+        self.assertIn("exit 1", script)
+
+    def test_the_slack_webhook_is_read_from_a_file(self):
+        config = _read(_repo_file("observability", "alertmanager", "alertmanager.yml"))
+        self.assertNotRegex(config, r"(?m)^\s*(slack_)?api_url\s*:", "a webhook URL is a secret; keep it in .env")
+        self.assertIn("api_url_file: /alertmanager/slack_webhook_url", config)
+
+    def test_ci_checks_the_rules_and_configs(self):
+        workflow = re.sub(
+            r"\\\n\s*", " ", _executable_lines(_read(_repo_file(".github", "workflows", "backend-ci.yml")))
+        )
+        for tool, command in (("promtool", "check config"), ("promtool", "test rules"), ("amtool", "check-config")):
+            with self.subTest(command=f"{tool} {command}"):
+                self.assertRegex(workflow, rf"--entrypoint {tool} \S+ {command} ")
+
+
 class ImagesAreReleasableArtifactsTests(unittest.TestCase):
     """Both built services must carry a registry-qualified, taggable name."""
 
@@ -709,6 +769,7 @@ class TheContractsRemainCheckableTests(unittest.TestCase):
         "./Frontend/.dockerignore:/Frontend/.dockerignore:ro",
         "./Frontend/docker-entrypoint.d:/Frontend/docker-entrypoint.d:ro",
         "./docker-compose.debug.yml:/docker-compose.debug.yml:ro",
+        "./observability:/observability:ro",
         "./scripts/provision.sh:/scripts/provision.sh:ro",
         "./.github/workflows/release.yml:/.github/workflows/release.yml:ro",
         "./.github/workflows/backend-ci.yml:/.github/workflows/backend-ci.yml:ro",

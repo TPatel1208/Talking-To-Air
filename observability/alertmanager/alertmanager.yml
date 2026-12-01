@@ -1,0 +1,23 @@
+# Every alert goes to one Slack channel through an incoming webhook. The URL is
+# SLACK_WEBHOOK_URL in .env; the service's entrypoint writes it to the file
+# below. Until it is set, delivery fails and is logged, and firing alerts still
+# show in Prometheus and Alertmanager.
+route:
+  receiver: slack
+  group_by: [alertname, capability, surface]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+# While the backend is down, its other alerts are noise.
+inhibit_rules:
+  - source_matchers: [alertname="BackendDown"]
+    target_matchers: [severity="warning"]
+
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url_file: /alertmanager/slack_webhook_url
+        send_resolved: true
+        title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ end }}'

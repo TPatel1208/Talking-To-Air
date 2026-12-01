@@ -43,6 +43,8 @@ docker compose exec backend curl -s localhost:8000/metrics
 
 or start with `docker-compose.debug.yml` and use `curl http://127.0.0.1:8000/metrics`.
 
+For history, dashboards and alerts, start the `observability` profile; see [`observability/README.md`](../observability/README.md).
+
 Key metrics:
 
 - `http_requests_total`: request volume by method, route path, and status code. A normal local development baseline is low and bursty.

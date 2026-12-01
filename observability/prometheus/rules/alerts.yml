@@ -1,0 +1,64 @@
+# Traffic is low, so rate alerts also need a minimum count: one failure out of
+# two steps is 50% and means little. Thresholds are starting values.
+#
+# increase() cannot see the first sample of a series that did not exist at the
+# window's start, so a failure label set seen for the first time counts from
+# its second occurrence.
+groups:
+  - name: backend
+    rules:
+      - alert: BackendDown
+        expr: up{job="backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The backend has not answered a scrape for 2 minutes.
+
+      - alert: ServerErrors
+        expr: sum(increase(http_requests_total{status_code=~"5.."}[15m])) >= 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} responses with a 5xx status in 15 minutes."
+
+      - alert: AdmissionShedding
+        expr: sum by (surface) (increase(admission_shed_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Admission control refused {{ $labels.surface }} requests in the last 15 minutes."
+
+      - alert: RetrievalTimeouts
+        expr: increase(harmony_timeouts_total[30m]) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} retrieval timeouts in 30 minutes."
+
+  - name: harness
+    rules:
+      # The categories here are the system_error class in recording.yml; a test
+      # keeps the two lists equal.
+      - alert: CapabilitySystemErrors
+        expr: |
+          (
+            sum by (capability) (increase(harness_steps_total{kind="use", status="failed", failure_category=~"internal_error|model_failure|source_down|source_unavailable"}[30m])) >= 3
+          )
+          and on (capability)
+          (
+            sum by (capability) (increase(harness_steps_total{kind="use", status="failed", failure_category=~"internal_error|model_failure|source_down|source_unavailable"}[30m]))
+            / sum by (capability) (increase(harness_steps_total{kind="use", status=~"done|failed", failure_category!="cancelled"}[30m]))
+            > 0.2
+          )
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.capability }} failed for system reasons in more than 20% of its steps over 30 minutes."
+
+      - alert: McpUnavailable
+        expr: sum(increase(mcp_tool_call_duration_seconds_count{outcome="unavailable"}[10m])) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} data-service calls failed to connect or timed out in 10 minutes."
