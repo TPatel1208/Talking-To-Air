@@ -35,6 +35,7 @@ from tta_backend.domain.errors import (
     CATEGORY_EULA_NOT_ACCEPTED as CATEGORY_EULA_NOT_ACCEPTED,
     MCPToolError as MCPToolError,
 )
+from tta_backend.infrastructure.metrics import observe_mcp_tool_call
 from tta_backend.infrastructure.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -256,6 +257,29 @@ def _log(exc: MCPToolError) -> MCPToolError:
 
 
 async def call_tool(tool: Any, kwargs: dict[str, Any], timeout: float | None = None) -> Any:
+    """``_call_tool``, timed per tool into ``mcp_tool_call_duration_seconds``.
+
+    ``unavailable`` covers every MCPToolError it raises: a transport failure,
+    a timeout, or the circuit breaker refusing the call.
+    """
+    name = getattr(tool, "name", None) or "unknown"
+    started = time.perf_counter()
+    outcome = "error"
+    try:
+        result = await _call_tool(tool, kwargs, timeout)
+        outcome = "ok"
+        return result
+    except MCPToolError:
+        outcome = "unavailable"
+        raise
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        observe_mcp_tool_call(name, outcome, time.perf_counter() - started)
+
+
+async def _call_tool(tool: Any, kwargs: dict[str, Any], timeout: float | None = None) -> Any:
     """Invoke ``tool.ainvoke(kwargs)`` and return its raw, unclassified
     result — or raise ``MCPToolError`` (category ``provider_unavailable``)
     for a transport/session-level failure or a call that exceeds its budget.
