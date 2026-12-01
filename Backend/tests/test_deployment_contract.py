@@ -420,6 +420,19 @@ class BackendIsReachableOnlyThroughTheEdgeTests(unittest.TestCase):
                     )
         self.assertTrue(anything_published, "the debug overlay no longer publishes anything")
 
+    def test_the_edge_does_not_serve_metrics(self):
+        """/api/ forwards every path to the backend, so without its own
+        location /api/metrics would publish model ids, token counts and memory
+        figures to anyone. Prometheus scrapes the backend directly instead.
+        """
+        conf = _executable_lines(_read(_repo_file("Frontend", "nginx.conf")))
+        self.assertRegex(
+            conf,
+            r"location\s+\^~\s+/api/metrics\s*\{\s*return\s+404\s*;\s*\}",
+            "nginx.conf no longer returns 404 for /api/metrics, so the /api/ "
+            "proxy serves the backend's metrics to the internet.",
+        )
+
 
 class ImagesAreReleasableArtifactsTests(unittest.TestCase):
     """Both built services must carry a registry-qualified, taggable name."""

@@ -35,11 +35,13 @@ A degraded service returns HTTP 503 and names the failed dependency:
 
 ## Metrics
 
-Prometheus-compatible metrics are available at:
+Prometheus-compatible metrics are served at the backend's `/metrics`, reachable only inside the compose network. nginx returns 404 for `/api/metrics`, so they are never public. Read them by hand with:
 
 ```bash
-curl https://localhost/api/metrics
+docker compose exec backend curl -s localhost:8000/metrics
 ```
+
+or start with `docker-compose.debug.yml` and use `curl http://127.0.0.1:8000/metrics`.
 
 Key metrics:
 
