@@ -439,7 +439,12 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
     exports, so they are reachable from the host only and start only when
     asked for."""
 
-    SERVICES = ("prometheus", "alertmanager", "grafana", "cadvisor", "postgres-exporter", "redis-exporter")
+    SERVICES = (
+        "prometheus", "alertmanager", "grafana", "cadvisor", "postgres-exporter", "redis-exporter",
+        "loki", "alloy", "socket-proxy", "grafana-db-reader",
+    )
+    # Runs psql against db, so it follows db's image rather than a pin of its own.
+    FOLLOWS_DB_IMAGE = "grafana-db-reader"
 
     def setUp(self):
         self.services = _load(_compose_path())["services"]
@@ -486,7 +491,10 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
                 self.assertTrue(entry.startswith("127.0.0.1:"), f"Grafana publishes {entry!r} beyond loopback")
 
     def test_images_are_pinned(self):
+        self.assertEqual(self.services[self.FOLLOWS_DB_IMAGE]["image"], self.services["db"]["image"])
         for name in self.SERVICES:
+            if name == self.FOLLOWS_DB_IMAGE:
+                continue
             image = str(self.services[name]["image"])
             with self.subTest(service=name, image=image):
                 tag = image.rpartition(":")[2]
@@ -504,6 +512,37 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
         self.assertNotRegex(config, r"(?m)^\s*(slack_)?api_url\s*:", "a webhook URL is a secret; keep it in .env")
         self.assertIn("api_url_file: /alertmanager/slack_webhook_url", config)
 
+    def test_only_the_proxy_and_cadvisor_mount_a_socket(self):
+        for name in self.SERVICES:
+            mounts = [str(m) for m in self.services[name].get("volumes") or []]
+            sockets = [m for m in mounts if ".sock" in m.split(":")[0] or m.split(":")[0] in ("/var/run", "/run")]
+            with self.subTest(service=name):
+                if name == "socket-proxy":
+                    self.assertEqual(sockets, ["/var/run/docker.sock:/var/run/docker.sock:ro"])
+                elif name != "cadvisor":
+                    self.assertEqual(sockets, [], f"{name} mounts a host socket; Alloy reaches Docker through socket-proxy")
+
+    def test_the_socket_proxy_passes_only_reads(self):
+        """POST=0 refuses every method but GET. Of the GET groups, Alloy needs
+        container lists, details and logs, and network lists; exec, archive,
+        export and image access stay off."""
+        environment = {k: str(v) for k, v in self.services["socket-proxy"]["environment"].items()}
+        self.assertEqual(environment.get("POST"), "0")
+        enabled = {k for k, v in environment.items() if v == "1"}
+        self.assertEqual(enabled, {"CONTAINERS", "ALLOW_LOGS", "NETWORKS", "EVENTS", "PING", "VERSION"})
+        self.assertTrue(self.services["socket-proxy"].get("read_only"))
+        self.assertIn("tcp://socket-proxy:2375", _read(_repo_file("observability", "alloy", "config.alloy")))
+
+    def test_grafana_waits_for_its_read_only_database_role(self):
+        grafana = self.services["grafana"]
+        self.assertEqual(
+            grafana["depends_on"]["grafana-db-reader"]["condition"], "service_completed_successfully",
+            "without the role, the harness trace data source cannot sign in",
+        )
+        script = "\n".join(str(part) for part in self.services["grafana-db-reader"]["entrypoint"])
+        self.assertIn('[ -z "$$GRAFANA_DB_PASSWORD" ]', script)
+        self.assertIn("exit 1", script)
+
     def test_ci_checks_the_rules_and_configs(self):
         workflow = re.sub(
             r"\\\n\s*", " ", _executable_lines(_read(_repo_file(".github", "workflows", "backend-ci.yml")))
@@ -511,6 +550,8 @@ class ObservabilityStaysOnTheHostTests(unittest.TestCase):
         for tool, command in (("promtool", "check config"), ("promtool", "test rules"), ("amtool", "check-config")):
             with self.subTest(command=f"{tool} {command}"):
                 self.assertRegex(workflow, rf"--entrypoint {tool} \S+ {command} ")
+        self.assertRegex(workflow, r'"\$loki" -config\.file=/etc/loki/loki\.yml -verify-config')
+        self.assertRegex(workflow, r'"\$alloy" validate /etc/alloy/config\.alloy')
 
 
 class ImagesAreReleasableArtifactsTests(unittest.TestCase):

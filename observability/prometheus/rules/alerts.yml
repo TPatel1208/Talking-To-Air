@@ -90,14 +90,15 @@ groups:
         annotations:
           summary: "Redis is using {{ $value | humanizePercentage }} of maxmemory; at the limit it refuses writes."
 
-      # Without its exporter, a service's alerts cannot fire.
+      # Without its exporter, a service's alerts cannot fire; without Loki or
+      # Alloy, logs stop arriving.
       - alert: ExporterDown
-        expr: up{job=~"cadvisor|postgres|redis"} == 0
+        expr: up{job=~"cadvisor|postgres|redis|loki|alloy"} == 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Prometheus has not scraped {{ $labels.job }} for 5 minutes, so its alerts cannot fire."
+          summary: "Prometheus has not scraped {{ $labels.job }} for 5 minutes, so its data is missing."
 
   - name: harness
     rules:

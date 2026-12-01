@@ -1,0 +1,105 @@
+// Tails every tta-* container's logs into Loki. Alloy reads them through
+// socket-proxy, which passes only read-only Docker API calls, so Alloy never
+// holds the Docker socket itself.
+
+discovery.docker "containers" {
+  host             = "tcp://socket-proxy:2375"
+  refresh_interval = "15s"
+}
+
+discovery.relabel "containers" {
+  targets = []
+
+  // Only this stack's containers.
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(tta-.+)"
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(tta-.+)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "containers" {
+  host             = "tcp://socket-proxy:2375"
+  targets          = discovery.docker.containers.targets
+  relabel_rules    = discovery.relabel.containers.rules
+  refresh_interval = "15s"
+  forward_to       = [loki.process.containers.receiver]
+}
+
+loki.process "containers" {
+  // Prometheus's scrapes and the health checks log a line every few seconds.
+  stage.drop {
+    expression = "\"GET /(metrics|health|-/ready|api/health|healthz)[ ?]"
+  }
+
+  // socket-proxy logs every request it serves, Alloy's own every few seconds.
+  // Refusals (403) are kept.
+  stage.match {
+    selector = "{container=\"tta-socket-proxy\"}"
+
+    stage.drop {
+      expression = " proxy docker/socket \\S+ 200 "
+    }
+  }
+
+  // The backend's JSON logs (LOG_FORMAT=json) carry their level as a field.
+  stage.json {
+    expressions = { level = "level" }
+  }
+
+  // logfmt: Prometheus, Alertmanager, Loki, Alloy and Grafana ("level=info").
+  stage.regex {
+    expression = "(?:^|\\s)level=(?P<level>[A-Za-z]+)(?:\\s|$)"
+  }
+
+  // Text formats: uvicorn ("INFO:     ..."), the backend with LOG_FORMAT=text,
+  // Postgres ("UTC [27] ERROR:") and nginx ("[error]").
+  stage.regex {
+    expression = "^(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL):\\s"
+  }
+
+  stage.regex {
+    expression = "^\\S+ (?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL) "
+  }
+
+  stage.regex {
+    expression = "UTC \\[\\d+\\] (?P<level>LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC):"
+  }
+
+  stage.regex {
+    expression = "\\[(?P<level>debug|info|notice|warn|error|crit|alert|emerg)\\]"
+  }
+
+  stage.template {
+    source   = "level"
+    template = "{{ if .Value }}{{ ToUpper .Value }}{{ else }}UNKNOWN{{ end }}"
+  }
+
+  stage.labels {
+    values = { level = "" }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

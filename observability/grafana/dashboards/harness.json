@@ -821,6 +821,93 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "id": 18,
+      "type": "row",
+      "title": "Recent failures",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 60
+      },
+      "panels": []
+    },
+    {
+      "id": 19,
+      "type": "table",
+      "title": "Failed steps",
+      "description": "Newest first, from the trace. Run ids only: grafana_reader cannot read who ran a step or what it was given.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 61
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT e.started AS \"time\", e.run_id AS \"run\", e.kind, e.capability, e.step,\n       e.failure_category AS \"category\", e.reason, round(e.seconds::numeric, 2) AS \"seconds\"\nFROM harness_trace_entries e\nWHERE e.status = 'failed' AND $__timeFilter(e.started)\nORDER BY e.started DESC\nLIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 20,
+      "type": "table",
+      "title": "Runs that did not finish done",
+      "description": "Top-level runs that ended failed, incomplete, cancelled or with insufficient evidence.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT r.started AS \"time\", r.id AS \"run\", r.mode->>'kind' AS \"mode\",\n       r.mode->'workflow'->>'name' AS \"workflow\", r.status,\n       round(EXTRACT(EPOCH FROM (r.ended - r.started))::numeric, 1) AS \"seconds\"\nFROM harness_runs r\nWHERE r.parent_run_id IS NULL\n  AND r.status IN ('failed', 'incomplete', 'cancelled', 'insufficient_evidence')\n  AND $__timeFilter(r.started)\nORDER BY r.started DESC\nLIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
     }
   ]
 }

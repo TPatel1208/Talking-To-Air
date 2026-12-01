@@ -1,10 +1,10 @@
 # Observability
 
-Prometheus scrapes the backend's `/metrics` and three exporters, Grafana shows it, and Alertmanager sends alerts to Slack. The exporters are cAdvisor (memory, CPU and OOM kills per container), the Postgres exporter and the Redis exporter. Everything here runs under the `observability` compose profile, so a plain `docker compose up` does not start it.
+Prometheus scrapes the backend's `/metrics` and three exporters, Alloy ships every container's logs to Loki, Grafana shows all of it plus the harness trace tables, and Alertmanager sends alerts to Slack. The exporters are cAdvisor (memory, CPU and OOM kills per container), the Postgres exporter and the Redis exporter. Everything here runs under the `observability` compose profile, so a plain `docker compose up` does not start it.
 
 ## Start it
 
-1. Set `GRAFANA_ADMIN_PASSWORD` in `.env`. Grafana refuses to start without it.
+1. Set `GRAFANA_ADMIN_PASSWORD` and `GRAFANA_DB_PASSWORD` in `.env`. Grafana refuses to start without either. The second is for `grafana_reader`, the read-only Postgres role Grafana uses for the harness trace tables; any new value works, since the stack creates the role.
 2. Optionally set `SLACK_WEBHOOK_URL` (see [Alerts](#alerts)).
 3. Start the stack with the profile:
 
@@ -26,27 +26,40 @@ On a remote host, reach Grafana through an SSH tunnel: `ssh -L 3000:127.0.0.1:30
 
 | Path | What it holds |
 | --- | --- |
-| `prometheus/prometheus.yml` | Scrape jobs (backend, Prometheus, Alertmanager, cAdvisor, Postgres, Redis) and the rule files |
+| `prometheus/prometheus.yml` | Scrape jobs (backend, Prometheus, Alertmanager, cAdvisor, Postgres, Redis, Loki, Alloy) and the rule files |
 | `prometheus/rules/recording.yml` | Precomputed success and error ratios, latency percentiles, the prompt-cache hit rate |
 | `prometheus/rules/alerts.yml` | Alert rules |
 | `prometheus/tests/rules.test.yml` | `promtool` unit tests for the rules |
 | `prometheus/tests/exporter-series.txt` | Every series name the pinned exporters expose, for the config tests |
 | `alertmanager/alertmanager.yml` | Routing and the Slack receiver |
-| `grafana/provisioning/` | The Prometheus data source and the dashboard loader |
-| `grafana/dashboards/` | Backend overview, Harness, LLM cost, Infrastructure |
+| `loki/loki.yml` | Log storage, kept 15 days |
+| `alloy/config.alloy` | Which containers' logs to read, the labels they get, and the lines dropped |
+| `postgres/grafana-reader.sql` | Creates or updates the `grafana_reader` role |
+| `postgres/grafana-grants.sql` | The columns `grafana_reader` may read |
+| `grafana/provisioning/` | The Prometheus, Loki and harness trace data sources, and the dashboard loader |
+| `grafana/dashboards/` | Backend overview, Harness, LLM cost, Infrastructure, Logs |
 
 Prometheus keeps only the cAdvisor series the dashboards and alerts read, for containers named `tta-*`; cAdvisor itself exports thousands.
 
-Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reaches `PROMETHEUS_RETENTION_SIZE` (5 GB by default). The `grafana_data` volume holds only Grafana's own database; dashboards and the data source are reloaded from this folder.
+Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reaches `PROMETHEUS_RETENTION_SIZE` (5 GB by default). Loki keeps 15 days of logs in `loki_data`, and `alloy_data` records how far each container's log has been read. The `grafana_data` volume holds only Grafana's own database; dashboards and data sources are reloaded from this folder.
 
 ## Dashboards
 
 | Dashboard | Question it answers |
 | --- | --- |
 | Backend overview | Is the app up and healthy? Requests, 5xx, `/chat` turn time, admission control, retrieval and stores. |
-| Harness | Are the tools working, and how fast? Success and system error rate per capability, failure mix, tool latency, run outcomes, MCP calls, pipeline phases. |
+| Harness | Are the tools working, and how fast? Success and system error rate per capability, failure mix, tool latency, run outcomes, MCP calls, pipeline phases, and tables of recent failed steps and runs from the trace. |
 | LLM cost | What do turns cost, and is the prompt cache working? Tokens by model and role, cache-read share, tokens per run, model latency. |
 | Infrastructure | Are the containers, Postgres and Redis healthy? Memory against each container's limit, CPU, OOM kills, Postgres connections, size and transactions, Redis memory against maxmemory, clients and keys. |
+| Logs | What are the containers saying? Lines and errors per container, and the lines themselves, filtered by container, level and a search. |
+
+## Logs
+
+Alloy reads the logs of every container named `tta-*` and labels each line with `container`, `service`, `stream` (stdout or stderr) and `level`. Prometheus's scrapes and the health checks are dropped, since they log a line every few seconds. The level comes from the backend's JSON field (`LOG_FORMAT=json`) or from the text formats of uvicorn, Postgres and nginx, in upper case; a line it cannot read is `UNKNOWN`, and Postgres's ordinary messages are `LOG`. Other JSON fields are not labels, so filter on them in a query instead: `{container="tta-backend"} | json | event="startup_complete"`.
+
+## Harness trace in Grafana
+
+The Harness dashboard's Recent failures tables read `harness_runs` and `harness_trace_entries` directly, as `grafana_reader`. That role can read run ids, modes, statuses, step kinds, capabilities, failure categories, reasons and timings. It cannot read `user_id`, `conversation_id`, a step's `params` or `result`, or any other table, and every session it opens is read-only. `grafana-db-reader` applies `postgres/grafana-reader.sql` each time the stack starts, so a changed `GRAFANA_DB_PASSWORD` takes effect on the next `up`. `Backend/tests/test_observability_postgres.py` runs the grants and every dashboard query against real tables.
 
 The JSON files are the source of truth, and Grafana will not save a change to them. To change a dashboard:
 
@@ -88,7 +101,7 @@ A new `FailureCategory` fails `test_observability_config.py` until it is given a
 | `ContainerMemoryNearLimit` | A container uses over 90% of its memory limit for 5 minutes | Warning |
 | `PostgresConnectionsHigh` | Connections are over 80% of `max_connections` for 10 minutes | Warning |
 | `RedisMemoryNearMax` | Redis uses over 80% of `maxmemory` for 5 minutes; at the limit it refuses writes | Warning |
-| `ExporterDown` | cAdvisor or the Postgres or Redis exporter misses scrapes for 5 minutes | Warning |
+| `ExporterDown` | cAdvisor, the Postgres or Redis exporter, Loki or Alloy misses scrapes for 5 minutes | Warning |
 
 While `BackendDown` fires, the warnings are held back. The thresholds are starting values. An alert on the prompt-cache hit rate is planned once a week of real data shows what normal looks like.
 
@@ -120,6 +133,8 @@ for t in cadvisor:8080 postgres-exporter:9187 redis-exporter:9121; do docker exe
 - **cAdvisor** runs unprivileged and mounts the host's `/`, `/sys` and `/var/lib/docker` read-only, plus exactly two sockets: Docker's and containerd's. `:ro` does not limit a socket, and either one is as good as root on the host, so cAdvisor publishes no port and only Prometheus talks to it. A read-only Docker API proxy cannot take their place here: with Docker Desktop's containerd image store, cAdvisor reads containerd directly, and older releases that use only the Docker API cannot find the containers. If root-equivalent access is unacceptable on a host, Telegraf's Docker input through a read-only socket proxy reports the same memory and restart data without mounting either socket.
 - **The Postgres exporter** connects as `postgres` with `DB_PASSWORD`, the same user the backend uses, and reads only statistics views.
 - **The Redis exporter** reads `INFO` and key counts from the live Redis.
+- **socket-proxy** is the only other service that mounts the Docker socket. It passes Alloy GET requests for container lists, container details, logs and network lists, and refuses every other method and endpoint, so nothing reached through it can change the host. Container details include environment variables, so Alloy can read the backend's secrets; it publishes no port.
+- **Loki** stores every container's log lines for 15 days and publishes no port; read them through Grafana.
 
 ## Changing the Grafana password
 

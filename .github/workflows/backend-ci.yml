@@ -229,7 +229,7 @@ jobs:
 
       # The images come from docker-compose.yml, so CI checks with the same
       # versions that run. `config` needs .env to exist, as in the steps above.
-      - name: Check Prometheus and Alertmanager configs and rule tests
+      - name: Check Prometheus, Alertmanager, Loki and Alloy configs and rule tests
         env:
           DB_PASSWORD: ci-placeholder
         run: |
@@ -237,6 +237,12 @@ jobs:
           images="$(docker compose --profile observability config --images)"
           prometheus="$(echo "$images" | grep -m1 '^prom/prometheus:')"
           alertmanager="$(echo "$images" | grep -m1 '^prom/alertmanager:')"
+          loki="$(echo "$images" | grep -m1 '^grafana/loki:')"
+          alloy="$(echo "$images" | grep -m1 '^grafana/alloy:')"
+          docker run --rm -v "$PWD/observability/loki:/etc/loki:ro" \
+            "$loki" -config.file=/etc/loki/loki.yml -verify-config
+          docker run --rm -v "$PWD/observability/alloy:/etc/alloy:ro" \
+            "$alloy" validate /etc/alloy/config.alloy
           docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
             --entrypoint promtool "$prometheus" check config /etc/prometheus/prometheus.yml
           docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" -w /etc/prometheus/tests \

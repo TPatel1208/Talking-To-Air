@@ -491,6 +491,8 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # The harness trace data source signs in as grafana_reader with this.
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-}
     # Refuses to start without a password instead of falling back to
     # admin/admin. Checked here because a required ${VAR:?} would fail every
     # compose command, with or without this profile.
@@ -513,6 +515,11 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+      loki:
+        condition: service_started
+      # Fails, and so stops Grafana starting, while GRAFANA_DB_PASSWORD is unset.
+      grafana-db-reader:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
       interval: 30s
@@ -576,6 +583,94 @@ services:
       redis:
         condition: service_healthy
 
+  # Logs from every tta-* container, kept 15 days on loki_data.
+  loki:
+    image: grafana/loki:3.7.11
+    container_name: tta-loki
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./observability/loki:/etc/loki:ro
+      - loki_data:/loki
+    mem_limit: ${LOKI_MEM_LIMIT:-512m}
+
+  # Tails container logs into Loki through socket-proxy, never the socket itself.
+  alloy:
+    image: grafana/alloy:v1.22.0
+    container_name: tta-alloy
+    profiles: ["observability"]
+    restart: unless-stopped
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./observability/alloy:/etc/alloy:ro
+      # Where each container's log was read up to, so a restart neither
+      # resends nor skips lines.
+      - alloy_data:/var/lib/alloy/data
+    mem_limit: ${ALLOY_MEM_LIMIT:-256m}
+    depends_on:
+      - loki
+      - socket-proxy
+
+  # The Docker API for Alloy, limited to GET requests for container lists,
+  # details and logs, plus network lists. POST=0 refuses every other method, so
+  # nothing reached through it can create, change or stop a container. Container
+  # details include environment variables, so Alloy can read secrets, but not
+  # act on the host.
+  socket-proxy:
+    image: linuxserver/socket-proxy:3.4.9-r0-ls109
+    container_name: tta-socket-proxy
+    profiles: ["observability"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run
+    environment:
+      CONTAINERS: "1"
+      ALLOW_LOGS: "1"
+      NETWORKS: "1"
+      EVENTS: "1"
+      PING: "1"
+      VERSION: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: ${SOCKET_PROXY_MEM_LIMIT:-64m}
+
+  # Creates or updates grafana_reader, the role Grafana reads the harness trace
+  # tables as, then exits. It waits for the backend because the backend creates
+  # those tables. Uses the db service's image, so psql matches the server.
+  grafana-db-reader:
+    image: postgres:16
+    container_name: tta-grafana-db-reader
+    profiles: ["observability"]
+    restart: "no"
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${DB_PASSWORD}
+      PGDATABASE: talking_to_air_memory
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GRAFANA_DB_PASSWORD" ]; then
+          echo "Set GRAFANA_DB_PASSWORD in .env before starting Grafana" >&2
+          exit 1
+        fi
+        exec psql --no-psqlrc --quiet -v reader_password="$$GRAFANA_DB_PASSWORD" -f /sql/grafana-reader.sql
+    volumes:
+      - ./observability/postgres:/sql:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+
 # ── Networks ───────────────────────────────────────────────────────────────────
 # Fixed name (not project-prefixed). Join it here as external so the backend
 # can reach the harmony-retrieval-mcp stack's `mcp` service at
@@ -618,6 +713,12 @@ volumes:
   # Grafana's own database. Dashboards and the data source come from
   # observability/grafana, so losing this costs only the admin password.
   grafana_data:
+    driver: local
+  # Loki's log index and chunks: 15 days.
+  loki_data:
+    driver: local
+  # Alloy's read positions in each container's log.
+  alloy_data:
     driver: local
   # The harmony-retrieval-mcp stack's `data` volume (fixed name
   # `earthdata_data`); joined here as external, read-only, so this stack is

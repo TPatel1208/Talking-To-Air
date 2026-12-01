@@ -24,6 +24,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.normpath(os.path.join(_HERE, "..", "..", "observability"))
 
 FAILURE_CLASSES = "capability_class:harness_step_failures:rate5m"
+# Data source uids, as provisioned in grafana/provisioning/datasources.
+PROMETHEUS, LOKI, TRACE = "prometheus", "loki", "harness-trace"
 # Prometheus's own series, present for every scrape target.
 PROMETHEUS_SERIES = {"up"}
 _KEYWORDS = {"by", "without", "on", "ignoring", "group_left", "group_right", "bool", "and", "or", "unless", "offset"}
@@ -57,8 +59,12 @@ def _dashboards() -> dict[str, dict[str, Any]]:
     return boards
 
 
-def _panels(board: dict[str, Any]) -> list[dict[str, Any]]:
-    return [panel for panel in board["panels"] if panel["type"] != "row"]
+def _panels(board: dict[str, Any], source: str | None = None) -> list[dict[str, Any]]:
+    """The board's panels, rows left out, optionally only those on ``source``."""
+    return [
+        panel for panel in board["panels"]
+        if panel["type"] != "row" and (source is None or panel["datasource"]["uid"] == source)
+    ]
 
 
 def _categories(expr: str) -> set[str]:
@@ -149,11 +155,13 @@ class SeriesExistTests(unittest.TestCase):
 
     def test_dashboards_read_only_known_series(self) -> None:
         for file, board in _dashboards().items():
-            for panel in _panels(board):
+            for panel in _panels(board, PROMETHEUS):
                 for target in panel["targets"]:
                     with self.subTest(dashboard=file, panel=panel["title"], ref=target["refId"]):
                         self.assertEqual(metric_names(target["expr"]) - self.known, set())
             for variable in board["templating"]["list"]:
+                if variable.get("datasource", {}).get("uid") != PROMETHEUS:
+                    continue
                 with self.subTest(dashboard=file, variable=variable["name"]):
                     match = re.match(r"label_values\(([A-Za-z_:][A-Za-z0-9_:]*)", variable["definition"])
                     self.assertIsNotNone(match)
@@ -161,20 +169,74 @@ class SeriesExistTests(unittest.TestCase):
                     self.assertIn(match.group(1), self.known)
 
 
+def alloy_labels() -> set[str]:
+    """The stream labels Alloy puts on every log line, plus the one Loki adds."""
+    with open(_path("alloy", "config.alloy"), encoding="utf-8") as handle:
+        config = handle.read()
+    labels = set(re.findall(r'target_label\s*=\s*"(\w+)"', config))
+    for block in re.findall(r"stage\.labels\s*\{\s*values\s*=\s*\{([^}]*)\}", config):
+        labels.update(re.findall(r"(\w+)\s*=", block))
+    return labels | {"service_name"}
+
+
+def stream_labels(logql: str) -> set[str]:
+    """Label names in a LogQL expression's stream selectors."""
+    names = set()
+    for selector in re.findall(r"\{([^}]*)\}", logql):
+        names.update(re.findall(r"(\w+)\s*(?:=~|!~|!=|=)", selector))
+    return names
+
+
+class LogQueryTests(unittest.TestCase):
+    """A log panel filtering on a label Alloy never sets shows nothing."""
+
+    def test_alloy_sets_the_labels_the_dashboards_rely_on(self) -> None:
+        self.assertLessEqual({"container", "service", "level"}, alloy_labels())
+
+    def test_log_panels_select_only_labels_alloy_sets(self) -> None:
+        known = alloy_labels()
+        for file, board in _dashboards().items():
+            for panel in _panels(board, LOKI):
+                for target in panel["targets"]:
+                    with self.subTest(dashboard=file, panel=panel["title"], ref=target["refId"]):
+                        self.assertEqual(stream_labels(target["expr"]) - known, set())
+            for variable in board["templating"]["list"]:
+                if variable.get("datasource", {}).get("uid") != LOKI:
+                    continue
+                with self.subTest(dashboard=file, variable=variable["name"]):
+                    match = re.match(r"label_values\((\w+)\)", variable["definition"])
+                    self.assertIsNotNone(match)
+                    assert match is not None
+                    self.assertIn(match.group(1), known)
+
+
 class DashboardTests(unittest.TestCase):
-    def test_every_panel_uses_the_provisioned_data_source(self) -> None:
-        [source] = _yaml("grafana", "provisioning", "datasources", "datasources.yml")["datasources"]
+    def test_every_panel_uses_a_provisioned_data_source(self) -> None:
+        sources = {
+            source["uid"]: source["type"]
+            for source in _yaml("grafana", "provisioning", "datasources", "datasources.yml")["datasources"]
+        }
+        self.assertEqual(set(sources), {PROMETHEUS, LOKI, TRACE})
         for file, board in _dashboards().items():
             for panel in _panels(board):
                 with self.subTest(dashboard=file, panel=panel["title"]):
-                    self.assertEqual(panel["datasource"]["uid"], source["uid"])
+                    uid = panel["datasource"]["uid"]
+                    self.assertIn(uid, sources)
+                    self.assertEqual(panel["datasource"]["type"], sources[uid])
                     for target in panel["targets"]:
-                        self.assertEqual(target["datasource"]["uid"], source["uid"])
+                        self.assertEqual(target["datasource"]["uid"], uid)
+
+    def test_the_trace_source_signs_in_as_the_read_only_role(self) -> None:
+        [trace] = [s for s in _yaml("grafana", "provisioning", "datasources", "datasources.yml")["datasources"]
+                   if s["uid"] == TRACE]
+        self.assertEqual(trace["user"], "grafana_reader")
+        self.assertEqual(trace["secureJsonData"]["password"], "${GRAFANA_DB_PASSWORD}")
 
     def test_dashboards_have_unique_uids_and_fit_the_grid(self) -> None:
         boards = _dashboards()
         self.assertEqual(
-            sorted(boards), ["backend-overview.json", "harness.json", "infrastructure.json", "llm-cost.json"]
+            sorted(boards),
+            ["backend-overview.json", "harness.json", "infrastructure.json", "llm-cost.json", "logs.json"],
         )
         uids = [board["uid"] for board in boards.values()]
         self.assertEqual(len(uids), len(set(uids)))

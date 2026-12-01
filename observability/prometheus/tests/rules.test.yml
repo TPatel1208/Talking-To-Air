@@ -192,7 +192,7 @@ tests:
               job: postgres
               instance: postgres-exporter:9187
             exp_annotations:
-              summary: Prometheus has not scraped postgres for 5 minutes, so its alerts cannot fire.
+              summary: Prometheus has not scraped postgres for 5 minutes, so its data is missing.
 
   - name: data-service outages and admission shedding warn
     interval: 1m
