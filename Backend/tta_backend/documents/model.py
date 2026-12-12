@@ -1,0 +1,189 @@
+"""Documents, their sections and the revisions of each section, and the store that holds them.
+
+Every read takes the requesting user; another user's document behaves exactly
+as a missing one. Revisions are append-only: a section's text is its current
+revision, and history, suggestions and submissions all come from that table.
+"""
+from __future__ import annotations
+
+import datetime
+import re
+import secrets
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from tta_backend.documents.nodes import SectionBody
+from tta_backend.harness.results import ModeKind
+
+SectionStatus = Literal["empty", "running", "waiting", "gap", "draft", "reviewed", "excluded"]
+RevisionState = Literal["committed", "suggested", "rejected", "superseded"]
+# system: a body code wrote in the writer's place, such as a gap for a run with no evidence.
+AuthorKind = Literal["writer", "user", "reviewer", "system"]
+
+DOCUMENT_ID_PATTERN = re.compile(r"^doc_[0-9a-f]{32}$")
+SECTION_ID_PATTERN = re.compile(r"^sec_[0-9a-f]{32}$")
+REVISION_ID_PATTERN = re.compile(r"^rev_[0-9a-f]{32}$")
+
+
+def new_document_id() -> str:
+    return f"doc_{secrets.token_hex(16)}"
+
+
+def new_section_id() -> str:
+    return f"sec_{secrets.token_hex(16)}"
+
+
+def new_revision_id() -> str:
+    return f"rev_{secrets.token_hex(16)}"
+
+
+class DocumentNotFound(Exception):
+    """A missing document, or another user's."""
+
+    def __init__(self, document_id: str) -> None:
+        super().__init__(f"no document: {document_id}")
+        self.document_id = document_id
+
+
+class SectionNotFound(Exception):
+    """A missing section, or one in another user's document."""
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__(f"no section: {section_id}")
+        self.section_id = section_id
+
+
+class RevisionNotFound(Exception):
+    def __init__(self, revision_id: str) -> None:
+        super().__init__(f"no revision: {revision_id}")
+        self.revision_id = revision_id
+
+
+class DuplicateSectionKey(Exception):
+    def __init__(self, key: str) -> None:
+        super().__init__(f"the document already has a section with key {key!r}")
+        self.key = key
+
+
+class SectionLocked(Exception):
+    """A person holds the section, so a revision by anyone else is not stored."""
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__(f"section is being edited by a person: {section_id}")
+        self.section_id = section_id
+
+
+@dataclass(frozen=True, kw_only=True)
+class Document:
+    id: str
+    user_id: str
+    title: str
+    # Values every section shares, such as the area and the events.
+    facts: dict[str, Any] = field(default_factory=dict)
+    # The pack template a document was created from; None for one built without a template.
+    template: str | None = None
+    template_version: int | None = None
+    created_at: datetime.datetime
+    updated_at: datetime.datetime
+
+
+@dataclass(frozen=True, kw_only=True)
+class Section:
+    id: str
+    document_id: str
+    # Stable within the document; a sectionRef names it.
+    key: str
+    position: int
+    title: str
+    status: SectionStatus
+    # The lowest mode of result the section accepts.
+    min_mode: ModeKind = "exploratory"
+    current_revision: str | None = None
+    # Bumped by every commit; a proposal names the version it was based on.
+    version: int = 0
+    lease_run_id: str | None = None
+    lease_expires_at: datetime.datetime | None = None
+    locked_by_user: str | None = None
+    stale_reason: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Revision:
+    id: str
+    section_id: str
+    # The section version this revision made current; None for one never committed.
+    version: int | None
+    base_version: int
+    body: SectionBody
+    state: RevisionState
+    author_kind: AuthorKind
+    # The runs whose results the body may refer to.
+    run_ids: tuple[str, ...] = ()
+    # The person who wrote it, or whose request started the writer.
+    user_id: str
+    created_at: datetime.datetime
+
+
+class DocumentStore(Protocol):
+    async def create_document(
+        self, user_id: str, title: str, *, facts: dict[str, Any] | None = None,
+        template: str | None = None, template_version: int | None = None,
+    ) -> Document: ...
+
+    async def get_document(self, user_id: str, document_id: str) -> Document:
+        """DocumentNotFound for a missing document and for another user's alike."""
+        ...
+
+    async def list_documents(self, user_id: str) -> list[Document]:
+        """The user's documents, most recently updated first."""
+        ...
+
+    async def add_section(
+        self, user_id: str, document_id: str, *, key: str, title: str,
+        min_mode: ModeKind = "exploratory", position: int | None = None,
+    ) -> Section:
+        """A new empty section; at the end when ``position`` is None, else before the section now there.
+
+        DuplicateSectionKey when the document already has ``key``.
+        """
+        ...
+
+    async def get_section(self, user_id: str, section_id: str) -> Section:
+        """SectionNotFound for a missing section and for one in another user's document alike."""
+        ...
+
+    async def sections(self, user_id: str, document_id: str) -> list[Section]:
+        """The document's sections in position order."""
+        ...
+
+    async def get_revision(self, user_id: str, revision_id: str) -> Revision: ...
+
+    async def revisions(self, user_id: str, section_id: str) -> list[Revision]:
+        """The section's revisions, oldest first."""
+        ...
+
+    async def current_revisions(self, user_id: str, document_id: str) -> dict[str, Revision]:
+        """Each section's current revision, by section id; sections with none are absent."""
+        ...
+
+    async def add_revision(
+        self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
+        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+    ) -> Revision:
+        """Store a checked revision and commit it if the section is still at ``base_version``.
+
+        In one transaction, holding the document and then the section: when a
+        person holds the section (``locked_by_user``) and ``author_kind`` is not
+        ``user``, nothing is stored and SectionLocked is raised. Otherwise, when
+        the section's version equals ``base_version`` the revision is
+        ``committed`` with version ``base_version + 1``, the section's
+        ``current_revision`` and ``version`` move to it, the revision it replaces
+        becomes ``superseded``, and the status becomes ``gap`` for a body that is
+        only gaps, else ``draft`` (a reviewed section returns to draft; an
+        ``excluded`` section stays excluded). Otherwise the revision is kept as
+        ``suggested`` with no version and the section is unchanged. The
+        document's ``updated_at`` moves on commit. Checks are the caller's; this
+        only stores.
+        """
+        ...

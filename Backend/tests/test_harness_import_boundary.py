@@ -82,6 +82,14 @@ class HarnessImportBoundaryTests(unittest.TestCase):
         offending = layer_violations(HARNESS_DIR, HARNESS_ALLOWED)
         self.assertEqual(offending, [], "harness reaches into the app:\n" + "\n".join(offending))
 
+    def test_harness_never_imports_documents(self):
+        offending = [
+            f"{file}:{line}: imports {target}"
+            for file, line, target in layer_imports_outside(HARNESS_DIR, HARNESS_ALLOWED)
+            if target == "tta_backend.documents" or target.startswith("tta_backend.documents.")
+        ]
+        self.assertEqual(offending, [], "harness imports documents:\n" + "\n".join(offending))
+
     def test_detector_catches_violations(self):
         module = "tta_backend.harness.thing"
         cases = {

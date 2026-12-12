@@ -1096,6 +1096,7 @@ async def build_harness_chat(
     a turn reads the tools of the connection current at each call.
     """
     from tta_backend.datasets.registry import load_registry
+    from tta_backend.documents.store import ensure_tables as ensure_document_tables
     from tta_backend.harness.capabilities.catalogue import build_registry
     from tta_backend.harness.knowledge import load_notes
     from tta_backend.harness.storage import ensure_tables, postgres_stores
@@ -1107,6 +1108,7 @@ async def build_harness_chat(
     from tta_backend.utils.plotting import RegionResolver
 
     await ensure_tables(pg_connection)
+    await ensure_document_tables(pg_connection)
     await transcript_repository.ensure_transcript_table()
     datasets = load_registry()
     capabilities = build_registry()

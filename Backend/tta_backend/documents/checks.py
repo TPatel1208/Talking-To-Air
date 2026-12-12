@@ -1,0 +1,368 @@
+"""The checks every proposed revision passes before it is stored.
+
+Checks only read: they return every failure found, never the first alone, and
+write nothing. A revision may refer only to findings and charts of the
+results it names in ``run_ids``, to tables those results produced, and to
+sections the document has. Model-written text may not type numbers other
+than dates, years, times of day and the names in ``ALLOWED_NUMERIC_NAMES``.
+A model may mark a paragraph ``edited`` only by carrying a person's paragraph
+through unchanged from the section's current revision.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+from tta_backend.documents.model import AuthorKind, Section
+from tta_backend.documents.nodes import (
+    BulletList,
+    ExternalFigure,
+    FigureRef,
+    FindingRef,
+    GapNode,
+    Heading,
+    OrderedList,
+    Paragraph,
+    SectionBody,
+    SectionRef,
+    TableRef,
+    Text,
+)
+from tta_backend.harness.results import ModeKind, Result
+from tta_backend.harness.results_store import ResultStore
+from tta_backend.harness.storage import Stores
+from tta_backend.services.artifact_store import ArtifactStore, is_table_id
+from tta_backend.services.chart_service import ChartService
+
+CheckName = Literal["shape", "references", "numbers", "mode", "version", "ownership"]
+
+# Names with digits a writer may type. Matched as whole words, case ignored.
+ALLOWED_NUMERIC_NAMES: tuple[str, ...] = (
+    "PM2.5", "PM₂.₅", "PM10", "PM₁₀",
+    "O3", "O₃", "NO2", "NO₂", "SO2", "SO₂",
+    "1-hour", "8-hour", "24-hour", "1-hr", "8-hr", "24-hr",
+    "MDA8", "MDA1",
+    "µg/m3", "µg/m³", "μg/m3", "μg/m³", "ug/m3",
+)
+
+_MODE_RANK: dict[ModeKind, int] = {"exploratory": 0, "draft": 1, "validated": 2}
+
+MODEL_AUTHORS: frozenset[AuthorKind] = frozenset({"writer", "reviewer"})
+
+
+@dataclass(frozen=True)
+class CheckFailure:
+    check: CheckName
+    message: str
+    # Where the node is, as a JSON pointer into the body, such as /content/2/content/0.
+    path: str | None = None
+
+
+class ReferenceReader(Protocol):
+    async def results(self, user_id: str, run_ids: Sequence[str]) -> Mapping[str, Result]:
+        """The user's results for ``run_ids`` by run id; runs with none, or another user's, are absent."""
+        ...
+
+    async def owned_charts(self, user_id: str, chart_ids: Sequence[str]) -> Collection[str]:
+        """The ids among ``chart_ids`` that are charts the user owns."""
+        ...
+
+    async def owned_tables(self, user_id: str, table_ids: Sequence[str]) -> Collection[str]:
+        """The ids among ``table_ids`` that are tables the user owns."""
+        ...
+
+
+class StoreReferenceReader:
+    """Reads results from the harness result store, charts and tables from the app's stores."""
+
+    def __init__(self, results: ResultStore, charts: ChartService, artifacts: ArtifactStore) -> None:
+        self._results = results
+        self._charts = charts
+        self._artifacts = artifacts
+
+    @classmethod
+    def from_stores(cls, stores: Stores, charts: ChartService, artifacts: ArtifactStore) -> StoreReferenceReader:
+        return cls(stores.results, charts, artifacts)
+
+    async def results(self, user_id: str, run_ids: Sequence[str]) -> Mapping[str, Result]:
+        return await self._results.for_runs(user_id, run_ids)
+
+    async def owned_charts(self, user_id: str, chart_ids: Sequence[str]) -> Collection[str]:
+        return set(await self._charts.get_owned_charts(list(chart_ids), user_id))
+
+    async def owned_tables(self, user_id: str, table_ids: Sequence[str]) -> Collection[str]:
+        owned: set[str] = set()
+        for table_id in dict.fromkeys(table_ids):
+            try:
+                await self._artifacts.reference(table_id, user_id)
+            except KeyError:
+                # Missing and another user's alike.
+                continue
+            owned.add(table_id)
+        return owned
+
+
+# Numbers.
+
+_MONTH = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
+)
+_DAY = r"(?:3[01]|[12][0-9]|0?[1-9])(?:st|nd|rd|th)?"
+_YEAR = r"(?:19[0-9]{2}|20[0-9]{2}|2100)"
+_DASH = r"\s*[-–]\s*"
+# Not inside a longer word or number.
+_START = r"(?<![\w.,:/])"
+_END = r"(?![\w]|[.,:/][0-9])"
+
+_ALLOWED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # 2024-06-01, optionally with a time and offset.
+    re.compile(
+        _START + r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+        r"(?:T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?" + _END,
+        re.ASCII,
+    ),
+    # June 1, June 1-3, June 1, 2024.
+    re.compile(r"\b" + _MONTH + r"\s+" + _DAY + r"(?:" + _DASH + _DAY + r")?(?:,?\s+" + _YEAR + r")?" + _END),
+    # 1 June, 1-3 June 2024.
+    re.compile(_START + _DAY + r"(?:" + _DASH + _DAY + r")?\s+" + _MONTH + r"(?:,?\s+" + _YEAR + r")?" + _END),
+    # 14:00, 9:30.
+    re.compile(_START + r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]" + _END, re.ASCII),
+    re.compile(
+        "|".join(_START + re.escape(name) + _END for name in sorted(ALLOWED_NUMERIC_NAMES, key=len, reverse=True)),
+        re.IGNORECASE,
+    ),
+    # 2024, and decades such as 1990s.
+    re.compile(_START + _YEAR + r"(?:'?s)?" + _END, re.ASCII),
+)
+
+
+def _has_digit(text: str) -> bool:
+    # isnumeric also catches superscripts, subscripts, fractions and full-width digits.
+    return any(ch.isnumeric() for ch in text)
+
+
+def typed_numbers(text: str) -> list[str]:
+    """The tokens of ``text`` holding a digit that is not part of an allowed date, year, time or name."""
+    if not _has_digit(text):
+        return []
+    masked = text
+    for pattern in _ALLOWED_PATTERNS:
+        masked = pattern.sub(lambda m: " " * len(m.group(0)), masked)
+    found: list[str] = []
+    # Quoted as the whole word around the digit, as the writer typed it.
+    for match in re.finditer(r"\S+", text):
+        if _has_digit(masked[match.start():match.end()]):
+            found.append(match.group(0).strip("()[]{}\"'“”‘’.,;:!?") or match.group(0))
+    return found
+
+
+# Walking the body.
+
+Container = Paragraph | Heading
+
+
+def _containers(body: SectionBody) -> Iterator[tuple[str, Container]]:
+    """Each paragraph and heading with its path, list items' paragraphs included."""
+    for i, block in enumerate(body.content):
+        path = f"/content/{i}"
+        if isinstance(block, Paragraph | Heading):
+            yield path, block
+        elif isinstance(block, BulletList | OrderedList):
+            for j, item in enumerate(block.content):
+                for k, paragraph in enumerate(item.content):
+                    yield f"{path}/content/{j}/content/{k}", paragraph
+
+
+def _text_runs(container: Container) -> Iterator[str]:
+    """The text of adjacent text nodes joined, so marks cannot split a number across nodes."""
+    run: list[str] = []
+    for node in container.content:
+        if isinstance(node, Text):
+            run.append(node.text)
+        else:
+            if run:
+                yield "".join(run)
+            run = []
+    if run:
+        yield "".join(run)
+
+
+def _is_empty(body: SectionBody) -> bool:
+    return all(isinstance(block, Paragraph) and not block.content for block in body.content)
+
+
+# The checks.
+
+def _status_failure(run_id: str, result: Result, section: Section) -> CheckFailure | None:
+    if result.status != "done":
+        return CheckFailure("mode", f"Run {run_id} ended {result.status}; only a finished run's result can be referred to.")
+    if _MODE_RANK[result.mode.kind] < _MODE_RANK[section.min_mode]:
+        return CheckFailure(
+            "mode",
+            f"Run {run_id} is {result.mode.kind}; this section accepts only {section.min_mode} results or better.",
+        )
+    return None
+
+
+async def check_revision(
+    body: SectionBody,
+    *,
+    user_id: str,
+    author_kind: AuthorKind,
+    run_ids: Sequence[str],
+    section: Section,
+    document_keys: Collection[str],
+    reader: ReferenceReader,
+    current: SectionBody | None = None,
+) -> list[CheckFailure]:
+    """Every failure of ``body`` as a revision of ``section``; empty when it passes.
+
+    ``current`` is the body of the section's current revision, if it has one.
+    """
+    failures: list[CheckFailure] = []
+    declared = list(dict.fromkeys(run_ids))
+    results = dict(await reader.results(user_id, declared)) if declared else {}
+
+    if _is_empty(body):
+        failures.append(CheckFailure("shape", "The section body is empty."))
+
+    for run_id in declared:
+        if run_id not in results:
+            failures.append(CheckFailure("ownership", f"Run {run_id} has no result you can read."))
+
+    # Results a reference points to, checked for status and mode once each.
+    referenced: dict[str, str] = {}
+
+    def refer(run_id: str, path: str) -> None:
+        referenced.setdefault(run_id, path)
+
+    for path, container in _containers(body):
+        for n, node in enumerate(container.content):
+            node_path = f"{path}/content/{n}"
+            if isinstance(node, FindingRef):
+                failures.extend(_check_finding(node, node_path, declared, results, refer))
+            elif isinstance(node, SectionRef) and node.attrs.key not in document_keys:
+                failures.append(
+                    CheckFailure("references", f"The document has no section {node.attrs.key!r}.", node_path)
+                )
+
+    # Which of the revision's results list each chart or table, in run order.
+    made_by: dict[str, list[str]] = {}
+    for run_id, result in results.items():
+        for artifact_id in result.charts:
+            made_by.setdefault(artifact_id, []).append(run_id)
+
+    def pick(artifact_id: str, path: str) -> None:
+        runs = made_by[artifact_id]
+        good = [r for r in runs if _status_failure(r, results[r], section) is None]
+        for run_id in good[:1] or runs:
+            refer(run_id, path)
+
+    chart_paths: dict[str, str] = {}
+    table_paths: dict[str, str] = {}
+    for i, block in enumerate(body.content):
+        path = f"/content/{i}"
+        if isinstance(block, FigureRef):
+            for chart_id in block.attrs.charts:
+                if is_table_id(chart_id):
+                    failures.append(CheckFailure("references", f"{chart_id} is a table; a figure refers to charts.", path))
+                elif chart_id not in made_by:
+                    failures.append(CheckFailure("references", f"Chart {chart_id} was not made by this revision's runs.", path))
+                else:
+                    pick(chart_id, path)
+                    chart_paths.setdefault(chart_id, path)
+        elif isinstance(block, TableRef):
+            table_id = block.attrs.table
+            if not is_table_id(table_id):
+                failures.append(CheckFailure("references", f"{table_id} is not a table.", path))
+            elif table_id not in made_by:
+                failures.append(CheckFailure("references", f"Table {table_id} was not made by this revision's runs.", path))
+            else:
+                pick(table_id, path)
+                table_paths.setdefault(table_id, path)
+        elif isinstance(block, ExternalFigure) and author_kind in MODEL_AUTHORS:
+            failures.append(CheckFailure("references", "An external figure can only be added by a person.", path))
+
+    if chart_paths:
+        owned = set(await reader.owned_charts(user_id, list(chart_paths)))
+        failures.extend(
+            CheckFailure("ownership", f"Chart {chart_id} cannot be read.", path)
+            for chart_id, path in chart_paths.items() if chart_id not in owned
+        )
+    if table_paths:
+        owned = set(await reader.owned_tables(user_id, list(table_paths)))
+        failures.extend(
+            CheckFailure("ownership", f"Table {table_id} cannot be read.", path)
+            for table_id, path in table_paths.items() if table_id not in owned
+        )
+
+    for run_id, path in referenced.items():
+        failure = _status_failure(run_id, results[run_id], section)
+        if failure is not None:
+            failures.append(CheckFailure(failure.check, failure.message, path))
+
+    if author_kind in MODEL_AUTHORS:
+        failures.extend(_check_model_text(body, current))
+    return failures
+
+
+def _check_finding(
+    node: FindingRef, path: str, declared: list[str], results: Mapping[str, Result],
+    refer: Callable[[str, str], None],
+) -> list[CheckFailure]:
+    run_id, name = node.attrs.run_id, node.attrs.name
+    if run_id not in declared:
+        return [CheckFailure("references", f"Finding {name!r} is from run {run_id}, which this revision does not name.", path)]
+    result = results.get(run_id)
+    if result is None:
+        # Reported once for the run, as ownership.
+        return []
+    matches = sum(1 for finding in result.findings if finding.name == name)
+    if matches == 0:
+        return [CheckFailure("references", f"Run {run_id} has no finding named {name!r}.", path)]
+    if matches > 1:
+        return [CheckFailure("references", f"Run {run_id} has {matches} findings named {name!r}; a reference must pick out one.", path)]
+    refer(run_id, path)
+    return []
+
+
+def _paragraph_key(paragraph: Paragraph) -> str:
+    return paragraph.model_dump_json()
+
+
+def _check_model_text(body: SectionBody, current: SectionBody | None) -> list[CheckFailure]:
+    """A model's text: edited paragraphs it did not carry through, and numbers it typed."""
+    failures: list[CheckFailure] = []
+    # A person's paragraphs in the current revision, which a model may carry through unchanged.
+    carried = {
+        _paragraph_key(container)
+        for _, container in (_containers(current) if current is not None else ())
+        if isinstance(container, Paragraph) and container.attrs.edited
+    }
+
+    def check(text: str, path: str) -> None:
+        failures.extend(
+            CheckFailure("numbers", f"{token!r} is a number typed as text; a value must be a finding reference.", path)
+            for token in typed_numbers(text)
+        )
+
+    for path, container in _containers(body):
+        if isinstance(container, Paragraph) and container.attrs.edited:
+            if _paragraph_key(container) in carried:
+                continue
+            failures.append(CheckFailure(
+                "shape", "Only a person can mark a paragraph as edited; this one is not in the section's current text.", path,
+            ))
+        for text in _text_runs(container):
+            check(text, path)
+    for i, block in enumerate(body.content):
+        # Captions and gaps are model-written sentences too.
+        if isinstance(block, FigureRef | TableRef) and block.attrs.caption is not None:
+            check(block.attrs.caption, f"/content/{i}")
+        elif isinstance(block, GapNode):
+            check(block.attrs.missing, f"/content/{i}")
+            check(block.attrs.reason, f"/content/{i}")
+    return failures

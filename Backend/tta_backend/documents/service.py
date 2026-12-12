@@ -1,0 +1,115 @@
+"""The one way a revision reaches a document: checked, then committed or kept as a suggestion.
+
+A proposal that fails any check stores nothing and returns every failure. One
+that passes is stored; the store commits it when the section is still at the
+proposal's ``base_version`` and keeps it as a suggestion otherwise.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from tta_backend.documents.checks import CheckFailure, ReferenceReader, check_revision
+from tta_backend.documents.model import AuthorKind, Document, DocumentStore, Revision, Section, SectionLocked
+from tta_backend.documents.nodes import SectionBody
+from tta_backend.harness.results import ModeKind
+
+LOCKED = "A person is editing this section, so only a person's revision is accepted."
+
+
+@dataclass(frozen=True)
+class Proposal:
+    # The stored revision, committed or suggested; None when a check failed.
+    revision: Revision | None
+    failures: tuple[CheckFailure, ...] = ()
+
+    @property
+    def accepted(self) -> bool:
+        return self.revision is not None
+
+
+class DocumentService:
+    def __init__(self, store: DocumentStore, reader: ReferenceReader) -> None:
+        self._store = store
+        self._reader = reader
+
+    async def create_document(
+        self, user_id: str, title: str, *, facts: dict[str, Any] | None = None,
+        template: str | None = None, template_version: int | None = None,
+    ) -> Document:
+        return await self._store.create_document(
+            user_id, title, facts=facts, template=template, template_version=template_version,
+        )
+
+    async def add_section(
+        self, user_id: str, document_id: str, *, key: str, title: str,
+        min_mode: ModeKind = "exploratory", position: int | None = None,
+    ) -> Section:
+        return await self._store.add_section(
+            user_id, document_id, key=key, title=title, min_mode=min_mode, position=position,
+        )
+
+    async def propose(
+        self, user_id: str, section_id: str, body: SectionBody, *, base_version: int,
+        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+    ) -> Proposal:
+        """Check ``body`` and store it, or store nothing and return the failures.
+
+        SectionNotFound for a missing section and for another user's alike.
+        ValueError for a "system" author: only section_gap writes as system.
+        """
+        if author_kind == "system":
+            raise ValueError("a system revision is written by section_gap, not proposed")
+        section = await self._store.get_section(user_id, section_id)
+        keys = {s.key for s in await self._store.sections(user_id, section.document_id)}
+        current = None
+        if section.current_revision is not None:
+            current = (await self._store.get_revision(user_id, section.current_revision)).body
+        failures = self._lock_failures(section, author_kind)
+        failures.extend(await check_revision(
+            body, user_id=user_id, author_kind=author_kind, run_ids=run_ids,
+            section=section, document_keys=keys, reader=self._reader, current=current,
+        ))
+        if failures:
+            return Proposal(revision=None, failures=tuple(failures))
+        try:
+            revision = await self._store.add_revision(
+                user_id, section_id, body=body, base_version=base_version,
+                author_kind=author_kind, run_ids=run_ids,
+            )
+        except SectionLocked:
+            # A person took the section after it was read.
+            return Proposal(revision=None, failures=(CheckFailure("version", LOCKED),))
+        return Proposal(revision=revision)
+
+    async def section_gap(
+        self, user_id: str, section_id: str, *, missing: str, reason: str,
+        base_version: int | None = None, run_ids: Sequence[str] = (),
+    ) -> Proposal:
+        """Store a body of one gap, written by code in the writer's place and authored as system.
+
+        It has no references or typed text to check; only the lock applies.
+        With no ``base_version`` it is based on the section's current version.
+        """
+        body = SectionBody.gap(missing, reason)
+        section = await self._store.get_section(user_id, section_id)
+        failures = self._lock_failures(section, "system")
+        if failures:
+            return Proposal(revision=None, failures=tuple(failures))
+        try:
+            revision = await self._store.add_revision(
+                user_id, section_id, body=body,
+                base_version=section.version if base_version is None else base_version,
+                author_kind="system", run_ids=run_ids,
+            )
+        except SectionLocked:
+            return Proposal(revision=None, failures=(CheckFailure("version", LOCKED),))
+        return Proposal(revision=revision)
+
+    @staticmethod
+    def _lock_failures(section: Section, author_kind: AuthorKind) -> list[CheckFailure]:
+        # People win: while a person holds the section, only they write to it.
+        if section.locked_by_user is not None and author_kind != "user":
+            return [CheckFailure("version", LOCKED)]
+        return []
