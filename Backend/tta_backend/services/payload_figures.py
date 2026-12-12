@@ -26,6 +26,8 @@ from tta_backend.utils.csv_cells import safe_cell
 # Chart types each function can draw or tabulate from the payload.
 FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile"})
 ROW_TYPES = frozenset({"timeseries", "profile"})
+# A time series line with at most this many points marks each one.
+MARKED_POINTS = 60
 
 _PROFILES = ExportService()
 
@@ -95,13 +97,24 @@ def _timeseries(payload: dict[str, Any]) -> bytes | None:
     fig = _figure(10, 5)
     ax = fig.subplots()
     axes: dict[str, Any] = {}
+    instants: set[pd.Timestamp] = set()
     for line in lines:
         units = str(line.get("units") or "")
         if units not in axes:
             axes[units] = ax if not axes else ax.twinx()
             axes[units].set_ylabel(units)
         times = pd.to_datetime(line.get("times"), utc=True, errors="coerce")
-        axes[units].plot(times, [_number(v) for v in line.get("values") or []], linewidth=1.3, label=str(line.get("label") or ""))
+        instants.update(t for t in times if not pd.isna(t))
+        # A line alone draws nothing through a single reading, so short series also mark each point.
+        marker = "o" if len(times) <= MARKED_POINTS else None
+        axes[units].plot(
+            times, [_number(v) for v in line.get("values") or []], linewidth=1.3, marker=marker, markersize=4,
+            label=str(line.get("label") or ""),
+        )
+    if len(instants) == 1:
+        # One instant gives the axis no span, and matplotlib then spreads it over years.
+        (only,) = instants
+        ax.set_xlim(only - pd.Timedelta(days=1), only + pd.Timedelta(days=1))
     ax.set_title(str(payload.get("title") or "Time series"))
     ax.set_xlabel("Time (UTC)")
     ax.tick_params(axis="x", rotation=30)
