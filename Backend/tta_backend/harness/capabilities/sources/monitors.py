@@ -16,9 +16,7 @@ from typing import Annotated, Any, Literal, Self
 import pandas as pd
 from pydantic import Field, JsonValue, model_validator
 from shapely import make_valid
-from shapely.affinity import scale
 from shapely.geometry import Point, shape
-from shapely.geometry.base import BaseGeometry
 from shapely.prepared import PreparedGeometry, prep
 
 from tta_backend.datasets.standards import load_standards, truncate_to_reporting_precision
@@ -33,6 +31,7 @@ from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
+from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
 from tta_backend.harness.handles.model import Descriptor, Period
 from tta_backend.harness.trace import FailureCategory
 
@@ -369,50 +368,6 @@ def _where(target: _Target) -> str:
 # find
 
 
-_Site = tuple[str, dict[str, Any]]
-
-
-def _spread(sites: list[_Site], k: int) -> list[_Site]:
-    """``k`` of ``sites`` spread across them by farthest-point sampling: the first
-    site, then each time the site farthest from every one already picked. Keeps
-    the order of ``sites``."""
-    if len(sites) <= k:
-        return sites
-    coords = [(float(m["latitude"]), float(m["longitude"])) for _, m in sites]
-
-    def apart(i: int, j: int) -> float:
-        return parsing.haversine_miles(*coords[i], *coords[j])
-
-    picked = {0}
-    gap = [apart(0, i) for i in range(len(sites))]
-    while len(picked) < k:
-        # The first of equal gaps wins, so the earlier site in ``sites`` is preferred.
-        best = max((i for i in range(len(sites)) if i not in picked), key=lambda i: gap[i])
-        picked.add(best)
-        gap = [min(g, apart(best, i)) for i, g in enumerate(gap)]
-    return [site for i, site in enumerate(sites) if i in picked]
-
-
-def _area_choice(
-    sites: list[_Site], geometry: BaseGeometry, inside_of: Callable[[Any, Any], bool], limit: int,
-) -> list[_Site]:
-    """Up to ``limit`` of ``sites`` (nearest the area's centre first) for an area:
-    those inside it, spread across it, then those outside nearest its boundary."""
-    inside = [s for s in sites if inside_of(s[1]["latitude"], s[1]["longitude"])]
-    outside = [s for s in sites if not inside_of(s[1]["latitude"], s[1]["longitude"])]
-    chosen = _spread(inside, limit)
-    if len(chosen) < limit and outside:
-        # Degrees, with longitude shrunk by the cosine of the latitude so both axes measure about the same distance.
-        shrink = math.cos(math.radians(geometry.centroid.y))
-        flat = scale(geometry, xfact=shrink, yfact=1.0, origin=(0, 0))
-
-        def from_boundary(site: _Site) -> float:
-            return float(flat.distance(Point(float(site[1]["longitude"]) * shrink, float(site[1]["latitude"]))))
-
-        chosen += sorted(outside, key=from_boundary)[: limit - len(chosen)]
-    return chosen
-
-
 async def _find(call: Call[FindParams]) -> CapabilityResult:
     p = call.params
     pollutant = _pollutant(p.pollutant)
@@ -456,7 +411,10 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
     if p.area is None:
         chosen = list(sites.items())[: p.limit]
     else:
-        chosen = _area_choice(list(sites.items()), geometry, inside_of, p.limit)
+        chosen = area_choice(
+            list(sites.items()), p.limit, geometry=geometry, inside=inside_of,
+            coords=lambda site: (float(site[1]["latitude"]), float(site[1]["longitude"])),
+        )
     frame = points_frame(pd.DataFrame([
         {
             "id": sid,

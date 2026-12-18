@@ -13,7 +13,7 @@ import httpx
 from tta_backend.domain.monitors import aqs as aqs_client
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, Pollutant
 from tta_backend.harness.capabilities import CapabilityRegistry, invoke
-from tta_backend.harness.capabilities.sources import monitors
+from tta_backend.harness.capabilities.sources import monitor_choice, monitors
 from tta_backend.harness.handles import Descriptor, HandleRecord
 from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.storage import Stores, memory_stores
@@ -298,7 +298,8 @@ class FindTests(_MonitorCase):
     def test_co_located_sites_are_each_picked_once(self):
         same = [(sid, {"latitude": 40.0, "longitude": -74.0}) for sid in ("a", "b", "c")]
 
-        self.assertEqual(monitors._spread(same, 2), same[:2])
+        coords = lambda site: (site[1]["latitude"], site[1]["longitude"])  # noqa: E731
+        self.assertEqual(monitor_choice.spread(same, 2, coords), same[:2])
 
     async def test_no_monitors_is_insufficient_evidence_with_fixed_wording(self):
         self.aqs.rows["monitors"] = []
