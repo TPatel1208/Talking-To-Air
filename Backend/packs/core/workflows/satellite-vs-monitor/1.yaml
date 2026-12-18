@@ -28,7 +28,7 @@ steps:
   - id: find
     use: sources.monitors.find
     with: {pollutant: no2, start: $dates.start, end: $dates.end, area: $area, limit: 10}
-    method: Up to 10 EPA AQS NO2 monitors were listed, the ones nearest the centre of the area first.
+    method: Up to 10 EPA AQS NO2 monitors were listed, those inside the area first and spread across it.
   # One gridded retrieval over the whole area serves every monitor; a monitor's values are read from its nearest cell.
   - id: data
     use: sources.satellite.get_data

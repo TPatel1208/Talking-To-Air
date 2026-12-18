@@ -16,7 +16,9 @@ from typing import Annotated, Any, Literal, Self
 import pandas as pd
 from pydantic import Field, JsonValue, model_validator
 from shapely import make_valid
+from shapely.affinity import scale
 from shapely.geometry import Point, shape
+from shapely.geometry.base import BaseGeometry
 from shapely.prepared import PreparedGeometry, prep
 
 from tta_backend.datasets.standards import load_standards, truncate_to_reporting_precision
@@ -65,9 +67,10 @@ GROUP = Group(
         "Monitors measure only those six. For anything else, such as soil moisture, aerosol optical depth "
         "or a column amount, do not call these tools, not even for a stand-in pollutant; say that no "
         "ground monitor measures it.\n"
-        "Start with find, near an area handle or a lat/lon point; it returns monitor locations as points, "
-        "nearest first, and their ids in values.monitor_ids. Near an area it may list monitors just outside "
-        "it, marked inside_area false.\n"
+        "Start with find, for an area handle or near a lat/lon point; it returns monitor locations as points "
+        "and their ids in values.monitor_ids. Near a point they are nearest first. For an area, monitors inside "
+        "it come first, spread across it when more lie inside than the limit; monitors just outside, marked "
+        "inside_area false, are listed only when too few lie inside.\n"
         "Pass those ids (up to 10), or the points handle, to readings, the summaries or exceedance_days. "
         "Summaries and exceedance_days also take an area handle directly and keep only the monitors inside it; "
         "a large area is refused, so narrow it or name the monitors.\n"
@@ -366,16 +369,61 @@ def _where(target: _Target) -> str:
 # find
 
 
+_Site = tuple[str, dict[str, Any]]
+
+
+def _spread(sites: list[_Site], k: int) -> list[_Site]:
+    """``k`` of ``sites`` spread across them by farthest-point sampling: the first
+    site, then each time the site farthest from every one already picked. Keeps
+    the order of ``sites``."""
+    if len(sites) <= k:
+        return sites
+    coords = [(float(m["latitude"]), float(m["longitude"])) for _, m in sites]
+
+    def apart(i: int, j: int) -> float:
+        return parsing.haversine_miles(*coords[i], *coords[j])
+
+    picked = {0}
+    gap = [apart(0, i) for i in range(len(sites))]
+    while len(picked) < k:
+        # The first of equal gaps wins, so the earlier site in ``sites`` is preferred.
+        best = max((i for i in range(len(sites)) if i not in picked), key=lambda i: gap[i])
+        picked.add(best)
+        gap = [min(g, apart(best, i)) for i, g in enumerate(gap)]
+    return [site for i, site in enumerate(sites) if i in picked]
+
+
+def _area_choice(
+    sites: list[_Site], geometry: BaseGeometry, inside_of: Callable[[Any, Any], bool], limit: int,
+) -> list[_Site]:
+    """Up to ``limit`` of ``sites`` (nearest the area's centre first) for an area:
+    those inside it, spread across it, then those outside nearest its boundary."""
+    inside = [s for s in sites if inside_of(s[1]["latitude"], s[1]["longitude"])]
+    outside = [s for s in sites if not inside_of(s[1]["latitude"], s[1]["longitude"])]
+    chosen = _spread(inside, limit)
+    if len(chosen) < limit and outside:
+        # Degrees, with longitude shrunk by the cosine of the latitude so both axes measure about the same distance.
+        shrink = math.cos(math.radians(geometry.centroid.y))
+        flat = scale(geometry, xfact=shrink, yfact=1.0, origin=(0, 0))
+
+        def from_boundary(site: _Site) -> float:
+            return float(flat.distance(Point(float(site[1]["longitude"]) * shrink, float(site[1]["latitude"]))))
+
+        chosen += sorted(outside, key=from_boundary)[: limit - len(chosen)]
+    return chosen
+
+
 async def _find(call: Call[FindParams]) -> CapabilityResult:
     p = call.params
     pollutant = _pollutant(p.pollutant)
     inside_of: Callable[[Any, Any], bool]
     if p.area is not None:
         area = await _area_target(call)
-        assert area.bounds is not None
+        assert area.bounds is not None and area.footprint is not None
         west, south, east, north = area.bounds
         bbox = parsing.enforce_min_bbox([south, north, west, east])
-        lat_q, lon_q = (south + north) / 2, (west + east) / 2
+        geometry = area.footprint.context
+        lat_q, lon_q = geometry.centroid.y, geometry.centroid.x
         region: JsonValue = area.region
         where = "the area"
         inside_of = area.inside
@@ -404,7 +452,11 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         sid = parsing.site_id(monitor)
         sites.setdefault(sid, monitor)
         pocs.setdefault(sid, []).append(str(monitor.get("poc", "")))
-    chosen = list(sites.items())[: p.limit]
+    inside_found = sum(inside_of(m["latitude"], m["longitude"]) for m in sites.values())
+    if p.area is None:
+        chosen = list(sites.items())[: p.limit]
+    else:
+        chosen = _area_choice(list(sites.items()), geometry, inside_of, p.limit)
     frame = points_frame(pd.DataFrame([
         {
             "id": sid,
@@ -429,7 +481,10 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
     record = await call.mint(
         "points", frame,
         Descriptor(
-            summary=f"{len(frame)} EPA AQS {pollutant.name} monitors near {where}, nearest first",
+            summary=(
+                f"{len(frame)} EPA AQS {pollutant.name} monitors near the point, nearest first" if p.area is None
+                else f"{len(frame)} EPA AQS {pollutant.name} monitors for the area, those inside it first"
+            ),
             quantity=f"{pollutant.name} monitor locations", product=PRODUCT, region=region,
             period=_period(p.start, p.end),
         ),
@@ -438,6 +493,11 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         f"Monitors are those AQS lists as measuring {pollutant.name} (parameter {pollutant.param_code}) "
         f"during {_period_text(p.start, p.end)}.",
     ]
+    if p.area is not None and inside_found > inside:
+        disclosures.append(
+            f"{inside_found} monitors lie inside the area; the {inside} listed were chosen to spread across it, "
+            "starting from the one nearest its centre."
+        )
     if inside < len(frame):
         if p.area is not None:
             disclosures.append(
@@ -451,6 +511,7 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         summary={
             "monitors": len(frame),
             "inside": inside,
+            "inside_found": inside_found,
             "nearest_km": float(frame["distance_km"].min()),
             "farthest_km": float(frame["distance_km"].max()),
             "period": {"start": p.start.isoformat(), "end": p.end.isoformat()},
@@ -462,11 +523,14 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
 
 find = Capability(
     name="sources.monitors.find",
-    description="Find EPA AQS monitors measuring a pollutant near an area handle or a lat/lon point, nearest first.",
+    description=(
+        "Find EPA AQS monitors measuring a pollutant in an area handle, those inside it first and spread across it, "
+        "or near a lat/lon point, nearest first."
+    ),
     params=FindParams,
     output_kind="points",
     label="Finding ground monitors",
-    method="EPA AQS monitors measuring {pollutant} from {start} to {end} were listed nearest first; {summary.monitors} were found.",
+    method="EPA AQS monitors measuring {pollutant} from {start} to {end} were listed; {summary.monitors} were found.",
     retrieves=True,
     retry_safe=True,
     connector=CONNECTOR,

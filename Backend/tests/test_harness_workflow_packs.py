@@ -111,7 +111,7 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "summary": frozenset({"layers", "vertical_dim", "axes", "default_axis", "layer_order", "timesteps", "aggregation"}),
     },
     "sources.monitors.find": {
-        "summary": frozenset({"monitors", "inside", "nearest_km", "farthest_km", "period"}),
+        "summary": frozenset({"monitors", "inside", "inside_found", "nearest_km", "farthest_km", "period"}),
         "values": frozenset({"monitor_ids"}),
     },
     "sources.monitors.readings": {
