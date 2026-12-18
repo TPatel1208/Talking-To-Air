@@ -356,6 +356,39 @@ class ReadingsTests(_MonitorCase):
         # Made from literal monitor ids alone, so it has no parents.
         self.assertEqual((record.parents, record.operation), ((), "sources.monitors.readings"))
 
+    async def test_readings_from_monitors_found_in_an_area_name_the_area(self):
+        area = await self.area()
+        found = await invoke(self.env, monitors.find, {"pollutant": "o3", "area": area.id, "limit": 2,
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+
+        result = await invoke(self.env, monitors.readings, {"pollutant": "o3", "points": found.handle,
+                                                            "start": "2024-06-01", "end": "2024-06-02"})
+
+        region = (await self.stores.handles.get("user-a", result.handle)).descriptor.region
+        self.assertEqual((region["name"], region["area"]), ("Los Angeles", area.id))
+        self.assertEqual(len(region["monitors"]), 2)
+        self.assertNotIn("bounds", region)
+
+    async def test_readings_from_monitors_found_near_a_point_name_no_area(self):
+        found = await invoke(self.env, monitors.find, {"pollutant": "o3", "lat": 34.07, "lon": -118.22, "limit": 2,
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+
+        result = await invoke(self.env, monitors.readings, {"pollutant": "o3", "points": found.handle,
+                                                            "start": "2024-06-01", "end": "2024-06-02"})
+
+        descriptor = (await self.stores.handles.get("user-a", result.handle)).descriptor
+        self.assertEqual(descriptor.region, {"monitors": ["06-037-1103", "06-037-2005"]})
+        self.assertIn(" at 2 monitors, ", descriptor.summary)
+
+    async def test_one_monitor_and_one_day_are_counted_in_the_singular(self):
+        self.aqs.rows["dailyData"] = [daily_row(SITE_A, "2024-06-01", 0.075), daily_row(SITE_A, "2024-06-02", 0.065)]
+
+        result = await invoke(self.env, monitors.exceedance_days, {"pollutant": "o3", "monitors": ["06-037-1103"],
+                                                                   "start": "2024-06-01", "end": "2024-06-02"})
+
+        summary = (await self.stores.handles.get("user-a", result.handle)).descriptor.summary
+        self.assertTrue(summary.startswith("1 day above the Ozone 8-hour NAAQS at 1 monitor, "), summary)
+
     async def test_daily_readings_from_a_points_handle_use_the_standard_statistic(self):
         found = await invoke(self.env, monitors.find, {"pollutant": "o3", "lat": 34.07, "lon": -118.22, "limit": 2,
                                                        "start": "2024-06-01", "end": "2024-06-02"})
@@ -582,7 +615,7 @@ class ExceedanceTests(_MonitorCase):
         self.assertEqual(result.values["standard"], "Ozone 8-hour NAAQS (Ozone 8-hour 2015)")
         self.assertEqual((result.values["level"], result.values["days"]), (0.07, ["2024-06-01"]))
         self.assertTrue(any(d.startswith("Applied the Ozone 8-hour NAAQS of 0.07 ppm") for d in result.disclosures))
-        self.assertIn("level of 0.07 ppm; 1 days exceeded it", result.method)
+        self.assertIn("level of 0.07 ppm; 1 of the days in the period exceeded it", result.method)
         self.assertTrue(any(d.startswith("Daily values were truncated to the standard's reporting precision (3 decimals")
                             for d in result.disclosures))
 

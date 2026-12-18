@@ -26,11 +26,12 @@ from tta_backend.domain.monitors.aqs import AqsNoDataError, Fetch
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, AqsPollutant, AqsStandard, Pollutant, convert
 from tta_backend.harness.capabilities import failures
 from tta_backend.harness.capabilities.call import Call
+from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
-from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
+from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry, monitors_region
 from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
 from tta_backend.harness.handles.model import Descriptor, Period
 from tta_backend.harness.trace import FailureCategory
@@ -208,7 +209,7 @@ async def _target(call: Call[Any], params: _Monitors) -> _Target:
     ids = tuple(dict.fromkeys(found))
     if not ids:
         raise _bad_input()
-    target = _Target(ids[:MAX_MONITORS], None, {"monitors": list(ids[:MAX_MONITORS])})
+    target = _Target(ids[:MAX_MONITORS], None, monitors_region(ids[:MAX_MONITORS], call.handle("points")))
     if len(ids) > MAX_MONITORS:
         target.disclosures.append(
             f"The points handle lists {len(ids)} monitors; the first {MAX_MONITORS} were used."
@@ -440,8 +441,8 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         "points", frame,
         Descriptor(
             summary=(
-                f"{len(frame)} EPA AQS {pollutant.name} monitors near the point, nearest first" if p.area is None
-                else f"{len(frame)} EPA AQS {pollutant.name} monitors for the area, those inside it first"
+                f"{counted(len(frame), 'EPA AQS ' + pollutant.name + ' monitor')} near the point, nearest first" if p.area is None
+                else f"{counted(len(frame), 'EPA AQS ' + pollutant.name + ' monitor')} for the area, those inside it first"
             ),
             quantity=f"{pollutant.name} monitor locations", product=PRODUCT, region=region,
             period=_period(p.start, p.end),
@@ -652,7 +653,7 @@ async def _readings(call: Call[ReadingsParams]) -> CapabilityResult:
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"EPA AQS {p.frequency} {pollutant.name} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"EPA AQS {p.frequency} {pollutant.name} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{pollutant.name} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=_period(p.start, p.end),
         ),
@@ -788,7 +789,7 @@ def _summary(period: Literal["daily", "quarterly", "annual"]) -> Capability[Summ
             "table", frame,
             Descriptor(
                 summary=(
-                    f"EPA AQS {period} {pollutant.name} summaries for {frame['site_id'].nunique()} monitors, "
+                    f"EPA AQS {period} {pollutant.name} summaries for {counted(frame['site_id'].nunique(), 'monitor')}, "
                     f"{_period_text(p.start, p.end)}; value is {statistic}"
                 ),
                 quantity=f"{pollutant.name} {statistic}", unit=unit, product=PRODUCT, region=target.region,
@@ -897,7 +898,8 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
         "table", frame,
         Descriptor(
             summary=(
-                f"{len(dates)} days above the {pollutant.name} {standard.averaging_period} NAAQS at {monitors} monitors, "
+                f"{counted(len(dates), 'day')} above the {pollutant.name} {standard.averaging_period} NAAQS "
+                f"at {counted(monitors, 'monitor')}, "
                 f"{_period_text(p.start, p.end)}; value is the {statistic}"
             ),
             quantity=f"{pollutant.name} {statistic}, on days above the NAAQS", unit=unit, product=PRODUCT,
@@ -933,7 +935,7 @@ exceedance_days = Capability(
     label="Finding exceedance days",
     method=(
         "Daily {pollutant} values from {start} to {end}, truncated to the standard's precision, were compared "
-        "with the {standard} level of {level} {unit}; {summary.exceedance_days} days exceeded it."
+        "with the {standard} level of {level} {unit}; {summary.exceedance_days} of the days in the period exceeded it."
     ),
     retrieves=True,
     retry_safe=True,

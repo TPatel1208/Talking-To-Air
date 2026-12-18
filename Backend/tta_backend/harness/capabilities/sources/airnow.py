@@ -56,13 +56,14 @@ from tta_backend.domain.monitors.parsing import BBOX_EXPANSIONS, MIN_BBOX_HALF, 
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, convert
 from tta_backend.harness.capabilities import failures
 from tta_backend.harness.capabilities.call import Call
+from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
-from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
+from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry, monitors_region
 from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
-from tta_backend.harness.handles.model import Descriptor, Period
+from tta_backend.harness.handles.model import Descriptor, HandleRecord, Period
 from tta_backend.harness.trace import FailureCategory
 
 _F = FailureCategory
@@ -451,8 +452,8 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         "points", frame,
         Descriptor(
             summary=(
-                f"{len(frame)} AirNow {name} monitors near the point, nearest first" if p.area is None
-                else f"{len(frame)} AirNow {name} monitors for {where.label}, those inside it first"
+                f"{counted(len(frame), 'AirNow ' + name + ' monitor')} near the point, nearest first" if p.area is None
+                else f"{counted(len(frame), 'AirNow ' + name + ' monitor')} for {where.label}, those inside it first"
             ),
             quantity=f"{name} monitor locations", product=PRODUCT, region=where.region,
         ),
@@ -507,6 +508,8 @@ class _Monitor:
 class _Target:
     monitors: list[_Monitor]
     disclosures: list[str] = field(default_factory=list)
+    # The points handle the monitors were listed from, whose area the readings name.
+    source: HandleRecord | None = None
 
     @property
     def ids(self) -> list[str]:
@@ -514,7 +517,7 @@ class _Target:
 
     @property
     def region(self) -> JsonValue:
-        return {"monitors": list(self.ids)}
+        return monitors_region(self.ids, self.source)
 
     def temporary(self, with_data: Iterable[str]) -> int:
         shown = set(with_data)
@@ -564,7 +567,7 @@ async def _target(call: Call[ReadingsParams], key: str, sites: FileResult[SiteRo
             monitors.append(_Monitor(sid, site.lat, site.lon, site.temporary, site.gmt_offset))
         else:
             monitors.append(_Monitor(sid, lat, lon, False))
-    return _Target(monitors, disclosures)
+    return _Target(monitors, disclosures, None if p.monitors is not None else call.handle("points"))
 
 
 def _readings_summary(frame: pd.DataFrame, with_data: list[str]) -> dict[str, JsonValue]:
@@ -689,7 +692,7 @@ async def _hourly(
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"AirNow hourly {display} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"AirNow hourly {display} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{display} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=Period(start=p.start.isoformat(), end=p.end.isoformat()),
         ),
@@ -792,7 +795,7 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"AirNow daily {display} {statistic} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"AirNow daily {display} {statistic} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{display} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=Period(start=p.start.isoformat(), end=p.end.isoformat()),
         ),

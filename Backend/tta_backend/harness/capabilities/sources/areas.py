@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import Field, JsonValue
@@ -133,6 +134,19 @@ class AreaFacts:
     def region(self) -> dict[str, JsonValue]:
         """The region a handle made over this area records: name, bounds, the area's id and the wording."""
         return {"name": self.name, "bounds": list(self.bounds), "area": self.id, "wording": self.wording}
+
+
+def monitors_region(ids: Sequence[str], source: HandleRecord | None = None) -> dict[str, JsonValue]:
+    """The region a handle read from monitors records: their ids, and the area name and area id of the
+    handle they were listed from, when it records them, so titles and captions can name the place."""
+    region: dict[str, JsonValue] = {"monitors": list(ids)}
+    given = source.descriptor.region if source is not None else None
+    if isinstance(given, dict):
+        for key in ("name", "area"):
+            value = given.get(key)
+            if isinstance(value, str) and value:
+                region[key] = value
+    return region
 
 
 NOT_AN_AREA = "{name}: {param} is not an area handle; resolve the place with sources.areas.resolve."

@@ -68,6 +68,11 @@ def plain(value: Any) -> JsonValue:
     return str(value)
 
 
+def counted(number: int, noun: str) -> str:
+    """``number`` and ``noun``, the noun plural unless the number is one."""
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
 def region_name(record: HandleRecord) -> str:
     """The name of the area a handle covers, or ``DEFAULT_AREA_NAME``."""
     region = record.descriptor.region

@@ -254,6 +254,26 @@ class FindTests(_AirNowCase):
         self.files.files[airnow_files.SITE_LIST_URL] = "\n".join([header, *lines, ""]).encode()
         return await self.area(JERSEY_BOUNDS, geometry=JERSEY)
 
+    async def test_readings_from_monitors_found_in_an_area_name_the_area(self):
+        area = await self.area()
+        found = await self.call(self.find, {"pollutant": "o3", "area": area.id, "limit": 2})
+
+        result = await self.call(self.hourly, {"pollutant": "o3", "points": found.handle,
+                                              "start": "2026-11-25", "end": "2026-11-25"})
+
+        record = await self.stores.handles.get("user-a", result.handle)
+        region = record.descriptor.region
+        self.assertEqual((region["name"], region["area"]), ("New York", area.id))
+        self.assertNotIn("bounds", region)
+
+    async def test_readings_from_listed_monitor_ids_name_no_area(self):
+        result = await self.call(self.hourly, {"pollutant": "o3", "monitors": [NEWARK],
+                                              "start": "2026-11-25", "end": "2026-11-25"})
+
+        record = await self.stores.handles.get("user-a", result.handle)
+        self.assertEqual(record.descriptor.region, {"monitors": [NEWARK]})
+        self.assertIn(" at 1 monitor, ", record.descriptor.summary)
+
     async def test_monitors_inside_a_large_area_come_before_closer_ones_across_its_border(self):
         area = await self.jersey()
 
