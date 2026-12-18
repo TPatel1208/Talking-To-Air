@@ -1,6 +1,7 @@
 """The propose path: checks, then commit or suggestion, against the in-memory document store."""
 import dataclasses
 import unittest
+from unittest.mock import patch
 
 from tests.test_documents_checks import CHART, USER, FakeReader, finding, para, result, run_id, text
 from tta_backend.documents.model import SectionLocked, SectionNotFound
@@ -182,6 +183,29 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         gap = await service.section_gap(USER, self.section.id, missing="x", reason="y")
         self.assertEqual([(f.check, f.message) for f in gap.failures], [("version", LOCKED)])
         self.assertEqual(await self.store.revisions(USER, self.section.id), [])
+
+    async def test_a_writer_s_typed_numbers_are_stored_marked_when_flagging(self):
+        typed = SectionBody(content=(para(text("Ozone reached 85 ppb.")),))
+        refused = await self.service.propose(
+            USER, self.section.id, typed, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
+        )
+        self.assertEqual([f.check for f in refused.failures], ["numbers"])
+        flagged = await self.service.propose(
+            USER, self.section.id, typed, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
+            flag_numbers=True,
+        )
+        self.assertEqual((flagged.accepted, flagged.flagged), (True, 1))
+        stored = (await self.store.revisions(USER, self.section.id))[-1].body
+        self.assertEqual([m.type for n in stored.content[0].content for m in n.marks], ["unverified"])
+
+    async def test_a_body_grown_past_its_limit_by_flagging_is_refused(self):
+        typed = SectionBody(content=(para(text("Ozone reached 85 ppb.")),))
+        with patch("tta_backend.documents.nodes.MAX_BODY_BYTES", 60):
+            with self.assertRaises(ValueError):
+                await self.service.propose(
+                    USER, self.section.id, typed, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN,
+                    run_ids=[self.run], flag_numbers=True,
+                )
 
     async def propose_as_writer(self, lease: str | None):
         return await self.service.propose(

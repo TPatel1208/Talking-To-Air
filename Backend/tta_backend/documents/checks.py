@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from typing import Any, Literal, Protocol
 
 from tta_backend.datasets.standards import load_standards
@@ -33,6 +34,8 @@ from tta_backend.documents.nodes import (
     GapNode,
     Heading,
     Inline,
+    Mark,
+    MarkNode,
     OrderedList,
     Paragraph,
     SectionBody,
@@ -344,10 +347,17 @@ async def drop_repeated_units(
             kept.append(node)
         return tuple(kept)
 
+    return _map_inlines(body, inlines)
+
+
+def _map_inlines(body: SectionBody, change: Callable[[tuple[Inline, ...]], tuple[Inline, ...]]) -> SectionBody:
+    """``body`` with ``change`` applied to the inline content of each heading and paragraph, list items' included,
+    except a person's edited paragraphs."""
+
     def container(block: Paragraph | Heading) -> Paragraph | Heading:
         if isinstance(block, Paragraph) and block.attrs.edited:
             return block
-        return block.model_copy(update={"content": inlines(block.content)})
+        return block.model_copy(update={"content": change(block.content)})
 
     def paragraphs(block: Block) -> Block:
         if isinstance(block, Paragraph | Heading):
@@ -363,6 +373,94 @@ async def drop_repeated_units(
         return block
 
     return body.model_copy(update={"content": tuple(paragraphs(block) for block in body.content)})
+
+
+# Typed numbers flagged rather than refused.
+
+UNVERIFIED: Mark = "unverified"
+
+
+def is_unverified(node: Text) -> bool:
+    return any(mark.type == UNVERIFIED for mark in node.marks)
+
+
+def _without_flag(node: Text) -> Text:
+    return node.model_copy(update={"marks": tuple(m for m in node.marks if m.type != UNVERIFIED)})
+
+
+def strip_flags(body: SectionBody) -> SectionBody:
+    """``body`` without any "unverified" mark, so only ``flag_typed_numbers`` sets one."""
+    return _map_inlines(body, lambda content: tuple(
+        _without_flag(node) if isinstance(node, Text) and is_unverified(node) else node for node in content
+    ))
+
+
+def _flag_spans(text: str) -> list[tuple[int, int]]:
+    """Where ``text`` types a number or writes a count from two up as a word, merged and in order."""
+    spans: list[tuple[int, int]] = []
+    for token, at, length in _typed_number_spans(text):
+        start = at + max(text[at:at + length].find(token), 0)
+        spans.append((start, start + len(token)))
+    spans.extend((match.start(), match.end()) for match in _NUMBER_WORDS.finditer(text))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _flag_run(nodes: list[Text]) -> list[Inline]:
+    """Adjacent text nodes split so each typed number or count word, found in their joined text, is marked."""
+    text = "".join(node.text for node in nodes)
+    spans = _flag_spans(text)
+    if not spans:
+        return list(nodes)
+    flagged: list[Inline] = []
+    end_of = 0
+    for node in nodes:
+        start, end = end_of, end_of + len(node.text)
+        end_of = end
+        cuts = sorted({start, end} | {edge for span in spans for edge in span if start < edge < end})
+        for left, right in pairwise(cuts):
+            inside = any(s <= left and right <= e for s, e in spans)
+            marks = node.marks + ((MarkNode(type=UNVERIFIED),) if inside else ())
+            flagged.append(Text(text=text[left:right], marks=marks))
+    return flagged
+
+
+def flag_typed_numbers(body: SectionBody) -> SectionBody:
+    """A model's ``body`` with each number it typed and each count from two up it wrote as a word marked
+    "unverified", in place of refusing them. A person's edited paragraphs are left as they are."""
+
+    def change(content: tuple[Inline, ...]) -> tuple[Inline, ...]:
+        out: list[Inline] = []
+        run: list[Text] = []
+        for node in content:
+            if isinstance(node, Text):
+                run.append(node)
+                continue
+            out.extend(_flag_run(run))
+            run = []
+            out.append(node)
+        out.extend(_flag_run(run))
+        return tuple(out)
+
+    return _map_inlines(body, change)
+
+
+def flagged_numbers(body: SectionBody) -> int:
+    """How many stretches of ``body``'s text are marked "unverified"."""
+    count = 0
+    for _, container in _containers(body):
+        before = False
+        for node in container.content:
+            now = isinstance(node, Text) and is_unverified(node)
+            if now and not before:
+                count += 1
+            before = now
+    return count
 
 
 # Walking the body.
@@ -387,7 +485,8 @@ def _text_runs(container: Container) -> Iterator[str]:
     run: list[str] = []
     for node in container.content:
         if isinstance(node, Text):
-            run.append(node.text)
+            # Text code marked unverified was let through on purpose.
+            run.append(" " * len(node.text) if is_unverified(node) else node.text)
         else:
             if run:
                 yield "".join(run)

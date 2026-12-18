@@ -89,7 +89,9 @@ def to_body(draft: Draft) -> SectionBody:
 
 
 def _proposed(proposal: Proposal) -> Proposed:
-    return Proposed(accepted=proposal.accepted, failures=tuple(failure_text(f) for f in proposal.failures))
+    return Proposed(
+        accepted=proposal.accepted, failures=tuple(failure_text(f) for f in proposal.failures), flagged=proposal.flagged,
+    )
 
 
 class ServiceDesk:
@@ -119,12 +121,13 @@ class ServiceDesk:
 
     async def propose(
         self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
+        flag_numbers: bool = False,
     ) -> Proposed:
         # pydantic's ValidationError is a ValueError; so are the store's refusals of NUL and lone surrogates.
         try:
             proposal = await self._service.propose(
                 self._user_id, section_id, to_body(draft), base_version=base_version, author_kind="writer",
-                run_ids=run_ids, lease_run_id=run_id,
+                run_ids=run_ids, lease_run_id=run_id, flag_numbers=flag_numbers,
             )
         except ValueError as exc:
             return Proposed(accepted=False, failures=(f"shape: the draft does not make a section body: {str(exc)[:500]}",))

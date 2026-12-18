@@ -102,6 +102,9 @@ class FakeDesk:
         self.most_active = 0
         self.artifacts: dict[str, DeskArtifact] = {}
         self.describe_error: Exception | None = None
+        # Per section key, the typed numbers a flagging proposal reports marked; and each proposal's flag_numbers.
+        self.flags: dict[str, int] = {}
+        self.flagging: list[bool] = []
 
     @staticmethod
     def key(section_id: str) -> str:
@@ -135,8 +138,10 @@ class FakeDesk:
 
     async def propose(
         self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
+        flag_numbers: bool = False,
     ) -> Proposed:
         self.calls.append(("propose", section_id, base_version, run_id, tuple(run_ids)))
+        self.flagging.append(flag_numbers)
         await asyncio.sleep(0)
         key = self.key(section_id)
         if key in self.broken:
@@ -145,7 +150,7 @@ class FakeDesk:
             self.refuse[key] -= 1
             return Proposed(accepted=False, failures=self.failures)
         self.drafts[section_id] = draft
-        return Proposed(accepted=True)
+        return Proposed(accepted=True, flagged=self.flags.get(key, 0) if flag_numbers else 0)
 
     async def gap(
         self, section_id: str, *, missing: str, reason: str, run_id: str, run_ids: Sequence[str],
@@ -565,6 +570,31 @@ class WriteTests(WritingCase):
         self.assertEqual((check.kind, check.status, check.params), ("agent", "done", {"section": "s1", "attempt": 1}))
         self.assertEqual(check.result, {"accepted": False, "count": 1, "failures": [REFUSAL]})
         self.assert_leases_paired()
+
+    async def test_the_last_attempt_keeps_typed_numbers_marked_and_says_so(self):
+        run = await seed(self.context)
+        paused = await self.paused(("Summary", [run], ""))
+        self.desk.refuse["s1"] = 1
+        self.desk.flags["s1"] = 2
+        result = await self.resume(paused.trace_id, WRITE_IT)
+
+        self.assertEqual((result.status, result.gaps), ("done", ()))
+        self.assertEqual(self.desk.flagging, [False, True])
+        self.assertEqual(result.disclosures, (
+            'Section "Summary" has 2 numbers the writer typed rather than citing a finding; they are highlighted in the '
+            "document for a person to check against the results.",
+        ))
+        checks = [e for e in await self.entries(paused.trace_id) if e.step == CHECK_STEP]
+        self.assertEqual([(c.params["attempt"], c.result.get("accepted")) for c in checks], [(1, False), (2, True)])
+        self.assertEqual(checks[1].result, {"accepted": True, "flagged": 2})
+
+    async def test_a_first_draft_taken_is_not_flagged(self):
+        run = await seed(self.context)
+        paused = await self.paused(("Summary", [run], ""))
+        self.desk.flags["s1"] = 2
+        result = await self.resume(paused.trace_id, WRITE_IT)
+
+        self.assertEqual((self.desk.flagging, result.disclosures), ([False], ()))
 
     async def test_a_refusal_with_many_long_failures_is_recorded_as_far_as_it_fits(self):
         run = await seed(self.context)

@@ -27,6 +27,8 @@ class Proposed:
 
     accepted: bool
     failures: tuple[str, ...] = ()
+    # Stretches of typed numbers the host stored marked unverified instead of refusing.
+    flagged: int = 0
 
 
 @dataclass(frozen=True)
@@ -68,8 +70,10 @@ class DocumentDesk(Protocol):
 
     async def propose(
         self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
+        flag_numbers: bool = False,
     ) -> Proposed:
-        """Check the draft as a writer revision of the leasing run, citing ``run_ids``, and store it or refuse it."""
+        """Check the draft as a writer revision of the leasing run, citing ``run_ids``, and store it or refuse it.
+        With ``flag_numbers``, typed numbers are stored marked unverified instead of refused."""
         ...
 
     async def gap(

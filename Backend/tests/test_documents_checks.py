@@ -14,7 +14,11 @@ from tta_backend.documents.checks import (
     ends_sentence,
     number_words,
     drop_repeated_units,
+    flag_typed_numbers,
+    flagged_numbers,
+    is_unverified,
     repeats_unit,
+    strip_flags,
     typed_numbers,
 )
 from tta_backend.documents.model import Section
@@ -310,6 +314,38 @@ class RepeatedUnitTests(ChecksBase):
         self.assertTrue(repeats_unit("monitors", "monitor readings"))
         self.assertTrue(repeats_unit("ug/m3", "(μg/m³)"))
         self.assertFalse(repeats_unit("ppm", "parts per million"))
+
+
+class FlaggedNumberTests(ChecksBase):
+    @staticmethod
+    def parts(revision: SectionBody) -> list[tuple[str, bool]]:
+        return [(n.text, is_unverified(n)) for n in revision.content[0].content if isinstance(n, Text)]
+
+    def test_typed_numbers_and_count_words_are_marked_and_the_rest_left(self):
+        flagged = flag_typed_numbers(body(para(text("Mean of 49.8 µg/m³ at five sites on June 6 to 8."))))
+
+        self.assertEqual(self.parts(flagged), [
+            ("Mean of ", False), ("49.8", True), (" µg/m³ at ", False), ("five", True), (" sites on June 6 to 8.", False),
+        ])
+        self.assertEqual(flagged_numbers(flagged), 2)
+
+    def test_a_number_split_across_marked_nodes_is_marked_in_each(self):
+        flagged = flag_typed_numbers(body(para(text("Reached 1"), text("23", "bold"), text(" ppb."))))
+
+        self.assertEqual(self.parts(flagged), [("Reached ", False), ("1", True), ("23", True), (" ppb.", False)])
+        self.assertEqual(flagged.content[0].content[2].marks[0].type, "bold")
+        self.assertEqual(flagged_numbers(flagged), 1)
+
+    def test_a_person_s_paragraph_is_not_marked_and_a_model_s_marks_are_stripped(self):
+        theirs = para(text("Staff counted 4."), edited=True)
+        self.assertEqual(flag_typed_numbers(body(theirs)), body(theirs))
+        own = body(para(text("Reached 85", "unverified"), text(" ppb.")))
+        self.assertEqual(self.parts(strip_flags(own)), [("Reached 85", False), (" ppb.", False)])
+
+    async def test_marked_numbers_pass_the_check_and_unmarked_ones_do_not(self):
+        marked = flag_typed_numbers(body(para(text("Ozone reached 85 ppb at three sites."))))
+        self.assertEqual(await self.check(marked), [])
+        self.assertEqual([f.check for f in await self.check(body(para(text("Ozone reached 85 ppb."))))], ["numbers"])
 
 
 class CleanRevisionTests(ChecksBase):

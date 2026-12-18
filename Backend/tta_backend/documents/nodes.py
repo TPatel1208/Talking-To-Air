@@ -24,7 +24,9 @@ class _Node(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-Mark = Literal["bold", "italic"]
+# "unverified" marks a number a model typed that no finding backs; only code sets it, and it prints shaded
+# for a person to check.
+Mark = Literal["bold", "italic", "unverified"]
 
 
 class MarkNode(_Node):

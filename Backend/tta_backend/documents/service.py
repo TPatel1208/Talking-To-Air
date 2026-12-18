@@ -19,6 +19,9 @@ from tta_backend.documents.checks import (
     check_revision,
     describe_artifacts,
     drop_repeated_units,
+    flag_typed_numbers,
+    flagged_numbers,
+    strip_flags,
 )
 from tta_backend.documents.model import (
     AuthorKind,
@@ -41,6 +44,8 @@ class Proposal:
     # The stored revision, committed or suggested; None when a check failed.
     revision: Revision | None
     failures: tuple[CheckFailure, ...] = ()
+    # Stretches of typed numbers marked unverified instead of refused.
+    flagged: int = 0
 
     @property
     def accepted(self) -> bool:
@@ -82,12 +87,14 @@ class DocumentService:
     async def propose(
         self, user_id: str, section_id: str, body: SectionBody, *, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), lease_run_id: str | None = None,
+        flag_numbers: bool = False,
     ) -> Proposal:
         """Check ``body`` and store it, or store nothing and return the failures.
 
         SectionNotFound for a missing section and for another user's alike.
         ValueError for a "system" author: only section_gap writes as system.
         A writer revision is refused unless ``lease_run_id`` is the run holding the section's live lease.
+        With ``flag_numbers``, numbers a model typed are marked unverified instead of refused.
         """
         if author_kind == "system":
             raise ValueError("a system revision is written by section_gap, not proposed")
@@ -98,6 +105,11 @@ class DocumentService:
             current = (await self._store.get_revision(user_id, section.current_revision)).body
         if author_kind in MODEL_AUTHORS:
             body = await drop_repeated_units(body, user_id=user_id, run_ids=run_ids, reader=self._reader)
+            body = strip_flags(body)
+            if flag_numbers:
+                body = flag_typed_numbers(body)
+            # Validated again: splitting text to mark numbers grows the body, which has a size limit.
+            body = SectionBody.model_validate(body.model_dump())
         failures = self._lock_failures(section, author_kind)
         if author_kind == "writer" and not (
             lease_run_id is not None and holds_lease(section, lease_run_id, datetime.datetime.now(datetime.UTC))
@@ -117,7 +129,7 @@ class DocumentService:
         except SectionLocked:
             # A person took the section after it was read.
             return Proposal(revision=None, failures=(CheckFailure("version", LOCKED),))
-        return Proposal(revision=revision)
+        return Proposal(revision=revision, flagged=flagged_numbers(body) if author_kind in MODEL_AUTHORS else 0)
 
     async def section_gap(
         self, user_id: str, section_id: str, *, missing: str, reason: str,

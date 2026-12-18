@@ -55,6 +55,7 @@ from tta_backend.harness.writing.evidence import (
 from tta_backend.harness.writing.outline import OUTLINE_STEP, Outline, OutlineSection, propose_outline
 from tta_backend.harness.writing.port import DeskArtifact, DeskSection, DocumentDesk, SectionBusy
 from tta_backend.harness.writing.recording import cut_text, fits
+from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.writing.writer import draft_section, writer_prompt
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,10 @@ WRITER_REFUSED = (
 SECTION_BUSY = "The section was held by someone else, so it was not written."
 SECTION_FAILED = "The section stopped on an internal error, so it was not written."
 SECTION_GAP = 'Section "{title}": {reason}'
+FLAGGED = (
+    'Section "{title}" has {numbers} the writer typed rather than citing a finding; they are highlighted in the document '
+    "for a person to check against the results."
+)
 
 
 class DocumentRefused(Exception):
@@ -277,10 +282,12 @@ async def _write(env: RunEnv, outline: Outline, backoff: Backoff) -> Result:
     for index, section in enumerate(outline.sections, 1):
         placed.append(await desk.add_section(document_id, key=f"s{index}", title=section.title))
     slots = asyncio.Semaphore(MAX_PARALLEL_SECTIONS)
+    # Per section index, the typed numbers its stored text has marked unverified.
+    flagged: dict[int, int] = {}
 
     async def bounded(index: int, section: OutlineSection, desk_section: DeskSection) -> str | None:
         async with slots:
-            return await _write_section(env, desk, outline, index, section, desk_section, runs, backoff)
+            return await _write_section(env, desk, outline, index, section, desk_section, runs, backoff, flagged)
 
     reasons = await asyncio.gather(*(
         bounded(index, section, desk_section)
@@ -291,7 +298,13 @@ async def _write(env: RunEnv, outline: Outline, backoff: Backoff) -> Result:
         for index, (section, reason) in enumerate(zip(outline.sections, reasons, strict=True), 1)
         if reason is not None
     )
-    result = Result(status="done", mode=MODE, gaps=gaps, documents=(document_id,), trace_id=env.run_id)
+    disclosures = tuple(
+        FLAGGED.format(title=outline.sections[index - 1].title, numbers=counted(count, "number"))
+        for index, count in sorted(flagged.items())
+    )
+    result = Result(
+        status="done", mode=MODE, gaps=gaps, disclosures=disclosures, documents=(document_id,), trace_id=env.run_id,
+    )
     return await _finish(context, result)
 
 
@@ -304,8 +317,10 @@ async def _write_section(
     desk_section: DeskSection,
     runs: Mapping[str, Evidence],
     backoff: Backoff,
+    flagged: dict[int, int],
 ) -> str | None:
-    """Fill one section under its lease; the reason it became a gap, or None when the writer's draft was taken."""
+    """Fill one section under its lease; the reason it became a gap, or None when the writer's draft was taken.
+    A count of typed numbers stored marked unverified goes into ``flagged`` under the section's index."""
     key = f"s{index}"
     env.context.events.progress(
         f"Writing section {index}: {section.title}", stage=SECTION_STAGE,
@@ -320,7 +335,7 @@ async def _write_section(
         logger.error("section %s of run %s could not be claimed: %s", key, env.run_id, type(exc).__name__)
         return SECTION_FAILED
     try:
-        return await _fill(env, desk, outline, index, section, lease, runs, backoff)
+        return await _fill(env, desk, outline, index, section, lease, runs, backoff, flagged)
     except Exception as exc:
         logger.error("section %s of run %s hit an internal error: %s", key, env.run_id, type(exc).__name__)
         return SECTION_FAILED
@@ -347,6 +362,7 @@ async def _fill(
     lease: DeskSection,
     runs: Mapping[str, Evidence],
     backoff: Backoff,
+    flagged: dict[int, int],
 ) -> str | None:
     key = f"s{index}"
     run_ids = section.run_ids
@@ -374,10 +390,14 @@ async def _fill(
         )
         if draft is None:
             return await gap(WRITER_TEXT, WRITER_FAILED.format(runs=listed))
+        # The last attempt keeps typed numbers, marked unverified, rather than leave the section empty.
         proposed = await desk.propose(
-            lease.id, draft, base_version=lease.version, run_id=env.run_id, run_ids=run_ids,
+            lease.id, draft, base_version=lease.version, run_id=env.run_id, run_ids=run_ids, flag_numbers=attempt == 2,
         )
         if proposed.accepted:
+            if proposed.flagged:
+                flagged[index] = proposed.flagged
+                await _record_flags(env, key, attempt, proposed.flagged)
             return None
         failures = proposed.failures
         await _record_refusal(env, key, attempt, failures)
@@ -405,6 +425,12 @@ async def _record_refusal(env: RunEnv, key: str, attempt: int, failures: Sequenc
     params = {"section": key, "attempt": attempt}
     async with env.recorder.step(kind="agent", step=CHECK_STEP, params=params) as scope:
         scope.result = {"accepted": False, "count": len(failures), "failures": shown}
+
+
+async def _record_flags(env: RunEnv, key: str, attempt: int, flagged: int) -> None:
+    """An ``agent`` entry of step ``CHECK_STEP``: the draft was stored with typed numbers marked unverified."""
+    async with env.recorder.step(kind="agent", step=CHECK_STEP, params={"section": key, "attempt": attempt}) as scope:
+        scope.result = {"accepted": True, "flagged": flagged}
 
 
 def _not_finished(run_ids: Sequence[str], runs: Mapping[str, Evidence]) -> str:

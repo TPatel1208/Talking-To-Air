@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import datetime
 import io
+
+from docx.enum.text import WD_COLOR_INDEX
 import os
 import tempfile
 import unittest
@@ -46,6 +48,7 @@ from tta_backend.documents.nodes import (
 from tta_backend.documents.render_docx import (
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
+    UNVERIFIED_NOTE,
     StoresReader,
     clean_text,
     format_value,
@@ -179,6 +182,7 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
             BulletList(content=(ListItem(content=(para(text("first bullet")),)),)),
             OrderedList(content=(ListItem(content=(para(text("first step")),)),
                                  ListItem(content=(para(text("second step")),)))),
+            para(text("Typed mean of "), text("49.8", "unverified"), text(" at Newark.")),
         ))
         evidence_body = SectionBody(content=(
             Heading(attrs=HeadingAttrs(level=2), content=(text("Monitor data"),)),
@@ -222,6 +226,14 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(counted.runs[0].bold)
         self.assertTrue(counted.runs[-1].italic)
         self.assertFalse(counted.runs[1].bold)
+
+    async def test_flagged_numbers_are_highlighted_and_their_section_carries_a_note(self):
+        doc = open_docx(io.BytesIO(await self.render()))
+        typed = next(p for p in doc.paragraphs if p.text.startswith("Typed mean"))
+        self.assertEqual([r.font.highlight_color for r in typed.runs], [None, WD_COLOR_INDEX.YELLOW, None])
+        texts = [p.text for p in doc.paragraphs]
+        self.assertEqual(texts.count(UNVERIFIED_NOTE), 1)
+        self.assertEqual(texts[texts.index(UNVERIFIED_NOTE) + 1], "2 Evidence")
 
     async def test_stale_references_render_as_visible_notices(self):
         texts = all_texts(await self.render())

@@ -52,6 +52,7 @@ import pandas as pd
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import is_map_table
 from tta_backend.documents.captions import lineage, panel_dates, source_handles
+from tta_backend.documents.checks import flagged_numbers
 from tta_backend.documents.model import Document, Revision, Section
 from tta_backend.documents.numbers import format_value, unit_key
 from tta_backend.documents.nodes import (
@@ -89,6 +90,10 @@ from tta_backend.services.artifact_store import is_table_id
 logger = logging.getLogger(__name__)
 
 NOT_WRITTEN = "This section has not been written."
+UNVERIFIED_NOTE = (
+    "Highlighted numbers in this section were typed by the writer, not drawn from a finding; "
+    "check them against the results."
+)
 EXTERNAL_FIGURE_PLACEHOLDER = "External figures are not available yet."
 CONTENTS_TITLE = "Contents"
 FIGURES_TITLE = "List of figures"
@@ -628,6 +633,8 @@ class _Builder:
                 marks = {m.type for m in node.marks}
                 run.bold = True if "bold" in marks else None
                 run.italic = True if "italic" in marks else None
+                if "unverified" in marks:
+                    run.font.highlight_color = WD_COLOR_INDEX.YELLOW
             elif isinstance(node, FindingRef):
                 key = (node.attrs.run_id, node.attrs.name)
                 shown = self.resolved.findings.get(key)
@@ -968,6 +975,8 @@ def _build(
             _notice(doc, NOT_WRITTEN)
         else:
             builder.body(revision.body)
+            if flagged_numbers(revision.body):
+                _notice(doc, UNVERIFIED_NOTE)
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()
