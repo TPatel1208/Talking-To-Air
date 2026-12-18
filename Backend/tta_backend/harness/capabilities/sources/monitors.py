@@ -252,12 +252,36 @@ async def _check_area_monitors(
 _Filter = tuple[Any, Any, Any, Any, Any, Any, Any, Any]
 
 
-def _filter_args(target: _Target) -> list[_Filter]:
-    """One filter per request."""
+# Listed monitors in one state are asked for together, in one byState request whose rows are then kept
+# only for them, once there are this many: EPA allows a credential few requests a minute.
+STATE_REQUEST_MIN_MONITORS = 3
+# Daily rows for a whole state over a long span can be large, so longer spans ask monitor by monitor.
+STATE_REQUEST_MAX_DAILY_DAYS = 31
+
+
+def _filter_args(
+    target: _Target, prefix: str | None = None, days: int | None = None,
+) -> list[tuple[_Filter, frozenset[str] | None]]:
+    """One filter per request, each with the site ids to keep from its rows, or None to keep them all.
+
+    Summaries (``prefix`` given) of listed monitors ask for a state at a time where enough of them share
+    one, unless they are daily rows over more than ``STATE_REQUEST_MAX_DAILY_DAYS`` days."""
     if target.bounds is not None:
         west, south, east, north = target.bounds
-        return [(None, None, None, None, south, north, west, east)]
-    return [(None, None, monitor, None, None, None, None, None) for monitor in target.monitors]
+        return [((None, None, None, None, south, north, west, east), None)]
+    by_state = prefix is not None and not (
+        prefix == "dailyData" and (days is None or days > STATE_REQUEST_MAX_DAILY_DAYS)
+    )
+    states: dict[str, list[str]] = {}
+    for monitor in target.monitors:
+        states.setdefault(monitor.split("-")[0], []).append(monitor)
+    found: list[tuple[_Filter, frozenset[str] | None]] = []
+    for state, monitors in states.items():
+        if by_state and len(monitors) >= STATE_REQUEST_MIN_MONITORS:
+            found.append(((state, None, None, None, None, None, None, None), frozenset(monitors)))
+        else:
+            found.extend(((None, None, monitor, None, None, None, None, None), None) for monitor in monitors)
+    return found
 
 
 def _fetch(call: Call[Any]) -> Fetch:
@@ -503,7 +527,7 @@ find = Capability(
 async def _hourly_rows(fetch: Fetch, pollutant: AqsPollutant, target: _Target, spans: list[tuple[datetime.date, datetime.date]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for span_start, span_end in spans:
-        for args in _filter_args(target):
+        for args, _ in _filter_args(target):
             records, _, _ = await queries.fetch_samples(
                 fetch, pollutant.param_code, span_start.strftime("%Y%m%d"), span_end.strftime("%Y%m%d"), *args
             )
@@ -547,7 +571,8 @@ async def _summary_rows(
 ) -> _Summaries:
     raw: list[dict[str, Any]] = []
     for span_start, span_end in spans:
-        for args in _filter_args(target):
+        days = (span_end - span_start).days + 1
+        for args, keep in _filter_args(target, prefix, days):
             try:
                 records, _, _ = await queries.fetch_summary(
                     fetch, prefix, pollutant.param_code, span_start, span_end,
@@ -556,7 +581,7 @@ async def _summary_rows(
                 )
             except AqsNoDataError:
                 continue
-            raw.extend(records)
+            raw.extend(records if keep is None else (r for r in records if parsing.site_id(r) in keep))
     disclosures: list[str] = []
     if target.footprint is not None:
         outside = {parsing.site_id(r) for r in raw if not target.inside(r.get("latitude"), r.get("longitude"))}

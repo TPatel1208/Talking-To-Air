@@ -1,4 +1,5 @@
 """The ground monitor capabilities on the framework fakes, against a fake EPA AQS."""
+import asyncio
 import dataclasses
 import datetime
 import json
@@ -123,6 +124,8 @@ class FakeAqs:
     @staticmethod
     def _matches(row: dict[str, Any], how: str, q: httpx.QueryParams) -> bool:
         if how == "bySite" and (row["state_code"], row["county_code"], row["site_number"]) != (q["state"], q["county"], q["site"]):
+            return False
+        if how == "byState" and row["state_code"] != q["state"]:
             return False
         if how == "byBox" and not (float(q["minlat"]) <= row["latitude"] <= float(q["maxlat"])
                                    and float(q["minlon"]) <= row["longitude"] <= float(q["maxlon"])):
@@ -488,6 +491,46 @@ class ReadingsTests(_MonitorCase):
 
 
 class SummaryTests(_MonitorCase):
+    def three_in_one_state(self) -> list[str]:
+        """Rows for SITE_A, SITE_B and a third Los Angeles site, plus a fourth nobody lists."""
+        third, unlisted = site("06", "037", "4002", 34.0, -118.0), site("06", "037", "9999", 34.1, -118.1)
+        self.aqs.rows["dailyData"] = [daily_row(s, day, 0.06) for s in (SITE_A, SITE_B, third, unlisted)
+                                      for day in ("2024-06-01", "2024-06-02")]
+        return ["06-037-1103", "06-037-2005", "06-037-4002"]
+
+    async def test_three_listed_monitors_in_one_state_are_asked_for_in_one_request(self):
+        ids = self.three_in_one_state()
+
+        result = await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids,
+                                                                "start": "2024-06-01", "end": "2024-06-02"})
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/byState"])
+        self.assertEqual(self.aqs.requests[0].url.params["state"], "06")
+        frame = await self.env.resolver.open("user-a", result.handle, "table")
+        self.assertEqual(sorted(set(frame["site_id"])), ids)
+
+    async def test_fewer_monitors_or_a_long_daily_span_are_asked_for_one_by_one(self):
+        ids = self.three_in_one_state()
+
+        await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids[:2],
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+        await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids,
+                                                       "start": "2024-05-01", "end": "2024-06-02"})
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/bySite"] * 5)
+
+    async def test_steps_run_together_share_their_identical_requests(self):
+        ids = self.three_in_one_state()
+        params = {"pollutant": "o3", "monitors": ids, "start": "2024-06-01", "end": "2024-06-02"}
+
+        await asyncio.gather(
+            invoke(self.env, monitors.daily_summary, dict(params)),
+            invoke(self.env, monitors.exceedance_days, dict(params)),
+            invoke(self.env, monitors.readings, dict(params)),
+        )
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/byState"])
+
     async def test_daily_summary_is_a_flat_table_for_the_default_standard(self):
         result = await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ["06-037-1103"],
                                                                  "start": "2024-06-01", "end": "2024-06-02"})
