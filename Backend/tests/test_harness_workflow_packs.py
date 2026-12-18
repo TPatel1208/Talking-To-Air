@@ -131,7 +131,7 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "values": frozenset({"network"}),
     },
     "sources.airnow.find": {
-        "summary": frozenset({"monitors", "inside", "temporary", "nearest_km", "farthest_km"}),
+        "summary": frozenset({"monitors", "inside", "inside_found", "temporary", "nearest_km", "farthest_km"}),
         "values": frozenset({"monitor_ids", "files"}),
     },
     "sources.airnow.hourly": {
