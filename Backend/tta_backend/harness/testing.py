@@ -75,6 +75,10 @@ class RecordingEvents:
         self.texts.append(content)
 
 
+# The host's table id prefix; the harness cannot import the app's table store to read it.
+MEMORY_TABLE_PREFIX = "tbl_"
+
+
 class MemoryArtifacts:
     """Charts, tables and map media in memory, shaped as the host stores them.
 
@@ -93,6 +97,9 @@ class MemoryArtifacts:
         self.media_lands = media_lands
 
     def _mint(self, kind: str) -> str:
+        # A table id carries the app's table prefix, as the host's table store mints it.
+        if kind == "table":
+            return f"{MEMORY_TABLE_PREFIX}{len(self.stored) + 1:012x}"
         return f"{kind}-{len(self.stored) + 1}"
 
     async def store_chart(self, payload: dict[str, Any]) -> ArtifactRef:

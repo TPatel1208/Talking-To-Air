@@ -7,7 +7,7 @@ import re
 import tempfile
 import time
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from langchain_core.messages import BaseMessage, HumanMessage
@@ -37,7 +37,8 @@ from tta_backend.harness.workflows.runner import (
 from tta_backend.harness.writing.draft import Draft
 from tta_backend.harness.writing.evidence import DOCUMENT_STEP, eligible_runs
 from tta_backend.harness.writing.outline import OUTLINE_FAILED, OUTLINE_INVALID, OUTLINE_STEP, outline_prompt
-from tta_backend.harness.writing.port import DeskSection, Proposed, SectionBusy
+from tta_backend.harness.writing.evidence import Evidence, writer_view
+from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Proposed, SectionBusy
 from tta_backend.harness.writing.run import (
     BAD_REPLY,
     CHECK_STEP,
@@ -67,6 +68,7 @@ from tta_backend.harness.writing.writer import WRITE_STEP, writer_prompt
 
 SECTION = re.compile(r"^This section: (.*)$", re.MULTILINE)
 REFUSAL = "numbers: a number appears in text"
+RUN = "run_" + "1" * 32
 
 
 class TickingClock:
@@ -98,6 +100,8 @@ class FakeDesk:
         self.drafts: dict[str, Draft] = {}
         self.active = 0
         self.most_active = 0
+        self.artifacts: dict[str, DeskArtifact] = {}
+        self.describe_error: Exception | None = None
 
     @staticmethod
     def key(section_id: str) -> str:
@@ -151,6 +155,12 @@ class FakeDesk:
 
     async def title(self, document_id: str) -> str | None:
         return self.titles.get(document_id)
+
+    async def describe(self, artifact_ids: Sequence[str]) -> Mapping[str, DeskArtifact]:
+        self.calls.append(("describe", tuple(artifact_ids)))
+        if self.describe_error is not None:
+            raise self.describe_error
+        return {i: self.artifacts[i] for i in artifact_ids if i in self.artifacts}
 
     def made(self, kind: str) -> list[tuple[Any, ...]]:
         return [call for call in self.calls if call[0] == kind]
@@ -464,6 +474,7 @@ class WriteTests(WritingCase):
     async def test_write_it_writes_every_section_and_returns_the_document(self):
         first = await seed(self.context)
         second = await seed(self.context, findings=0, charts=["chart_1"])
+        self.desk.artifacts["chart_1"] = DeskArtifact("chart_1", "figure", "heatmap", "NO2 map")
         paused = await self.paused(("Summary", [first, second], "Lead with the peak."), ("Maps", [second], "Show the map."))
         run_id = paused.trace_id
         self.drafts["Summary"] = [draft_call(first)]
@@ -494,7 +505,11 @@ class WriteTests(WritingCase):
         self.assertIn("Other sections: Maps", summary)
         self.assertIn("Guidance: Lead with the peak.", summary)
         self.assertIn(f'"cite": {{"run_id": "{first}", "name": "max ozone"}}', summary)
-        self.assertIn('"chart_ids": ["chart_1"]', writer_calls["Maps"])
+        self.assertIn('"figures": [{"id": "chart_1", "kind": "heatmap", "title": "NO2 map"}]', writer_calls["Maps"])
+        self.assertNotIn("chart_ids", writer_calls["Maps"])
+        self.assertEqual(
+            sorted(self.desk.made("describe")), [("describe", ("chart_1",)), ("describe", ("chart_1",))],
+        )
         self.assertEqual(self.model.tools_offered[1:], [["Draft"], ["Draft"]])
 
         lines = [e for e in self.events.progress_events if e["stage"] == SECTION_STAGE]
@@ -503,6 +518,20 @@ class WriteTests(WritingCase):
         self.assertEqual(self.finished(), ["needs_input", "done"])
         written = sorted(e.params["section"] for e in await self.entries(run_id) if e.step == WRITE_STEP)
         self.assertEqual(written, ["s1", "s2"])
+
+    async def test_a_desk_that_cannot_describe_still_gets_the_section_written(self):
+        run = await seed(self.context, charts=["chart_1"])
+        self.desk.describe_error = RuntimeError("the store is down")
+        paused = await self.paused(("Maps", [run], ""))
+        self.drafts["Maps"] = [draft_call(run)]
+        with self.assertLogs("tta_backend.harness.writing.run", level="WARNING"):
+            result = await self.resume(paused.trace_id, WRITE_IT)
+        self.assertEqual((result.status, result.gaps), ("done", ()))
+        self.assertEqual(len(self.desk.made("propose")), 1)
+        self.assertEqual(len(self.desk.made("describe")), 1)
+        sent = human(self.model.received[-1])
+        self.assertNotIn('"figures"', sent)
+        self.assertNotIn('"tables"', sent)
 
     async def test_at_most_three_sections_are_written_at_once(self):
         run = await seed(self.context)
@@ -619,6 +648,47 @@ class PromptRuleTests(unittest.TestCase):
         system = writer_prompt("Report", (), "NO2", "", ()).system
         self.assertIn("never make up a finding name", system)
         self.assertIn("End every paragraph with a full stop", system)
+
+    def test_the_writer_is_told_how_to_show_figures_and_tables(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("figure blocks naming ids listed under a run's figures", system)
+        self.assertIn("as panels, at most 12", system)
+        self.assertIn("table blocks naming an id listed under a run's tables", system)
+        self.assertIn("Never put a table id in a figure block or a figure id in a table block", system)
+
+    def test_the_writer_sees_figures_and_tables_split_in_the_results_order(self):
+        result = Result(
+            status="done", mode=Mode.exploratory(), trace_id=RUN,
+            charts=("tbl_aaaaaaaaaaaa", "chart_2", "tbl_bbbbbbbbbbbb", "chart_1", "chart_gone"),
+        )
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+        artifacts = {
+            "chart_1": DeskArtifact("chart_1", "figure", "timeseries", "Daily mean"),
+            "chart_2": DeskArtifact("chart_2", "figure", "heatmap", "NO2 " + "x" * 300),
+            "tbl_aaaaaaaaaaaa": DeskArtifact("tbl_aaaaaaaaaaaa", "figure", "monitor_map", "Monitor map"),
+            "tbl_bbbbbbbbbbbb": DeskArtifact("tbl_bbbbbbbbbbbb", "table", "table", "Monitor summary"),
+        }
+        view = writer_view(evidence, artifacts)
+        self.assertNotIn("chart_ids", view)
+        self.assertEqual([f["id"] for f in view["figures"]], ["tbl_aaaaaaaaaaaa", "chart_2", "chart_1"])
+        self.assertEqual(view["figures"][0], {"id": "tbl_aaaaaaaaaaaa", "kind": "monitor_map", "title": "Monitor map"})
+        self.assertTrue(view["figures"][1]["title"].endswith("…"))
+        self.assertLess(len(view["figures"][1]["title"]), 130)
+        self.assertEqual(view["tables"], [{"id": "tbl_bbbbbbbbbbbb", "title": "Monitor summary"}])
+        self.assertNotIn("chart_gone", str(view))
+
+    def test_a_run_with_nothing_described_has_no_figures_or_tables_keys(self):
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, charts=("chart_1",))
+        view = writer_view(Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result), {})
+        self.assertNotIn("figures", view)
+        self.assertNotIn("tables", view)
+
+    def test_the_prompt_carries_the_described_artifacts(self):
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, charts=("chart_1",))
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+        artifacts = {"chart_1": DeskArtifact("chart_1", "figure", "timeseries", "Daily mean")}
+        prompt = writer_prompt("Report", (), "NO2", "", (evidence,), artifacts=artifacts)
+        self.assertIn('"figures": [{"id": "chart_1", "kind": "timeseries", "title": "Daily mean"}]', prompt.human)
 
     def test_a_refused_draft_is_told_to_rewrite_the_sentence(self):
         prompt = writer_prompt("Report", (), "NO2", "", (), failures=["references: no finding named 'x'."])

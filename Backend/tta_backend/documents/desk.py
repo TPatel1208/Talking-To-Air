@@ -7,7 +7,7 @@ wrong: it is refused, with the failures as text a writer can act on.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from tta_backend.documents.checks import CheckFailure
 from tta_backend.documents.model import DocumentNotFound, DocumentStore, SectionLeased, SectionLocked
@@ -43,7 +43,7 @@ from tta_backend.harness.writing.draft import (
 )
 from tta_backend.harness.writing.draft import BulletsBlock as DraftBullets
 from tta_backend.harness.writing.draft import ParagraphBlock as DraftParagraph
-from tta_backend.harness.writing.port import DeskSection, Proposed, SectionBusy
+from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Proposed, SectionBusy
 
 # A subheading inside a section sits below the section's own title.
 SUBHEADING_LEVEL = 2
@@ -143,3 +143,11 @@ class ServiceDesk:
             return (await self._store.get_document(self._user_id, document_id)).title
         except DocumentNotFound:
             return None
+
+
+    async def describe(self, artifact_ids: Sequence[str]) -> Mapping[str, DeskArtifact]:
+        found = await self._service.describe_artifacts(self._user_id, artifact_ids)
+        return {
+            key: DeskArtifact(id=info.id, role=info.role, kind=info.kind, title=info.title)
+            for key, info in found.items()
+        }

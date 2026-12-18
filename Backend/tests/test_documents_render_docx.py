@@ -46,7 +46,6 @@ from tta_backend.documents.nodes import (
 from tta_backend.documents.render_docx import (
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
-    TABLE_PLACEHOLDER,
     StoresReader,
     clean_text,
     format_value,
@@ -131,6 +130,12 @@ def reduced(parent: HandleRecord, value: float) -> HandleRecord:
 
 def paragraph_texts(data: bytes) -> list[str]:
     return [p.text for p in open_docx(io.BytesIO(data)).paragraphs]
+
+
+def all_texts(data: bytes) -> list[str]:
+    """Every paragraph's text, table cells' included."""
+    body = open_docx(io.BytesIO(data)).element.body
+    return ["".join(t.text or "" for t in p.iter(qn("w:t"))) for p in body.iter(qn("w:p"))]
 
 
 class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
@@ -219,13 +224,13 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(counted.runs[1].bold)
 
     async def test_stale_references_render_as_visible_notices(self):
-        texts = paragraph_texts(await self.render())
+        texts = all_texts(await self.render())
         self.assertIn("Stale: [missing finding: gone] and [missing section: tier/three]", texts)
         self.assertIn(NOT_WRITTEN, texts)
-        self.assertIn(TABLE_PLACEHOLDER, texts)
+        self.assertIn("Table not available: table table_1 was not found.", texts)
         self.assertIn(EXTERNAL_FIGURE_PLACEHOLDER, texts)
-        self.assertIn("Figure not drawn: a monitor_map chart cannot be drawn for export yet.", texts)
-        self.assertIn("Figure not available: chart chart-missing was not found.", texts)
+        self.assertIn("Figure not drawn: a monitor_map chart cannot be drawn for export.", texts)
+        self.assertIn("Figure not available: chart-missing was not found.", texts)
 
     async def test_a_gap_is_a_boxed_shaded_notice(self):
         doc = open_docx(io.BytesIO(await self.render()))
@@ -251,8 +256,9 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         captions = [p for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
         self.assertEqual([p.text for p in captions], [
             "Figure 1. Hourly ozone at Newark. Values are hourly averages.",
-            "Figure 2. Hourly ozone at Newark; Daily PM2.5 at Camden.",
-            "Figure 3. Monitors near Newark.",
+            "Figure 2. (a) Hourly ozone at Newark; (b) Daily PM2.5 at Camden.",
+            "Figure 3. (a) Monitors near Newark.",
+            "Table 1.",
         ])
         codes = [c.text for c in captions[1]._p.iter(qn("w:instrText"))]
         self.assertEqual([c.strip() for c in codes], ["SEQ Figure \\* ARABIC"])
@@ -262,6 +268,7 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         codes = [c.text.strip() for c in doc.element.body.iter(qn("w:instrText"))]
         self.assertIn('TOC \\o "1-3" \\h \\z \\u', codes)
         self.assertIn('TOC \\h \\z \\c "Figure"', codes)
+        self.assertIn('TOC \\h \\z \\c "Table"', codes)
         self.assertEqual(sum(code.startswith("SEQ Figure") for code in codes), 3)
         self.assertIsNotNone(doc.settings.element.find(qn("w:updateFields")))
 
@@ -323,10 +330,10 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         image = io.BytesIO()
         Image.new("RGB", (100, 2000), "white").save(image, format="PNG")
 
-        async def tall(payload: dict[str, Any]) -> bytes:
+        async def tall(payload: dict[str, Any], **kwargs: Any) -> bytes:
             return image.getvalue()
 
-        with mock.patch("tta_backend.documents.render_docx.figure_png", tall):
+        with mock.patch("tta_backend.documents.render_docx.print_png", tall):
             doc = open_docx(io.BytesIO(await self.render()))
 
         page = doc.sections[-1]

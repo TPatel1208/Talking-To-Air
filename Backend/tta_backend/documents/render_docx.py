@@ -2,13 +2,20 @@
 
 Everything a body refers to is read first: the results its findings belong
 to, the handles behind each finding (for the pollutant whose reporting
-precision formats it) and the charts its figures draw, each drawn to a PNG.
-The file is then built with python-docx off the event loop.
+precision formats it), the charts and map tables its figures draw, each drawn
+to a print PNG (``print_figures``), and the tables it shows, read in full from
+each table's source handle when that is still stored. The file is then built
+with python-docx off the event loop.
 
-Section, figure and contents numbers are computed here and never stored. The
-contents and the list of figures are Word TOC fields, and each caption number
-is a SEQ field whose cached result is the computed number, so the file reads
-correctly before Word updates its fields.
+A figure of several charts is a panel figure: its panels sit two across in a
+borderless table, labelled (a), (b) and so on, under one caption; maps of one
+kind share an extent. Captions name the chart or table, then its lineage
+(``captions.lineage``), then the writer's sentence.
+
+Section, figure, table and contents numbers are computed here and never
+stored. The contents and the lists of figures and tables are Word TOC fields,
+and each caption number is a SEQ field whose cached result is the computed
+number, so the file reads correctly before Word updates its fields.
 
 A finding, section or chart that cannot be found renders as a visible notice;
 rendering never fails on stale references. Every string written passes
@@ -17,10 +24,13 @@ through ``clean_text``, so characters XML cannot hold never reach the file.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
+import json
 import logging
-import math
 import re
+import string
+from xml.sax.saxutils import escape
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,14 +39,21 @@ from typing import Any, Protocol
 from docx import Document as open_docx
 from docx.document import Document as DocxDocument
 from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls
 from docx.oxml.ns import qn
-from docx.shared import Emu, Inches
+from docx.shared import Emu, Inches, Pt
+from docx.table import Table as DocxTable
+from docx.table import _Cell
 from docx.text.paragraph import Paragraph as DocxParagraph
 from docx.text.run import Run as DocxRun
+import pandas as pd
 
-from tta_backend.datasets.standards import load_standards, truncate_to_reporting_precision
+from tta_backend.datasets.standards import load_standards
+from tta_backend.documents.artifacts import is_map_table
+from tta_backend.documents.captions import lineage, source_handles
 from tta_backend.documents.model import Document, Revision, Section
+from tta_backend.documents.numbers import format_value, unit_key
 from tta_backend.documents.nodes import (
     BulletList,
     ExternalFigure,
@@ -52,24 +69,37 @@ from tta_backend.documents.nodes import (
     Text,
     figure_refs,
     inline_nodes,
+    table_refs,
 )
+from tta_backend.documents.print_figures import (
+    figure_kind,
+    panel_width_in,
+    print_png,
+    shared_extent,
+)
+from tta_backend.documents.report_tables import MAX_REPORT_ROWS, ReportCell, ReportTable, report_table
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
+from tta_backend.harness.handles.payloads import PayloadStore
 from tta_backend.harness.results import Finding, Result
 from tta_backend.harness.storage import Stores
-from tta_backend.services.payload_figures import figure_png
+from tta_backend.services.artifact_store import is_table_id
 
 logger = logging.getLogger(__name__)
 
 NOT_WRITTEN = "This section has not been written."
-TABLE_PLACEHOLDER = "Table rendering is not available yet."
 EXTERNAL_FIGURE_PLACEHOLDER = "External figures are not available yet."
 CONTENTS_TITLE = "Contents"
 FIGURES_TITLE = "List of figures"
+TABLES_TITLE = "List of tables"
 FIELD_PLACEHOLDER = "Update this field in Word (right-click, Update Field) to fill it in."
 TOC_INSTRUCTION = 'TOC \\o "1-3" \\h \\z \\u'
 FIGURES_INSTRUCTION = 'TOC \\h \\z \\c "Figure"'
+TABLES_INSTRUCTION = 'TOC \\h \\z \\c "Table"'
 SEQ_INSTRUCTION = "SEQ Figure \\* ARABIC"
+TABLE_SEQ_INSTRUCTION = "SEQ Table \\* ARABIC"
+# Shown in place of a table whose rows were cut when stored and whose source data is gone.
+STORED_COPY_NOTICE = "The source data is no longer stored, so the table shows the {shown:,} of {total:,} rows kept with it."
 
 # How far up a finding's lineage the pollutant is looked for.
 _MAX_LINEAGE = 64
@@ -77,6 +107,10 @@ _MAX_LINEAGE = 64
 _NOTICE_FILL = "F2F2F2"
 _GAP_FILL = "FFF2CC"
 _BORDER_COLOR = "7F7F7F"
+# A report table's header shading, and an exceedance cell's.
+_HEADER_FILL = "D9D9D9"
+_EXCEEDANCE_FILL = "F4B183"
+_TABLE_FONT = Pt(8)
 
 # The elements the schema puts after each one inserted, so it goes in its place.
 _AFTER_UPDATE_FIELDS = (
@@ -99,6 +133,11 @@ _BREAKS = re.compile("\r\n|[\r\x0b\x0c]")
 _NOT_XML = re.compile("[^\t\n\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 # A picture's height is capped at this share of the page's text height, leaving room for its caption.
 _PICTURE_HEIGHT_SHARE = 0.85
+# Figure kinds drawn as maps, which share an extent when they are panels of one figure.
+_MAP_KINDS = frozenset({"heatmap", "polygon_map", "monitor_map"})
+_PANELS_ACROSS = 2
+# Disclosure wordings that mark a run's data as preliminary.
+_PRELIMINARY_MARKERS = ("preliminary", "not yet certified")
 
 
 # What rendering reads
@@ -117,17 +156,38 @@ class RenderReader(Protocol):
         """The user's stored chart payloads among ``chart_ids``, by id."""
         ...
 
+    async def tables(self, user_id: str, table_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """The user's stored tables among ``table_ids``, each ``{"title", "columns", "rows", "metadata"}``, by id."""
+        ...
+
+    async def table_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        """Every row of the user's table handle ``handle_id``; None when it is not a stored table."""
+        ...
+
 
 class ChartSource(Protocol):
     async def get_owned_charts(self, chart_ids: list[str], user_id: str) -> dict[str, dict[str, Any]]: ...
 
 
-class StoresReader:
-    """A RenderReader over the harness stores and the chart service."""
+class TableSource(Protocol):
+    async def owned_table(self, artifact_id: str, user_id: str) -> dict[str, Any]: ...
 
-    def __init__(self, stores: Stores, charts: ChartSource) -> None:
+
+class StoresReader:
+    """A RenderReader over the harness stores, the chart service, the table store and the payload store.
+
+    Without a table store no table is found; without a payload store a
+    table prints the rows stored with it.
+    """
+
+    def __init__(
+        self, stores: Stores, charts: ChartSource, tables: TableSource | None = None,
+        payloads: PayloadStore | None = None,
+    ) -> None:
         self._stores = stores
         self._charts = charts
+        self._tables = tables
+        self._payloads = payloads
 
     async def results(self, user_id: str, run_ids: Sequence[str]) -> dict[str, Result]:
         return await self._stores.results.for_runs(user_id, list(run_ids)) if run_ids else {}
@@ -141,47 +201,30 @@ class StoresReader:
     async def charts(self, user_id: str, chart_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         return await self._charts.get_owned_charts(list(chart_ids), user_id) if chart_ids else {}
 
+    async def tables(self, user_id: str, table_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        if self._tables is None:
+            return found
+        for table_id in dict.fromkeys(table_ids):
+            try:
+                found[table_id] = await self._tables.owned_table(table_id, user_id)
+            except KeyError:
+                # Missing and another user's alike.
+                continue
+        return found
 
-# Number formatting
-
-
-def _unit_key(unit: str) -> str:
-    return unit.strip().lower().replace("µ", "u").replace("μ", "u").replace("³", "3").replace(" ", "")
-
-
-def _plain_number(value: float) -> str:
-    """A float with no pollutant behind it.
-
-    From a million up, the whole number with thousands grouped, so no
-    integer digit is lost (1234567.0 is "1,234,567"). Below that, whole
-    numbers print without decimals; from 1, two decimals; from 0.001 to 1,
-    three significant figures; trailing zeros dropped. Below 0.001, three
-    significant figures in scientific form.
-    """
-    if value == 0:
-        return "0"
-    size = abs(value)
-    if size >= 1e6:
-        return f"{value:,.0f}"
-    if size < 1e-3:
-        return f"{value:.3g}"
-    if value.is_integer():
-        return str(int(value))
-    places = 2 if size >= 1 else 2 - math.floor(math.log10(size))
-    return f"{value:.{places}f}".rstrip("0").rstrip(".")
-
-
-def format_value(value: float | int | str, pollutant: str | None) -> str:
-    """A finding's value as printed: truncated to the pollutant's reporting decimals when there is one."""
-    if isinstance(value, str) or isinstance(value, bool):
-        return str(value)
-    if pollutant is not None:
-        decimals = load_standards()[pollutant].decimals
-        # "+ 0.0" turns a negative zero, which a tiny negative truncates to, into zero.
-        return f"{truncate_to_reporting_precision(pollutant, float(value)) + 0.0:.{decimals}f}"
-    if isinstance(value, int):
-        return str(value)
-    return _plain_number(value)
+    async def table_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        if self._payloads is None:
+            return None
+        record = await self.handle(user_id, handle_id)
+        if record is None or record.kind != "table" or record.origin != "derived":
+            return None
+        try:
+            data = await self._payloads.open(record)
+        except (HandleError, OSError, TypeError, ValueError) as exc:
+            logger.warning("document_table_unreadable", extra={"_handle": handle_id, "_error": type(exc).__name__})
+            return None
+        return data if isinstance(data, pd.DataFrame) else None
 
 
 def pollutant_named(record: HandleRecord) -> str | None:
@@ -227,7 +270,7 @@ async def finding_pollutant(reader: RenderReader, user_id: str, finding: Finding
                 return None
             pollutant = named.pop()
             unit = load_standards()[pollutant].unit
-            return pollutant if _unit_key(finding.unit) == _unit_key(unit) else None
+            return pollutant if unit_key(finding.unit) == unit_key(unit) else None
         generation = [p for r in records for p in r.parents if p not in seen]
         seen.update(generation)
     return None
@@ -236,32 +279,113 @@ async def finding_pollutant(reader: RenderReader, user_id: str, finding: Finding
 # What the body refers to, resolved before building
 
 
+@dataclass(frozen=True)
+class _Panel:
+    artifact_id: str
+    # None when the chart or table was not found.
+    payload: Mapping[str, Any] | None
+    kind: str | None
+    png: bytes | None
+
+
+@dataclass(frozen=True)
+class _Figure:
+    panels: tuple[_Panel, ...]
+    lineage: str
+
+
+@dataclass(frozen=True)
+class _Table:
+    table_id: str
+    title: str | None
+    # None when the table was not found.
+    report: ReportTable | None
+    lineage: str = ""
+    notice: str | None = None
+
+
 @dataclass
 class _Resolved:
     # (run_id, name) -> printed value and unit, or None when the finding is missing.
     findings: dict[tuple[str, str], str | None] = field(default_factory=dict)
     # A finding name shared by several findings of the same result.
     ambiguous: set[tuple[str, str]] = field(default_factory=set)
-    charts: dict[str, dict[str, Any]] = field(default_factory=dict)
-    pngs: dict[str, bytes] = field(default_factory=dict)
+    # Every figure and every table of the bodies, in document order.
+    figures: list[_Figure] = field(default_factory=list)
+    tables: list[_Table] = field(default_factory=list)
 
 
 def _bodies(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> list[SectionBody]:
     return [revisions[s.id].body for s in sections if s.id in revisions]
 
 
+class _Lineage:
+    """Handle records and results read once each, for the pollutants, areas and disclosures captions and values need."""
+
+    def __init__(self, reader: RenderReader, user_id: str) -> None:
+        self.reader = reader
+        self.user_id = user_id
+        self.records: dict[str, HandleRecord | None] = {}
+        self.results: dict[str, Result | None] = {}
+
+    async def record(self, handle_id: str) -> HandleRecord | None:
+        if handle_id not in self.records:
+            self.records[handle_id] = await self.reader.handle(self.user_id, handle_id)
+        return self.records[handle_id]
+
+    async def load_results(self, run_ids: Iterable[str]) -> None:
+        wanted = [r for r in dict.fromkeys(run_ids) if r not in self.results]
+        if not wanted:
+            return
+        found = await self.reader.results(self.user_id, wanted)
+        for run_id in wanted:
+            self.results[run_id] = found.get(run_id)
+
+    async def area(self, handle_ids: Sequence[str]) -> str | None:
+        """The area name the nearest generation of the handles' lineage records, when it names exactly one."""
+        generation = list(dict.fromkeys(handle_ids))
+        seen = set(generation)
+        while generation and len(seen) <= _MAX_LINEAGE:
+            records = [r for r in [await self.record(h) for h in generation] if r is not None]
+            names = {
+                name for name in (
+                    r.descriptor.region.get("name") if isinstance(r.descriptor.region, dict) else None for r in records
+                ) if isinstance(name, str) and name
+            }
+            if names:
+                return names.pop() if len(names) == 1 else None
+            generation = [p for r in records for p in r.parents if p not in seen]
+            seen.update(generation)
+        return None
+
+    async def preliminary(self, payloads: Sequence[Mapping[str, Any]]) -> bool:
+        """Whether a run that drew the payloads disclosed preliminary data."""
+        run_ids = [str(r) for p in payloads if isinstance(r := (p.get("metadata") or {}).get("run_id"), str)]
+        await self.load_results(run_ids)
+        return any(
+            marker in disclosure.lower()
+            for run_id in run_ids if (result := self.results.get(run_id)) is not None
+            for disclosure in result.disclosures
+            for marker in _PRELIMINARY_MARKERS
+        )
+
+    async def caption(self, payloads: Sequence[Mapping[str, Any]]) -> str:
+        handles = [h for p in payloads for h in source_handles(p)]
+        return lineage(payloads, area=await self.area(handles), preliminary=await self.preliminary(payloads))
+
+
 async def _resolve(
     bodies: Sequence[SectionBody], *, user_id: str, reader: RenderReader,
 ) -> _Resolved:
     resolved = _Resolved()
+    known = _Lineage(reader, user_id)
     refs = list(dict.fromkeys(
         (node.attrs.run_id, node.attrs.name)
         for body in bodies for _, node in inline_nodes(body) if isinstance(node, FindingRef)
     ))
-    results = await reader.results(user_id, list(dict.fromkeys(run_id for run_id, _ in refs)))
-    handles: dict[str, HandleRecord | None] = {}
+    await known.load_results(run_id for run_id, _ in refs)
     for run_id, name in refs:
-        result = results.get(run_id)
+        result = known.results.get(run_id)
         matches = [f for f in result.findings if f.name == name] if result is not None else []
         if len(matches) != 1:
             resolved.findings[(run_id, name)] = None
@@ -269,20 +393,113 @@ async def _resolve(
                 resolved.ambiguous.add((run_id, name))
             continue
         finding = matches[0]
-        text = format_value(finding.value, await finding_pollutant(reader, user_id, finding, handles))
+        text = format_value(finding.value, await finding_pollutant(reader, user_id, finding, known.records))
         resolved.findings[(run_id, name)] = f"{text} {finding.unit}" if finding.unit else text
 
-    chart_ids = list(dict.fromkeys(c for body in bodies for ref in figure_refs(body) for c in ref.attrs.charts))
-    resolved.charts = await reader.charts(user_id, chart_ids)
-    for chart_id, payload in resolved.charts.items():
-        try:
-            png = await figure_png(payload)
-        except Exception as exc:
-            logger.warning("document_figure_failed", extra={"_chart_id": chart_id, "_error": type(exc).__name__})
-            png = None
-        if png is not None:
-            resolved.pngs[chart_id] = png
+    figures = [ref for body in bodies for ref in figure_refs(body)]
+    shown = [ref for body in bodies for ref in table_refs(body)]
+    figure_ids = list(dict.fromkeys(c for ref in figures for c in ref.attrs.charts))
+    charts = await reader.charts(user_id, [i for i in figure_ids if not is_table_id(i)])
+    table_ids = [i for i in figure_ids if is_table_id(i)] + [ref.attrs.table for ref in shown]
+    tables = await reader.tables(user_id, list(dict.fromkeys(table_ids))) if table_ids else {}
+    drawn: dict[tuple[str, float, Any], bytes | None] = {}
+    for ref in figures:
+        resolved.figures.append(await _figure(ref, charts, tables, drawn, known))
+    for table_ref in shown:
+        resolved.tables.append(await _table(table_ref, tables, known))
     return resolved
+
+
+async def _figure(
+    ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]],
+    drawn: dict[tuple[str, float, Any], bytes | None], known: _Lineage,
+) -> _Figure:
+    """A figure's panels, each drawn at its panel width, maps of one kind framed alike."""
+    found = [(c, (tables if is_table_id(c) else charts).get(c)) for c in ref.attrs.charts]
+    payloads = [p for _, p in found if p is not None]
+    kinds = {figure_kind(p) for p in payloads}
+    width = panel_width_in(len(ref.attrs.charts))
+    extent = None
+    if len(payloads) > 1 and len(kinds) == 1 and kinds <= _MAP_KINDS:
+        extent = shared_extent(payloads)
+    panels: list[_Panel] = []
+    for chart_id, payload in found:
+        kind = figure_kind(payload) if payload is not None else None
+        png: bytes | None = None
+        if payload is not None and kind is not None:
+            key = (chart_id, width, extent)
+            if key not in drawn:
+                try:
+                    drawn[key] = await print_png(payload, width_in=width, extent=extent)
+                except Exception as exc:
+                    logger.warning("document_figure_failed", extra={"_chart_id": chart_id, "_error": type(exc).__name__})
+                    drawn[key] = None
+            png = drawn[key]
+        panels.append(_Panel(chart_id, payload, kind, png))
+    return _Figure(tuple(panels), await known.caption(payloads) if payloads else "")
+
+
+def _plain_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    """The frame's rows as plain Python values: numbers, strings and None, a time as its date when every time
+    in its column is midnight and as date, hour and minute otherwise. ValueError when the frame cannot be
+    written so, as with repeated column names."""
+    if frame.columns.duplicated().any():
+        raise ValueError("repeated column names")
+    frame = frame.copy()
+    for column in frame.columns:
+        times = frame[column]
+        if pd.api.types.is_datetime64_any_dtype(times):
+            whole_days = bool((times.dropna() == times.dropna().dt.normalize()).all())
+            frame[column] = times.dt.strftime("%Y-%m-%d" if whole_days else "%Y-%m-%d %H:%M").where(times.notna(), None)
+    rows: list[dict[str, Any]] = json.loads(frame.to_json(orient="records", date_format="iso"))
+    return rows
+
+
+async def _table(ref: TableRef, tables: Mapping[str, Mapping[str, Any]], known: _Lineage) -> _Table:
+    """A table in full from its source handle when that is stored, else the rows stored with it."""
+    table_id = ref.attrs.table
+    payload = tables.get(table_id)
+    if payload is None:
+        return _Table(table_id, None, None)
+    metadata: Mapping[str, Any] = payload.get("metadata") or {}
+    found_colouring = metadata.get("colouring")
+    colouring: Mapping[str, Any] = found_colouring if isinstance(found_colouring, Mapping) else {}
+    handles = source_handles(payload)
+    record = await known.record(handles[0]) if len(handles) == 1 else None
+    pollutant = pollutant_named(record) if record is not None else None
+    if pollutant is None and isinstance(colouring.get("pollutant"), str) and colouring["pollutant"] in load_standards():
+        pollutant = colouring["pollutant"]
+    unit = next((u for u in (metadata.get("unit"), colouring.get("unit")) if isinstance(u, str) and u), None)
+
+    # A map table's rows are its own colouring of the source, so it prints as stored.
+    frame = None
+    if record is not None and not is_map_table(metadata):
+        frame = await known.reader.table_frame(known.user_id, record.id)
+    notice: str | None = None
+    rows: list[Mapping[str, Any]] = []
+    if frame is not None:
+        try:
+            rows = list(_plain_rows(frame.head(MAX_REPORT_ROWS)))
+        except (ValueError, TypeError, OverflowError) as exc:
+            logger.warning("document_table_unwritable", extra={"_table_id": table_id, "_error": type(exc).__name__})
+            frame = None
+    if frame is not None:
+        columns = [str(c) for c in frame.columns]
+        total = len(frame)
+    else:
+        columns = [str(c) for c in payload.get("columns") or []]
+        rows = [r for r in payload.get("rows") or [] if isinstance(r, Mapping)]
+        stored_total = metadata.get("row_count")
+        total = stored_total if isinstance(stored_total, int) and stored_total > len(rows) else len(rows)
+        if total > len(rows) and len(rows) < MAX_REPORT_ROWS:
+            notice = STORED_COPY_NOTICE.format(shown=len(rows), total=total)
+    report = report_table(columns, rows, pollutant=pollutant, unit=unit)
+    if total > report.total_rows:
+        report = dataclasses.replace(report, total_rows=total, truncated=True)
+    title = payload.get("title")
+    return _Table(
+        table_id, str(title) if title else None, report, await known.caption([payload]), notice or report.notice,
+    )
 
 
 # Building the Word file
@@ -402,6 +619,7 @@ class _Builder:
         self.resolved = resolved
         self.numbers = numbers
         self.figures = 0
+        self.tables = 0
         self.width = _text_width(doc)
         self.height = int(_text_height(doc) * _PICTURE_HEIGHT_SHARE)
         self.normal = _style(doc, "Normal")
@@ -442,7 +660,7 @@ class _Builder:
             elif isinstance(block, FigureRef):
                 self.figure(block)
             elif isinstance(block, TableRef):
-                _notice(self.doc, TABLE_PLACEHOLDER)
+                self.table(block)
             elif isinstance(block, ExternalFigure):
                 _notice(self.doc, EXTERNAL_FIGURE_PLACEHOLDER)
             elif isinstance(block, GapNode):
@@ -476,28 +694,101 @@ class _Builder:
             return None
 
     def figure(self, block: FigureRef) -> None:
+        figure = self.resolved.figures[self.figures]
         self.figures += 1
         titles: list[str] = []
-        for chart_id in block.attrs.charts:
-            payload = self.resolved.charts.get(chart_id)
-            if payload is None:
-                _notice(self.doc, f"Figure not available: chart {chart_id} was not found.")
-                continue
-            chart_type = str(payload.get("type") or "unknown")
-            titles.append(str(payload.get("title") or f"{chart_type} chart"))
-            png = self.resolved.pngs.get(chart_id)
-            if png is None:
-                _notice(self.doc, f"Figure not drawn: a {chart_type} chart cannot be drawn for export yet.")
-                continue
-            if not self.picture(png):
-                _notice(self.doc, f"Figure not drawn: the {chart_type} chart's image could not be read.")
+        many = len(figure.panels) > 1
+        for index, panel in enumerate(figure.panels):
+            if panel.payload is not None:
+                title = str(panel.payload.get("title") or f"{panel.kind or 'chart'}")
+                titles.append(f"({_letter(index)}) {title}" if many else title)
+        if many:
+            self.panels(figure)
+        else:
+            for panel in figure.panels:
+                problem = _undrawn(panel)
+                if problem is not None:
+                    _notice(self.doc, problem)
+                elif panel.png is not None and not self.picture(panel.png):
+                    _notice(self.doc, f"Figure not drawn: the image of {panel.artifact_id} could not be read.")
         caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
         _run(caption, "Figure ")
         add_field(caption, SEQ_INSTRUCTION, str(self.figures))
-        tail = [_with_period("; ".join(titles))] if titles else []
-        if block.attrs.caption:
-            tail.append(_with_period(block.attrs.caption))
-        _run(caption, ". " + " ".join(tail) if tail else ".")
+        _run(caption, _caption_tail(["; ".join(titles)] if titles else [], figure.lineage, block.attrs.caption))
+
+    def panels(self, figure: _Figure) -> None:
+        """The panels two across in a borderless table, each labelled (a), (b), ... above its picture."""
+        count = len(figure.panels)
+        rows = -(-count // _PANELS_ACROSS)
+        table = self.doc.add_table(rows=rows, cols=_PANELS_ACROSS)
+        _borderless(table)
+        table.autofit = False
+        column = Emu(self.width // _PANELS_ACROSS)
+        for cells in (row.cells for row in table.rows):
+            for cell in cells:
+                cell.width = column
+        for row in table.rows:
+            _row_property(row, "w:cantSplit")
+        for index, panel in enumerate(figure.panels):
+            cell = table.cell(index // _PANELS_ACROSS, index % _PANELS_ACROSS)
+            label = cell.paragraphs[0]
+            label.paragraph_format.keep_with_next = True
+            _run(label, f"({_letter(index)})").bold = True
+            problem = _undrawn(panel)
+            picture = cell.add_paragraph()
+            if problem is not None:
+                _run(picture, problem).italic = True
+                continue
+            assert panel.png is not None
+            try:
+                shape = picture.add_run().add_picture(io.BytesIO(panel.png), width=Emu(int(column) - int(Inches(0.1))))
+            except Exception as exc:
+                logger.warning("document_picture_failed", extra={"_error": type(exc).__name__})
+                _run(picture, f"Figure not drawn: the image of {panel.artifact_id} could not be read.").italic = True
+                continue
+            _fit_height(shape, self.height)
+        # The caption stays on the page of the panels' last row.
+        for cell in table.rows[-1].cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.keep_with_next = True
+
+    def table(self, block: TableRef) -> None:
+        shown = self.resolved.tables[self.tables]
+        self.tables += 1
+        caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
+        caption.paragraph_format.keep_with_next = True
+        _run(caption, "Table ")
+        add_field(caption, TABLE_SEQ_INSTRUCTION, str(self.tables))
+        titles = [shown.title] if shown.title else []
+        _run(caption, _caption_tail(titles, shown.lineage, block.attrs.caption))
+        if shown.report is None:
+            _notice(self.doc, f"Table not available: table {shown.table_id} was not found.")
+            return
+        if not shown.report.rows:
+            _notice(self.doc, "The table has no rows.")
+        else:
+            self.report(shown.report)
+        if shown.notice:
+            _notice(self.doc, shown.notice)
+
+    def report(self, report: ReportTable) -> None:
+        """A report table: header and units rows repeated on each page, exceedances bold and shaded."""
+        table = self.doc.add_table(rows=0, cols=len(report.headers))
+        grid = _style(self.doc, "Table Grid")
+        if grid is not None:
+            table.style = grid
+        heads = [tuple(report.headers)] + ([tuple(report.units)] if report.units is not None else [])
+        for depth, texts in enumerate(heads):
+            row = table.add_row()
+            _row_property(row, "w:cantSplit")
+            _row_property(row, "w:tblHeader")
+            for cell, text in zip(_cells(row, table), texts, strict=True):
+                _shade(cell, _HEADER_FILL)
+                run = _run(cell.paragraphs[0], text)
+                run.font.size = _TABLE_FONT
+                run.bold = True if depth == 0 else None
+                run.italic = True if depth > 0 else None
+        _append_rows(table, report.rows)
 
     def picture(self, png: bytes) -> bool:
         """``png`` at the text width, or shorter to fit the page's height, keeping its shape; False when unreadable."""
@@ -509,9 +800,7 @@ class _Builder:
             logger.warning("document_picture_failed", extra={"_error": type(exc).__name__})
             paragraph._p.getparent().remove(paragraph._p)
             return False
-        if shape.height > self.height:
-            shape.width = Emu(int(shape.width * self.height / shape.height))
-            shape.height = Emu(self.height)
+        _fit_height(shape, self.height)
         return True
 
     def gap(self, block: GapNode) -> None:
@@ -522,6 +811,105 @@ class _Builder:
         reason = _run(paragraph, _with_period(block.attrs.reason))
         reason.italic = True
         _box(paragraph, _GAP_FILL)
+
+
+def _cell_text_xml(text: str) -> str:
+    """A cell's text as w:t runs, each line break a w:br and each tab a w:tab."""
+    lines = []
+    for line in clean_text(text).split("\n"):
+        parts = [f'<w:t xml:space="preserve">{escape(part)}</w:t>' if part else "" for part in line.split("\t")]
+        lines.append("<w:tab/>".join(parts))
+    return "<w:br/>".join(lines)
+
+
+def _append_rows(table: DocxTable, rows: Sequence[Sequence[ReportCell]]) -> None:
+    """The body rows of a report table, written as XML in one parse: python-docx's per-element calls take
+    seconds for a table of thousands of rows. Each row is kept whole on a page, as the header rows are."""
+    widths = [str(col.w.twips) if col.w is not None else "0" for col in table._tbl.tblGrid.gridCol_lst]
+    size = str(int(_TABLE_FONT.pt * 2))
+    xml: list[str] = [f"<w:tbl {nsdecls('w')}>"]
+    for values in rows:
+        xml.append('<w:tr><w:trPr><w:cantSplit w:val="true"/></w:trPr>')
+        for width, value in zip(widths, values, strict=True):
+            shade = f'<w:shd w:val="clear" w:color="auto" w:fill="{_EXCEEDANCE_FILL}"/>' if value.emphasis else ""
+            align = '<w:pPr><w:jc w:val="right"/></w:pPr>' if value.numeric else ""
+            bold = "<w:b/>" if value.emphasis else ""
+            xml.append(
+                f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{shade}</w:tcPr>'
+                f'<w:p>{align}<w:r><w:rPr>{bold}<w:sz w:val="{size}"/></w:rPr>{_cell_text_xml(value.text)}</w:r></w:p></w:tc>'
+            )
+        xml.append("</w:tr>")
+    xml.append("</w:tbl>")
+    for row in list(parse_xml("".join(xml))):
+        table._tbl.append(row)
+
+
+def _cells(row: Any, table: DocxTable) -> list[_Cell]:
+    """A row's cells read from the row alone; ``row.cells`` walks the whole table, which is slow row by row."""
+    return [_Cell(tc, table) for tc in row._tr.tc_lst]
+
+
+def _fit_height(shape: Any, height: int) -> None:
+    """Shrink a picture taller than ``height`` to it, keeping its shape."""
+    if shape.height > height:
+        shape.width = Emu(int(shape.width * height / shape.height))
+        shape.height = Emu(height)
+
+
+def _letter(index: int) -> str:
+    """A panel's label: a to z, then aa, ab and on."""
+    letters = string.ascii_lowercase
+    return letters[index] if index < len(letters) else letters[index // len(letters) - 1] + letters[index % len(letters)]
+
+
+def _undrawn(panel: _Panel) -> str | None:
+    """Why a panel has no picture, or None when it has one."""
+    if panel.payload is None:
+        return f"Figure not available: {panel.artifact_id} was not found."
+    if panel.kind is None:
+        what = "a table that is not a map" if is_table_id(panel.artifact_id) else f"a {panel.payload.get('type') or 'unknown'} chart"
+        return f"Figure not drawn: {what} cannot be drawn for export."
+    if panel.png is None:
+        return f"Figure not drawn: the {panel.kind} chart could not be drawn."
+    return None
+
+
+def _caption_tail(titles: Sequence[str], lineage_text: str, sentence: str | None) -> str:
+    """What follows a caption's number: ". " then its titles, lineage and the writer's sentence, each ending a sentence."""
+    parts = [_with_period(t) for t in titles if t.strip()]
+    if lineage_text:
+        parts.append(lineage_text)
+    if sentence:
+        parts.append(_with_period(sentence))
+    return ". " + " ".join(parts) if parts else "."
+
+
+def _row_property(row: Any, tag: str) -> None:
+    """Set a row property such as w:cantSplit or w:tblHeader, in the schema's order."""
+    trpr: Any = row._tr.get_or_add_trPr()
+    if trpr.find(qn(tag)) is None:
+        order = ("w:cantSplit", "w:trHeight", "w:tblHeader", "w:tblCellSpacing", "w:jc", "w:hidden")
+        later = order[order.index(tag) + 1:]
+        trpr.insert_element_before(_element(tag, val="true"), *later)
+
+
+def _shade(cell: Any, fill: str) -> None:
+    tcpr: Any = cell._tc.get_or_add_tcPr()
+    tcpr.insert_element_before(
+        _element("w:shd", val="clear", color="auto", fill=fill),
+        "w:noWrap", "w:tcMar", "w:textDirection", "w:tcFitText", "w:vAlign", "w:hideMark",
+    )
+
+
+def _borderless(table: DocxTable) -> None:
+    """No borders on the table or its cells, whatever the template's default table style draws."""
+    tblpr: Any = table._tbl.tblPr
+    borders = _element("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(_element(f"w:{side}", val="nil"))
+    tblpr.insert_element_before(
+        borders, "w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook", "w:tblCaption", "w:tblDescription",
+    )
 
 
 def _open(template_path: str | Path | None) -> DocxDocument:
@@ -543,6 +931,8 @@ def _front_matter(doc: DocxDocument, title: str) -> None:
     add_field(doc.add_paragraph(), TOC_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
     _paragraph(doc, FIGURES_TITLE, heading)
     add_field(doc.add_paragraph(), FIGURES_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
+    _paragraph(doc, TABLES_TITLE, heading)
+    add_field(doc.add_paragraph(), TABLES_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
     doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
     _update_fields_on_open(doc)
 
@@ -588,10 +978,11 @@ async def render_docx(
 __all__ = [
     "EXTERNAL_FIGURE_PLACEHOLDER",
     "NOT_WRITTEN",
-    "TABLE_PLACEHOLDER",
+    "STORED_COPY_NOTICE",
     "ChartSource",
     "RenderReader",
     "StoresReader",
+    "TableSource",
     "add_field",
     "clean_text",
     "finding_pollutant",

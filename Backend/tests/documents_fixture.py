@@ -276,9 +276,12 @@ async def check_export(
 
     test.assertEqual(len(doc.inline_shapes), 2)
     captions = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
+    # Each caption: the chart's title, its lineage, then the writer's sentence.
     test.assertEqual(captions, [
-        "Figure 1. Ozone concentration over the area. One line per monitor.",
-        "Figure 2. PM2.5 concentration over the area.",
+        "Figure 1. Ozone concentration over the area. Ozone concentration at 5 monitors, New Jersey, "
+        "November 25, 2026. Source: AirNow (preliminary). One line per monitor.",
+        "Figure 2. PM2.5 concentration over the area. PM2.5 concentration at 9 monitors, New Jersey, "
+        "November 25, 2026. Source: AirNow (preliminary).",
     ])
     test.assertIn("described further in Section 1.", text)
     test.assertIn(f"Missing: {GAP_MISSING}. {GAP_REASON}", texts)

@@ -28,7 +28,7 @@ from tta_backend.harness.writing.draft import (
     TableBlock,
     TextPart,
 )
-from tta_backend.harness.writing.port import SectionBusy
+from tta_backend.harness.writing.port import DeskArtifact, SectionBusy
 
 WRITER = "run-writer"
 
@@ -194,6 +194,19 @@ class DeskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((stored.status, stored.version), ("gap", 1))
         [revision] = await self.store.revisions(USER, self.section.id)
         self.assertEqual((revision.author_kind, revision.run_ids), ("system", (self.run,)))
+
+    async def test_describe_tells_figures_from_tables_and_leaves_out_unknown_ids(self):
+        map_table, plain = "tbl_aaaaaaaaaaaa", "tbl_bbbbbbbbbbbb"
+        self.reader.own_chart(CHART, USER)
+        self.reader.own_table(map_table, USER, {"has_coordinates": True, "colouring": {"method": "aqi_category"}})
+        self.reader.own_table(plain, USER, {})
+        self.reader.own_table("tbl_cccccccccccc", OTHER)
+        found = await self.desk.describe([CHART, map_table, plain, "tbl_cccccccccccc", "chart-unknown"])
+        self.assertEqual(dict(found), {
+            CHART: DeskArtifact(CHART, "figure", "timeseries", CHART),
+            map_table: DeskArtifact(map_table, "figure", "monitor_map", map_table),
+            plain: DeskArtifact(plain, "table", "table", plain),
+        })
 
     async def test_titles_and_sections_belong_to_the_desks_user(self):
         other = ServiceDesk(OTHER, self.service, self.store)

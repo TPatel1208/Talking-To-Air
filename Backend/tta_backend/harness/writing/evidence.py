@@ -8,13 +8,14 @@ result holds no finding, chart or gap (a turn's lookups).
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from tta_backend.harness.results import Result
 from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.trace import TraceEntry
+from tta_backend.harness.writing.port import DeskArtifact
 
 DOCUMENT_STEP = "document.request"
 EVIDENCE_STATUSES = frozenset({"done", "incomplete", "insufficient_evidence", "failed"})
@@ -28,6 +29,7 @@ _MAX_LINES = 10
 _LINE_CHARS = 300
 _OUTLINE_INTERPRETATION_CHARS = 300
 _WRITER_INTERPRETATION_CHARS = 2000
+_TITLE_CHARS = 120
 
 
 @dataclass(frozen=True)
@@ -111,13 +113,22 @@ def outline_view(evidence: Evidence) -> dict[str, Any]:
     return view
 
 
-def writer_view(evidence: Evidence) -> dict[str, Any]:
-    """A run as the section writer reads it: each finding with what to cite it by and what it says."""
+def writer_view(evidence: Evidence, artifacts: Mapping[str, DeskArtifact]) -> dict[str, Any]:
+    """A run as the section writer reads it: each finding with what to cite it by and what it says, and
+    its figures and tables in the result's order. A chart or table the desk did not describe is left out."""
     view = _common(evidence, _WRITER_INTERPRETATION_CHARS)
     findings = evidence.result.findings[:_MAX_FINDINGS]
     if findings:
         view["findings"] = [
             {"cite": {"run_id": evidence.run_id, "name": f.name}, **_reading(f)} for f in findings
         ]
-    view["chart_ids"] = list(evidence.result.charts)
+    described = [artifacts[i] for i in dict.fromkeys(evidence.result.charts) if i in artifacts]
+    figures = [
+        {"id": a.id, "kind": a.kind, "title": _cut(a.title, _TITLE_CHARS)} for a in described if a.role == "figure"
+    ]
+    tables = [{"id": a.id, "title": _cut(a.title, _TITLE_CHARS)} for a in described if a.role == "table"]
+    if figures:
+        view["figures"] = figures
+    if tables:
+        view["tables"] = tables
     return view

@@ -53,7 +53,7 @@ from tta_backend.harness.writing.evidence import (
     is_document_entries,
 )
 from tta_backend.harness.writing.outline import OUTLINE_STEP, Outline, OutlineSection, propose_outline
-from tta_backend.harness.writing.port import DeskSection, DocumentDesk, SectionBusy
+from tta_backend.harness.writing.port import DeskArtifact, DeskSection, DocumentDesk, SectionBusy
 from tta_backend.harness.writing.recording import cut_text, fits
 from tta_backend.harness.writing.writer import draft_section, writer_prompt
 
@@ -362,9 +362,10 @@ async def _fill(
         return await gap(RESULTS_MISSING, NOT_FINISHED_REASON.format(reasons=_not_finished(run_ids, runs)))
     others = [other.title for number, other in enumerate(outline.sections, 1) if number != index]
     listed = ", ".join(run_ids)
+    artifacts = await _describe(desk, chosen, key, env.run_id)
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
-        prompt = writer_prompt(outline.title, others, section.title, section.guidance, chosen, failures)
+        prompt = writer_prompt(outline.title, others, section.title, section.guidance, chosen, failures, artifacts)
         draft = await draft_section(
             env, prompt, key=key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,
         )
@@ -378,6 +379,17 @@ async def _fill(
         failures = proposed.failures
         await _record_refusal(env, key, attempt, failures)
     return await gap(WRITER_TEXT, WRITER_REFUSED.format(runs=listed))
+
+
+async def _describe(desk: DocumentDesk, chosen: Sequence[Evidence], key: str, run_id: str) -> Mapping[str, DeskArtifact]:
+    """The chosen runs' charts and tables as the desk describes them; empty when the desk cannot."""
+    ids = list(dict.fromkeys(i for run in chosen for i in run.result.charts))
+    try:
+        return await desk.describe(ids)
+    except Exception as exc:
+        # The type name only: an exception's text can carry values or secrets.
+        logger.warning("the figures of section %s of run %s could not be described: %s", key, run_id, type(exc).__name__)
+        return {}
 
 
 async def _record_refusal(env: RunEnv, key: str, attempt: int, failures: Sequence[str]) -> None:

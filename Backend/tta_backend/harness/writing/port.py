@@ -7,9 +7,9 @@ user, like every other port a run is handed.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from tta_backend.harness.writing.draft import Draft
 
@@ -27,6 +27,18 @@ class Proposed:
 
     accepted: bool
     failures: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DeskArtifact:
+    """A chart or table as a writer is told of it."""
+
+    id: str
+    # A chart or a map table is a figure; any other table is a table.
+    role: Literal["figure", "table"]
+    # The chart type, "monitor_map" for a map table, or "table".
+    kind: str
+    title: str
 
 
 class SectionBusy(Exception):
@@ -68,4 +80,8 @@ class DocumentDesk(Protocol):
 
     async def title(self, document_id: str) -> str | None:
         """The document's title; None for a missing document or another user's."""
+        ...
+
+    async def describe(self, artifact_ids: Sequence[str]) -> Mapping[str, DeskArtifact]:
+        """Each id the user can read, as a figure or a table; others are left out."""
         ...

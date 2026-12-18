@@ -68,6 +68,7 @@ from tta_backend.services.connector_credential_service import (
 )
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
 from tta_backend.services.artifact_store import artifact_store
+from tta_backend.harness.handles.payloads import PayloadStore
 from tta_backend.documents.model import DOCUMENT_ID_PATTERN, DocumentNotFound, DocumentStore
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.harness.handles.model import is_derived_id
@@ -1635,9 +1636,9 @@ async def export_document_docx(document_id: str, request: Request) -> Response:
     except DocumentNotFound:
         raise HTTPException(status_code=404, detail="Document not found") from None
     with user_id_context(user_id):
-        data = await render_docx(
-            document, sections, revisions, user_id=user_id, reader=StoresReader(host.stores, host.chart_service),
-        )
+        payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
+        reader = StoresReader(host.stores, host.chart_service, artifact_store, payloads)
+        data = await render_docx(document, sections, revisions, user_id=user_id, reader=reader)
     filename = _safe_artifact_filename(document.title or document.id)
     return Response(
         content=data,

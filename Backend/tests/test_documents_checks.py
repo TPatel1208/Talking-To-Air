@@ -49,6 +49,8 @@ USER = "user-a"
 OTHER = "user-b"
 CHART = "chart-ozone"
 TABLE = "tbl_0123456789ab"
+# What render.monitor_map stores with a map table.
+MAP_METADATA = {"has_coordinates": True, "colouring": {"method": "aqi_category", "pollutant": "o3"}}
 EDITED = "Only a person can mark a paragraph as edited; this one is not in the section's current text."
 
 
@@ -89,6 +91,7 @@ class FakeReader:
         self._results: dict[tuple[str, str], Result] = {}
         self._charts: dict[str, str] = {}
         self._tables: dict[str, str] = {}
+        self._table_metadata: dict[str, dict] = {}
 
     def add(self, owner: str, res: Result) -> Result:
         self._results[(owner, res.trace_id)] = res
@@ -99,8 +102,10 @@ class FakeReader:
     def own_chart(self, chart_id: str, owner: str) -> None:
         self._charts[chart_id] = owner
 
-    def own_table(self, table_id: str, owner: str) -> None:
+    def own_table(self, table_id: str, owner: str, metadata: dict | None = None) -> None:
         self._tables[table_id] = owner
+        if metadata is not None:
+            self._table_metadata[table_id] = metadata
 
     def forget(self, artifact_id: str) -> None:
         self._charts.pop(artifact_id, None)
@@ -109,11 +114,14 @@ class FakeReader:
     async def results(self, user_id: str, run_ids: Sequence[str]) -> Mapping[str, Result]:
         return {r: self._results[(user_id, r)] for r in run_ids if (user_id, r) in self._results}
 
-    async def owned_charts(self, user_id: str, chart_ids: Sequence[str]) -> set[str]:
-        return {c for c in chart_ids if self._charts.get(c) == user_id}
+    async def charts(self, user_id: str, chart_ids: Sequence[str]) -> dict[str, dict]:
+        return {c: {"type": "timeseries", "title": c} for c in chart_ids if self._charts.get(c) == user_id}
 
-    async def owned_tables(self, user_id: str, table_ids: Sequence[str]) -> set[str]:
-        return {t for t in table_ids if self._tables.get(t) == user_id}
+    async def tables(self, user_id: str, table_ids: Sequence[str]) -> dict[str, dict]:
+        return {
+            t: {"title": t, "metadata": self._table_metadata.get(t, {})}
+            for t in table_ids if self._tables.get(t) == user_id
+        }
 
 
 def para(*nodes, edited: bool = False) -> Paragraph:
@@ -365,8 +373,23 @@ class FigureAndTableReferenceTests(ChecksBase):
             ["Chart chart-x was not made by this revision's runs.", "Chart chart-y was not made by this revision's runs."],
         )
 
-    async def test_a_table_id_in_a_figure_is_refused(self):
-        self.assert_one(await self.check(body(figure(TABLE))), "references", f"{TABLE} is a table; a figure refers to charts.")
+    async def test_a_plain_table_in_a_figure_is_refused(self):
+        self.assert_one(
+            await self.check(body(figure(TABLE))), "references",
+            f"{TABLE} is a table, not a map; a figure refers to charts and map tables.", "/content/0",
+        )
+
+    async def test_a_map_table_in_a_figure_passes_beside_a_chart(self):
+        self.reader.own_table(TABLE, USER, MAP_METADATA)
+        self.assertEqual(await self.check(body(figure(CHART, TABLE))), [])
+
+    async def test_a_map_table_the_user_cannot_read_is_refused(self):
+        self.reader.own_table(TABLE, OTHER, MAP_METADATA)
+        self.assert_one(await self.check(body(figure(TABLE))), "ownership", f"Table {TABLE} cannot be read.")
+
+    async def test_a_table_in_a_figure_not_made_by_the_runs_is_refused(self):
+        failures = await self.check(body(figure("tbl_ffffffffffff")))
+        self.assert_one(failures, "references", "Table tbl_ffffffffffff was not made by this revision's runs.")
 
     async def test_a_chart_the_user_cannot_read_is_refused_alike_missing_or_theirs(self):
         self.reader.own_chart(CHART, OTHER)
@@ -626,10 +649,10 @@ class StoreReferenceReaderTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(set(await reader.results(USER, [run, run_id()])), {run})
             self.assertEqual(await reader.results(OTHER, [run]), {})
-            self.assertEqual(set(await reader.owned_charts(USER, [CHART, "chart-b", "chart-c"])), {CHART})
-            self.assertEqual(
-                set(await reader.owned_tables(USER, [mine.id, theirs.id, "tbl_000000000000"])), {mine.id},
-            )
+            self.assertEqual(set(await reader.charts(USER, [CHART, "chart-b", "chart-c"])), {CHART})
+            tables = await reader.tables(USER, [mine.id, theirs.id, "tbl_000000000000"])
+            self.assertEqual(set(tables), {mine.id})
+            self.assertEqual(tables[mine.id]["title"], "Mine")
 
     async def test_it_reads_through_a_bare_result_store(self):
         results = InMemoryResultStore()

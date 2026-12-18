@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -47,7 +47,7 @@ def _number(value: Any) -> float:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else float("nan")
 
 
-def _colormap(payload: dict[str, Any]) -> Any:
+def _colormap(payload: Mapping[str, Any]) -> Any:
     lut = (payload.get("colormap") or {}).get("lut")
     if isinstance(lut, list) and lut and all(isinstance(c, list) and len(c) == 4 for c in lut):
         return ListedColormap(np.asarray(lut, dtype=float) / 255.0)
@@ -80,7 +80,7 @@ def _heatmap(payload: dict[str, Any]) -> bytes | None:
     return _png(fig)
 
 
-def _lines(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _lines(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     series = payload.get("series")
     if isinstance(series, list) and series and all(isinstance(line, dict) for line in series):
         return series
@@ -90,11 +90,15 @@ def _lines(payload: dict[str, Any]) -> list[dict[str, Any]]:
     }]
 
 
-def _timeseries(payload: dict[str, Any]) -> bytes | None:
+def draw_timeseries(payload: Mapping[str, Any], width: float, height: float, *, title: bool = True) -> Figure | None:
+    """The time series drawn on a ``width`` by ``height`` inch figure, or None when no line has times.
+
+    ``title`` False leaves the title off, for a figure whose caption carries it.
+    """
     lines = [line for line in _lines(payload) if line.get("times")]
     if not lines:
         return None
-    fig = _figure(10, 5)
+    fig = _figure(width, height)
     ax = fig.subplots()
     axes: dict[str, Any] = {}
     instants: set[pd.Timestamp] = set()
@@ -115,13 +119,19 @@ def _timeseries(payload: dict[str, Any]) -> bytes | None:
         # One instant gives the axis no span, and matplotlib then spreads it over years.
         (only,) = instants
         ax.set_xlim(only - pd.Timedelta(days=1), only + pd.Timedelta(days=1))
-    ax.set_title(str(payload.get("title") or "Time series"))
+    if title:
+        ax.set_title(str(payload.get("title") or "Time series"))
     ax.set_xlabel("Time (UTC)")
     ax.tick_params(axis="x", rotation=30)
     handles = [h for target in axes.values() for h in target.get_legend_handles_labels()[0]]
     if len(handles) > 1:
         ax.legend(handles=handles, loc="best", fontsize="small")
-    return _png(fig)
+    return fig
+
+
+def _timeseries(payload: dict[str, Any]) -> bytes | None:
+    fig = draw_timeseries(payload, 10, 5)
+    return None if fig is None else _png(fig)
 
 
 async def figure_png(payload: dict[str, Any]) -> bytes | None:
@@ -159,4 +169,4 @@ def csv_bytes(rows: Iterable[Iterable[Any]]) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
-__all__ = ["FIGURE_TYPES", "ROW_TYPES", "chart_rows", "csv_bytes", "figure_png"]
+__all__ = ["FIGURE_TYPES", "ROW_TYPES", "chart_rows", "csv_bytes", "draw_timeseries", "figure_png"]

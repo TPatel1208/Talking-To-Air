@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tta_backend.documents.checks import CheckFailure, ReferenceReader, check_revision
+from tta_backend.documents.artifacts import ArtifactInfo
+from tta_backend.documents.checks import CheckFailure, ReferenceReader, check_revision, describe_artifacts
 from tta_backend.documents.model import (
     AuthorKind,
     Document,
@@ -43,6 +44,10 @@ class DocumentService:
     def __init__(self, store: DocumentStore, reader: ReferenceReader) -> None:
         self._store = store
         self._reader = reader
+
+    async def describe_artifacts(self, user_id: str, artifact_ids: Sequence[str]) -> dict[str, ArtifactInfo]:
+        """Each of ``artifact_ids`` the user owns, as a figure or a table with its kind and title; others are left out."""
+        return await describe_artifacts(self._reader, user_id, artifact_ids)
 
     async def create_document(
         self, user_id: str, title: str, *, facts: dict[str, Any] | None = None,

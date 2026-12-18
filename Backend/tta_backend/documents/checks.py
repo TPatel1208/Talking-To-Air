@@ -3,7 +3,8 @@
 Checks only read: they return every failure found, never the first alone, and
 write nothing. A revision may refer only to findings and charts of the
 results it names in ``run_ids``, to tables those results produced, and to
-sections the document has. Model-written text may not type numbers other
+sections the document has. A figure names charts, or map tables, which it
+draws as maps; any other table is refused in a figure. Model-written text may not type numbers other
 than dates, years, times of day and the names in ``ALLOWED_NUMERIC_NAMES``,
 nor write counts from two up as words, nor repeat a finding's unit just
 after its reference, which prints the unit itself, nor leave a top-level
@@ -16,8 +17,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
+from tta_backend.documents.artifacts import ArtifactInfo, describe, is_map_table
 from tta_backend.documents.model import AuthorKind, Section
 from tta_backend.documents.nodes import (
     BulletList,
@@ -68,12 +70,12 @@ class ReferenceReader(Protocol):
         """The user's results for ``run_ids`` by run id; runs with none, or another user's, are absent."""
         ...
 
-    async def owned_charts(self, user_id: str, chart_ids: Sequence[str]) -> Collection[str]:
-        """The ids among ``chart_ids`` that are charts the user owns."""
+    async def charts(self, user_id: str, chart_ids: Sequence[str]) -> Mapping[str, Mapping[str, Any]]:
+        """The stored payloads of the charts among ``chart_ids`` the user owns, by id."""
         ...
 
-    async def owned_tables(self, user_id: str, table_ids: Sequence[str]) -> Collection[str]:
-        """The ids among ``table_ids`` that are tables the user owns."""
+    async def tables(self, user_id: str, table_ids: Sequence[str]) -> Mapping[str, Mapping[str, Any]]:
+        """Each table among ``table_ids`` the user owns, as ``{"title", "metadata"}``, by id."""
         ...
 
 
@@ -92,19 +94,29 @@ class StoreReferenceReader:
     async def results(self, user_id: str, run_ids: Sequence[str]) -> Mapping[str, Result]:
         return await self._results.for_runs(user_id, run_ids)
 
-    async def owned_charts(self, user_id: str, chart_ids: Sequence[str]) -> Collection[str]:
-        return set(await self._charts.get_owned_charts(list(chart_ids), user_id))
+    async def charts(self, user_id: str, chart_ids: Sequence[str]) -> Mapping[str, Mapping[str, Any]]:
+        return await self._charts.get_owned_charts(list(chart_ids), user_id) if chart_ids else {}
 
-    async def owned_tables(self, user_id: str, table_ids: Sequence[str]) -> Collection[str]:
-        owned: set[str] = set()
+    async def tables(self, user_id: str, table_ids: Sequence[str]) -> Mapping[str, Mapping[str, Any]]:
+        owned: dict[str, Mapping[str, Any]] = {}
         for table_id in dict.fromkeys(table_ids):
             try:
-                await self._artifacts.reference(table_id, user_id)
+                reference = await self._artifacts.reference(table_id, user_id)
             except KeyError:
                 # Missing and another user's alike.
                 continue
-            owned.add(table_id)
+            owned[table_id] = {"title": reference.title, "metadata": reference.metadata}
         return owned
+
+
+async def describe_artifacts(reader: ReferenceReader, user_id: str, artifact_ids: Sequence[str]) -> dict[str, ArtifactInfo]:
+    """Each of ``artifact_ids`` the user owns, as a figure or a table with its kind and title."""
+    ids = list(dict.fromkeys(artifact_ids))
+    table_ids = [i for i in ids if is_table_id(i)]
+    chart_ids = [i for i in ids if not is_table_id(i)]
+    charts = await reader.charts(user_id, chart_ids) if chart_ids else {}
+    tables = await reader.tables(user_id, table_ids) if table_ids else {}
+    return describe(ids, charts, tables)
 
 
 # Numbers.
@@ -298,14 +310,18 @@ async def check_revision(
 
     chart_paths: dict[str, str] = {}
     table_paths: dict[str, str] = {}
+    # Tables named in a figure, which must be map tables.
+    figure_tables: dict[str, str] = {}
     for i, block in enumerate(body.content):
         path = f"/content/{i}"
         if isinstance(block, FigureRef):
             for chart_id in block.attrs.charts:
-                if is_table_id(chart_id):
-                    failures.append(CheckFailure("references", f"{chart_id} is a table; a figure refers to charts.", path))
-                elif chart_id not in made_by:
-                    failures.append(CheckFailure("references", f"Chart {chart_id} was not made by this revision's runs.", path))
+                if chart_id not in made_by:
+                    noun = "Table" if is_table_id(chart_id) else "Chart"
+                    failures.append(CheckFailure("references", f"{noun} {chart_id} was not made by this revision's runs.", path))
+                elif is_table_id(chart_id):
+                    pick(chart_id, path)
+                    figure_tables.setdefault(chart_id, path)
                 else:
                     pick(chart_id, path)
                     chart_paths.setdefault(chart_id, path)
@@ -322,17 +338,24 @@ async def check_revision(
             failures.append(CheckFailure("references", "An external figure can only be added by a person.", path))
 
     if chart_paths:
-        owned = set(await reader.owned_charts(user_id, list(chart_paths)))
+        owned = set(await reader.charts(user_id, list(chart_paths)))
         failures.extend(
             CheckFailure("ownership", f"Chart {chart_id} cannot be read.", path)
             for chart_id, path in chart_paths.items() if chart_id not in owned
         )
-    if table_paths:
-        owned = set(await reader.owned_tables(user_id, list(table_paths)))
+    if table_paths or figure_tables:
+        tables = await reader.tables(user_id, list(dict.fromkeys([*table_paths, *figure_tables])))
         failures.extend(
             CheckFailure("ownership", f"Table {table_id} cannot be read.", path)
-            for table_id, path in table_paths.items() if table_id not in owned
+            for table_id, path in table_paths.items() if table_id not in tables
         )
+        for table_id, path in figure_tables.items():
+            if table_id not in tables:
+                failures.append(CheckFailure("ownership", f"Table {table_id} cannot be read.", path))
+            elif not is_map_table(tables[table_id].get("metadata")):
+                failures.append(CheckFailure(
+                    "references", f"{table_id} is a table, not a map; a figure refers to charts and map tables.", path,
+                ))
 
     for run_id, path in referenced.items():
         failure = _status_failure(run_id, results[run_id], section)

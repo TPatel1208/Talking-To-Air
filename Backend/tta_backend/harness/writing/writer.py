@@ -1,13 +1,13 @@
 """The section writer: one no-tool model call that drafts a section from its runs' results.
 
 The writer reads results, never data. It cites numbers only as finding
-parts, shows figures only by the chart ids it is given, and writes a gap
+parts, shows figures and tables only by the ids it is given, and writes a gap
 block for evidence the section needs and lacks. Its draft is a proposal; the
 host checks it and commits it or refuses it.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from tta_backend.harness.capabilities.failures import MODEL_ANSWER_INVALID, MODEL_FAILED
 from tta_backend.harness.models import Backoff, DEFAULT_BACKOFF
@@ -16,6 +16,7 @@ from tta_backend.harness.trace import FailureCategory, StepFailure
 from tta_backend.harness.workflows.agent import Prompt, ask_structured, value_json
 from tta_backend.harness.writing.draft import Draft
 from tta_backend.harness.writing.evidence import Evidence, writer_view
+from tta_backend.harness.writing.port import DeskArtifact
 from tta_backend.harness.writing.recording import usage_view
 
 WRITE_STEP = "document.write"
@@ -36,7 +37,10 @@ SYSTEM = (
     "- Keep each statement to the result it comes from, and keep the results' disclosures true: never contradict "
     "one, and never call an exceedance a violation.\n"
     "- Say only what the results say; do not add reasons, benefits or judgements of your own.\n"
-    "- Show figures only with figure blocks naming chart ids listed for the section's runs.\n"
+    "- Show figures only with figure blocks naming ids listed under a run's figures. Several figures of the "
+    "same kind, such as maps for different days, may go in one figure block as panels, at most 12.\n"
+    "- Show tables only with table blocks naming an id listed under a run's tables. Never put a table id in a "
+    "figure block or a figure id in a table block.\n"
     "- When the section needs evidence the results do not hold, write a gap block saying what is missing and why; "
     "never fill it with general prose.\n"
     "- Do not repeat the section's title; use heading blocks only for subheadings.\n"
@@ -60,7 +64,9 @@ def writer_prompt(
     guidance: str,
     runs: Sequence[Evidence],
     failures: Sequence[str] = (),
+    artifacts: Mapping[str, DeskArtifact] | None = None,
 ) -> Prompt:
+    described = artifacts or {}
     lines = [
         f"Document: {document_title}",
         f"Other sections: {'; '.join(other_titles) if other_titles else 'none'}",
@@ -69,7 +75,7 @@ def writer_prompt(
         "",
         "Results:",
     ]
-    lines.extend(value_json(writer_view(run)) for run in runs)
+    lines.extend(value_json(writer_view(run, described)) for run in runs)
     if failures:
         shown = "\n".join(f"- {' '.join(f.split())[:_FAILURE_CHARS]}" for f in failures[:_MAX_FAILURES])
         lines.extend(["", REFUSED.format(failures=shown)])

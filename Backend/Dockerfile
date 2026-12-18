@@ -52,6 +52,27 @@ FROM builder AS devtools
 RUN uv sync --locked
 
 
+# -- Natural Earth basemap --
+# The 1:10m layers the Word export draws under its maps (state lines, country
+# borders, coastlines, lakes), fetched once at build time from a pinned
+# release so every export draws the same lines and none needs the network.
+# The runtime reads them from TTA_NATURAL_EARTH_DIR and never downloads.
+FROM python:3.12-bookworm AS natural-earth
+
+ARG NATURAL_EARTH_TAG=v5.1.2
+RUN set -eu; \
+    base="https://raw.githubusercontent.com/nvkelso/natural-earth-vector/${NATURAL_EARTH_TAG}"; \
+    for layer in cultural/ne_10m_admin_1_states_provinces_lakes cultural/ne_10m_admin_0_boundary_lines_land \
+                 physical/ne_10m_coastline physical/ne_10m_lakes; do \
+        category="${layer%%/*}"; name="${layer#*/}"; \
+        mkdir -p "/opt/natural_earth/${category}"; \
+        for ext in shp shx dbf prj; do \
+            curl -fsSL --retry 3 -o "/opt/natural_earth/${category}/${name}.${ext}" \
+                "${base}/10m_${category}/${name}.${ext}"; \
+        done; \
+    done
+
+
 # â”€â”€ Stage 3: Runtime â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 FROM python:3.12-bookworm AS runtime
 
@@ -68,6 +89,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+
+COPY --from=natural-earth /opt/natural_earth /opt/natural_earth
+ENV TTA_NATURAL_EARTH_DIR=/opt/natural_earth
 
 COPY . .
 RUN rm -rf tests .pytest_cache
