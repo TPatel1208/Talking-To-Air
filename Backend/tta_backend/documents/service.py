@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from tta_backend.documents.artifacts import ArtifactInfo
-from tta_backend.documents.checks import CheckFailure, ReferenceReader, check_revision, describe_artifacts
+from tta_backend.documents.checks import (
+    MODEL_AUTHORS,
+    CheckFailure,
+    ReferenceReader,
+    check_revision,
+    describe_artifacts,
+    drop_repeated_units,
+)
 from tta_backend.documents.model import (
     AuthorKind,
     Document,
@@ -89,6 +96,8 @@ class DocumentService:
         current = None
         if section.current_revision is not None:
             current = (await self._store.get_revision(user_id, section.current_revision)).body
+        if author_kind in MODEL_AUTHORS:
+            body = await drop_repeated_units(body, user_id=user_id, run_ids=run_ids, reader=self._reader)
         failures = self._lock_failures(section, author_kind)
         if author_kind == "writer" and not (
             lease_run_id is not None and holds_lease(section, lease_run_id, datetime.datetime.now(datetime.UTC))

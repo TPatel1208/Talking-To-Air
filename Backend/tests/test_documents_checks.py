@@ -13,6 +13,7 @@ from tta_backend.documents.checks import (
     check_revision,
     ends_sentence,
     number_words,
+    drop_repeated_units,
     repeats_unit,
     typed_numbers,
 )
@@ -286,6 +287,25 @@ class RepeatedUnitTests(ChecksBase):
     async def test_a_person_may_repeat_it(self):
         self.assertEqual(await self.written("exceedance_days", " days.", author="user"), [])
 
+    async def repaired(self, after: str) -> list[str]:
+        revision = body(para(text("It saw "), finding(self.counts, "monitors_found"), text(after)), para(text("Done.")))
+        fixed = await drop_repeated_units(revision, user_id=USER, run_ids=[self.counts], reader=self.reader)
+        return [n.text if isinstance(n, Text) else n.attrs.name for n in fixed.content[0].content]
+
+    async def test_a_unit_typed_right_after_its_reference_is_taken_out(self):
+        self.assertEqual(await self.repaired(" monitors spread across the state."),
+                         ["It saw ", "monitors_found", " spread across the state."])
+        self.assertEqual(await self.repaired(" monitors, more than before."),
+                         ["It saw ", "monitors_found", ", more than before."])
+        self.assertEqual(await self.repaired(" monitors"), ["It saw ", "monitors_found"])
+
+    async def test_a_unit_further_on_or_a_person_s_paragraph_is_left(self):
+        self.assertEqual(await self.repaired(" PM2.5 monitors and more."),
+                         ["It saw ", "monitors_found", " PM2.5 monitors and more."])
+        theirs = body(para(text("It saw "), finding(self.counts, "monitors_found"), text(" monitors."), edited=True))
+        fixed = await drop_repeated_units(theirs, user_id=USER, run_ids=[self.counts], reader=self.reader)
+        self.assertEqual(fixed, theirs)
+
     def test_units_compare_loosely(self):
         self.assertTrue(repeats_unit("monitors", "monitor readings"))
         self.assertTrue(repeats_unit("ug/m3", "(μg/m³)"))
@@ -542,6 +562,7 @@ class TypedNumbersTests(unittest.TestCase):
             "On June 6, 7 and 8, the smoke thickened.",
             "On June 6, 7, and 8, 2023.",
             "On June 6 and 7, and June 6 through 8.",
+            "From June 6 to 8, 2023, smoke covered the state.",
             "Above the 24-hour standard of 35 µg/m³.",
             "A 35 ug/m3 standard, and a 9.0 µg/m3 annual standard.",
             "The NAAQS level of 0.070 ppm, or 70 ppb.",
@@ -586,6 +607,7 @@ class TypedNumbersTests(unittest.TestCase):
             "The 97th percentile.": ["97th"],
             "On June 6, 7 and 40.": ["7", "40"],
             "On June 6, 12 monitors exceeded it.": ["12"],
+            "From June 6 to 8 monitors failed.": ["8"],
             "On June 6 and 12 sites reported.": ["12"],
             "Jun 6, 10 ppb.": ["10"],
             "The PM2.5 level was 35 at the monitor.": ["35"],

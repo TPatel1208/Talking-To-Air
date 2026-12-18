@@ -25,12 +25,14 @@ from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import ArtifactInfo, describe, is_map_table
 from tta_backend.documents.model import AuthorKind, Section
 from tta_backend.documents.nodes import (
+    Block,
     BulletList,
     ExternalFigure,
     FigureRef,
     FindingRef,
     GapNode,
     Heading,
+    Inline,
     OrderedList,
     Paragraph,
     SectionBody,
@@ -142,11 +144,11 @@ _ALLOWED_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?" + _END,
         re.ASCII,
     ),
-    # June 1, June 1-3, June 1, 2024, and lists such as June 6, 7 and 8 that end a clause, so a
+    # June 1, June 1-3, June 6 to 8, June 1, 2024, and lists such as June 6, 7 and 8 that end a clause, so a
     # count just after a date, as in "June 6, 12 monitors", is not read as part of it.
     re.compile(
         r"\b" + _MONTH + r"\s+" + _DAY + r"(?:" + _DASH + _DAY + r")?"
-        + r"(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s+through\s+)" + _DAY + r"(?![0-9])"
+        + r"(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s+through\s+|\s+to\s+)" + _DAY + r"(?![0-9])"
         + r"(?:(?:,\s*(?:and\s+)?|\s+and\s+)" + _DAY + r"(?![0-9]))*"
         + r"(?=(?:,?\s+" + _YEAR + r")?\s*(?:[,.;:!?)]|$)))?"
         + r"(?:,?\s+" + _YEAR + r")?" + _END
@@ -287,6 +289,80 @@ def repeats_unit(unit: str, following: str) -> bool:
     """Whether ``following``, the text just after a reference, types its ``unit`` again in its first words."""
     wanted = _unit_key(unit)
     return bool(wanted) and any(_unit_key(word) == wanted for word in following.split()[:_UNIT_WINDOW])
+
+
+def _without_unit(unit: str, following: str) -> str | None:
+    """``following`` with ``unit`` taken off its first words, or None when it does not start with it."""
+    wanted = [_unit_key(word) for word in unit.split()]
+    if not wanted:
+        return None
+    typed = re.match(r"(\s*)(" + r"\s+".join([r"\S+"] * len(wanted)) + r")", following)
+    if typed is None or [_unit_key(word) for word in typed.group(2).split()] != wanted:
+        return None
+    # Punctuation the last word carries stays, as in "monitors, more".
+    words = typed.group(2)
+    trailing = words[len(words.rstrip(",.;:!?)")):]
+    rest = trailing + following[typed.end():]
+    if not rest.strip():
+        return ""
+    return rest if trailing else typed.group(1) + rest.lstrip()
+
+
+async def drop_repeated_units(
+    body: SectionBody, *, user_id: str, run_ids: Sequence[str], reader: ReferenceReader,
+) -> SectionBody:
+    """A model's ``body`` with a unit typed again just after a finding reference taken out, as in
+    "{monitors} monitors spread across", where the reference already prints its unit. A person's edited
+    paragraphs are left as they are."""
+    declared = list(dict.fromkeys(run_ids))
+    results = await reader.results(user_id, declared) if declared else {}
+    units: dict[tuple[str, str], str] = {}
+    seen: set[tuple[str, str]] = set()
+    for run_id, result in results.items():
+        for finding in result.findings:
+            key = (run_id, finding.name)
+            if key in seen:
+                units.pop(key, None)
+            elif finding.unit:
+                units[key] = finding.unit
+            seen.add(key)
+    if not units:
+        return body
+
+    def inlines(content: tuple[Inline, ...]) -> tuple[Inline, ...]:
+        kept: list[Inline] = []
+        unit: str | None = None
+        for node in content:
+            if unit is not None and isinstance(node, Text):
+                rest = _without_unit(unit, node.text)
+                if rest == "":
+                    unit = None
+                    continue
+                if rest is not None:
+                    node = node.model_copy(update={"text": rest})
+            unit = units.get((node.attrs.run_id, node.attrs.name)) if isinstance(node, FindingRef) else None
+            kept.append(node)
+        return tuple(kept)
+
+    def container(block: Paragraph | Heading) -> Paragraph | Heading:
+        if isinstance(block, Paragraph) and block.attrs.edited:
+            return block
+        return block.model_copy(update={"content": inlines(block.content)})
+
+    def paragraphs(block: Block) -> Block:
+        if isinstance(block, Paragraph | Heading):
+            return container(block)
+        if isinstance(block, BulletList | OrderedList):
+            items = tuple(
+                item.model_copy(update={"content": tuple(
+                    p for p in (container(paragraph) for paragraph in item.content) if isinstance(p, Paragraph)
+                )})
+                for item in block.content
+            )
+            return block.model_copy(update={"content": items})
+        return block
+
+    return body.model_copy(update={"content": tuple(paragraphs(block) for block in body.content)})
 
 
 # Walking the body.
