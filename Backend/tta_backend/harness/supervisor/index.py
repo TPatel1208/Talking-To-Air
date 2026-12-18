@@ -29,12 +29,17 @@ _FORMATS = {
     ),
     "date_list": "date_list: a list of ISO dates.",
     "area": "area: the place exactly as the user wrote it, or an area handle from the session ledger.",
-    "choice": "choice: one of the options listed with the input.",
+    "choice": (
+        "choice: one of the options listed with the input. maps=daily draws one map per day (up to 7 days) "
+        "instead of one map of the period, for daily panels."
+    ),
     "text": (
         "text: free text. named is always given: the instrument or product the user named, as they wrote "
         "it; if they named none, one that serves the quantity: "
         + "; ".join(f"{quantity}: {', '.join(names)}" for quantity, names in instruments().items())
-        + "."
+        + ". title, where a workflow takes one, is a readable title for its figure naming the quantity in words, "
+        "the place and the dates, as \"Aerosol optical depth over New Jersey, June 6–8, 2023\"; leave the dates "
+        "out when maps is daily, as each map's day is added. Give one whenever the figure goes in a document."
     ),
     "number": "number: a plain number.",
     "monitor": "monitor: a monitor id from the session ledger.",

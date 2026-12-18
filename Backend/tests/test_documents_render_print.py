@@ -226,6 +226,19 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
             "Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary). One panel per day.",
         ])
 
+    async def test_panels_titled_with_their_own_day_share_the_title_without_it(self):
+        for index, day in enumerate(("2026-07-15", "2026-07-16"), start=4):
+            table = map_table(self.summary, self.run_id, day=day)
+            table["title"] = f"{table['title']}, July {day[-2:]}, 2026"
+            self.tables[f"tbl_00000000000{index}"] = table
+
+        with mock.patch("tta_backend.documents.render_docx.print_png", fake_print):
+            data = await self.render(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005"))))
+
+        self.assertTrue(captions(data)[0].startswith(
+            "Figure 1. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16. ",
+        ))
+
     async def test_a_report_table_prints_every_row_of_its_source_handle(self):
         with mock.patch("tta_backend.documents.render_docx.print_png", fake_print):
             data = await self.render(TableRef(attrs=TableAttrs(table="tbl_000000000003")))

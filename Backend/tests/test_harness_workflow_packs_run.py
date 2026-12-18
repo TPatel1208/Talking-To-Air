@@ -509,6 +509,32 @@ class NetworkRuleRuns(PackRun):
         self.assertEqual(self.files.requests, [])
         self.assertEqual(self.api.requests, [])
 
+    async def run_v5_table(self, **inputs: Any) -> tuple[Result, dict[str | None, str]]:
+        given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES, "view": "table", **inputs}
+        result = await self.f.start(given, name="monitor-readings", version=5)
+        return result, {entry[2]: entry[3] for entry in await self.f.entries(result.trace_id)}
+
+    async def test_v5_tables_each_aqs_monitor_from_its_readings(self):
+        result, steps = await self.run_v5_table()
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(
+            (steps["summary"], steps["monitor_table"], steps["figure_table"]), ("skipped", "done", "done"),
+        )
+        self.assert_charts_stored(result)
+        table = self.f.artifacts.stored[result.charts[0]]
+        self.assertEqual({"series", "min", "mean", "max", "count"} - set(table["columns"]), set())
+
+    async def test_v5_tables_airnow_monitors_instead_of_stopping(self):
+        result, steps = await self.run_v5_table(network="airnow", dates=self.AIRNOW_DATES)
+
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(
+            (steps["airnow_no_view"], steps["airnow_daily_monitors"], steps["airnow_daily_table"]),
+            ("skipped", "done", "done"),
+        )
+        self.assert_charts_stored(result)
+
     async def test_a_period_older_than_183_days_stays_on_aqs_without_a_check(self):
         result, entries = await self.run_v4()
 

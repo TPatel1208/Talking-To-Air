@@ -8,6 +8,7 @@ table's metadata carries the same two.
 """
 from __future__ import annotations
 
+import datetime
 from typing import Any
 
 import numpy as np
@@ -33,7 +34,23 @@ REFUSALS: dict[str, str] = {
     "too_many_units": "{name}: the series are in {count} different units ({units}); a chart has at most {limit} y axes.",
     "too_many_lines": "{name}: the series hold {count} lines; a chart shows at most {limit}.",
     "not_a_profile": "{name}: {param} is not a vertical profile table; it needs the columns {columns}.",
+    "no_days": "{name}: {param} has no dated time axis or date column, so it cannot be drawn one map per day.",
+    "too_many_days": "{name}: {param} covers {count} days; one map per day draws at most {limit}.",
 }
+
+# Most maps one by_day call draws, as panels of one figure.
+MAX_DAY_MAPS = 7
+
+
+def day_label(day: datetime.date) -> str:
+    """A day as a title ends with it, as "June 6, 2023"."""
+    return f"{day:%B} {day.day}, {day.year}"
+
+
+def on_day(found: list[dict[str, Any]], day: datetime.date) -> list[dict[str, Any]]:
+    """Recorded sources with each period narrowed to ``day``, for a map of that day alone."""
+    stamp = day.isoformat()
+    return [{**s, "period": {"start": stamp, "end": stamp}} if "period" in s else s for s in found]
 
 _CATEGORY = {"wrong_dims": FailureCategory.UNSUPPORTED_SHAPE}
 

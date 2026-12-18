@@ -17,6 +17,7 @@ disclosures describe what the map data holds, not what a viewer draws.
 """
 from __future__ import annotations
 
+import datetime
 from typing import Annotated, Any, Literal
 
 import pandas as pd
@@ -41,7 +42,7 @@ from tta_backend.domain.monitors.pollutants import convert
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
-from tta_backend.harness.capabilities.render.common import refuse, sources, with_run
+from tta_backend.harness.capabilities.render.common import MAX_DAY_MAPS, day_label, on_day, refuse, sources, with_run
 from tta_backend.harness.capabilities.render.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame
@@ -68,12 +69,40 @@ class MonitorMapParams(Params):
     averaging_period: str | None = Field(
         default=None, description="Averaging period of the values, such as 8-hour or 24-hour; the pollutant's default when omitted.",
     )
-    title: str | None = Field(default=None, max_length=200, description="Map title; made from the pollutant and area when omitted.")
+    title: str | None = Field(
+        default=None, max_length=200,
+        description="A readable map title; made from the pollutant and area when omitted. With by_day, leave the date out: each map's day is added.",
+    )
+    by_day: bool = Field(
+        default=False,
+        description=(
+            f"For a table with a date column, draw one map per day of its rows instead of one map of the whole "
+            f"period; for daily panels. At most {MAX_DAY_MAPS} days."
+        ),
+    )
 
 
-async def _sites(call: Call[MonitorMapParams], record: HandleRecord) -> tuple[pd.DataFrame, str | None, dict[str, Any]]:
-    """One point per monitor with its value, the values' unit, and how each value was taken."""
-    raw = await call.open("data")
+# A table's date column, as the monitor tables name it.
+_DATE_COLUMNS = ("date", "period", "date_local")
+
+
+def _table_days(raw: pd.DataFrame) -> pd.Series | None:
+    """Each row's day from the table's first column of dates, or None when it has none."""
+    for column in _DATE_COLUMNS:
+        if column in raw.columns:
+            stamps = pd.to_datetime(raw[column].astype(str), errors="coerce", format="ISO8601", utc=True)
+            if stamps.notna().all() and len(stamps):
+                return stamps.dt.date
+    return None
+
+
+async def _sites(
+    call: Call[MonitorMapParams], record: HandleRecord, raw: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, str | None, dict[str, Any]]:
+    """One point per monitor with its value, the values' unit, and how each value was taken; from ``raw`` rows
+    of the input when given."""
+    if raw is None:
+        raw = await call.open("data")
     if record.kind == "points":
         frame = points_frame(raw)
         if "value" not in frame.columns:
@@ -91,24 +120,13 @@ async def _sites(call: Call[MonitorMapParams], record: HandleRecord) -> tuple[pd
     return frame, unit, {"source": "table", "stat": call.params.stat, "max_rows_per_site": most}
 
 
-async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
+async def _draw(
+    call: Call[MonitorMapParams], record: HandleRecord, frame: pd.DataFrame, unit: str | None,
+    site_value: dict[str, Any], pollutant: str, period: str, day: datetime.date | None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Store one monitor map of ``frame``, for ``day`` alone when given: its artifact id, title and rows."""
     p = call.params
-    record = call.handle("data")
-    standards = load_standards()
-    pollutant = p.pollutant if p.pollutant is not None else pollutant_for(record.descriptor.quantity)
-    if pollutant not in standards:
-        raise refuse(call, "unknown_pollutant", param="data", choices=", ".join(sorted(standards)))
-    assert pollutant is not None
-    try:
-        period = averaging_period(pollutant, p.averaging_period)
-    except ValueError:
-        raise refuse(call, "no_breakpoints", pollutant=pollutant, averaging_period=p.averaging_period) from None
-    info = standards[pollutant]
-
-    frame, unit, site_value = await _sites(call, record)
-    if frame.empty:
-        return CapabilityResult(status="insufficient_evidence", reason=NO_POINTS, values={"situation": "no_points"})
-
+    info = load_standards()[pollutant]
     if unit != info.unit:
         if convert(1.0, unit, info.unit) is None:
             raise refuse(call, "unit_mismatch", param="data", unit=unit or "no unit", pollutant=info.name, breakpoint_unit=info.unit)
@@ -117,17 +135,18 @@ async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
         ])
 
     rows = monitor_rows(frame, pollutant=pollutant, period=period, unit=info.unit)
-    counts = category_counts(rows)
     standard = standard_for(pollutant, period)
     columns = list(dict.fromkeys(key for row in rows for key in row))
     per_site = f" (each site's {site_value['stat']})" if site_value["stat"] else ""
     title = p.title or f"{info.name} {period}{per_site} by AQI category, {region_title(record)}"
+    if day is not None:
+        title = f"{title}, {day_label(day)}"
     decimals = reporting_decimals(pollutant)
     metadata: dict[str, Any] = {
         "dataset": record.descriptor.product or "",
         "has_coordinates": True,
         "source_handles": [record.id],
-        "sources": sources((record,)),
+        "sources": sources((record,)) if day is None else on_day(sources((record,)), day),
         "colouring": {
             "method": "aqi_category",
             "pollutant": pollutant,
@@ -140,6 +159,60 @@ async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
         },
     }
     ref = await call.env.context.artifacts.store_table(title, columns, rows, with_run(call, metadata))
+    return ref.id, title, rows
+
+
+async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
+    p = call.params
+    record = call.handle("data")
+    days: list[tuple[datetime.date | None, pd.DataFrame | None]] = [(None, None)]
+    if p.by_day:
+        raw = await call.open("data")
+        stamps = _table_days(raw) if record.kind == "table" else None
+        if stamps is None:
+            raise refuse(call, "no_days", param="data")
+        dates = sorted(set(stamps))
+        if len(dates) > MAX_DAY_MAPS:
+            raise refuse(call, "too_many_days", param="data", count=len(dates), limit=MAX_DAY_MAPS)
+        days = [(day, raw[stamps == day]) for day in dates]
+    standards = load_standards()
+    pollutant = p.pollutant if p.pollutant is not None else pollutant_for(record.descriptor.quantity)
+    if pollutant not in standards:
+        raise refuse(call, "unknown_pollutant", param="data", choices=", ".join(sorted(standards)))
+    assert pollutant is not None
+    try:
+        period = averaging_period(pollutant, p.averaging_period)
+    except ValueError:
+        raise refuse(call, "no_breakpoints", pollutant=pollutant, averaging_period=p.averaging_period) from None
+    info = standards[pollutant]
+    decimals = reporting_decimals(pollutant)
+    standard = standard_for(pollutant, period)
+    charts: list[str] = []
+    drawn: list[str] = []
+    every: list[dict[str, Any]] = []
+    totals: dict[str, int] = {}
+    shown: tuple[str, str | None, dict[str, Any]] | None = None
+    for day, rows_of_day in days:
+        frame, unit, site_value = await _sites(call, record, rows_of_day)
+        if frame.empty:
+            continue
+        ref_id, title, rows = await _draw(call, record, frame, unit, site_value, pollutant, period, day)
+        charts.append(ref_id)
+        every.extend(rows)
+        for label, count in category_counts(rows).items():
+            totals[label] = totals.get(label, 0) + count
+        if day is not None:
+            drawn.append(day.isoformat())
+        if shown is None:
+            base = title.removesuffix(f", {day_label(day)}") if day is not None else title
+            shown = (base, unit, site_value)
+    if shown is None:
+        return CapabilityResult(status="insufficient_evidence", reason=NO_POINTS, values={"situation": "no_points"})
+    title, unit, site_value = shown
+    counts = totals
+    rows = every
+    if drawn:
+        title = f"{title}, one map per day"
 
     disclosures: list[str] = [
         f"The map data gives each monitor its {info.name} {period} AQI category and that category's colour "
@@ -167,12 +240,16 @@ async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
         "pollutant": pollutant,
         "averaging_period": period,
         "unit": info.unit,
-        "points": len(rows),
+        # With by_day a monitor has a row on each day it was drawn.
+        "points": len({(row.get("latitude"), row.get("longitude"), row.get("site_id")) for row in rows}) if drawn else len(rows),
         "site_value": site_value["stat"] or "as given",
         "by_category": dict(counts),
         "source_handles": [record.id],
     }
-    return call.done(charts=(ref.id,), summary=summary, disclosures=tuple(disclosures))
+    if drawn:
+        summary.update({"maps": len(charts), "days": list(drawn)})
+        disclosures.insert(0, f"One map was drawn per day of the table's rows, for {len(drawn)} days.")
+    return call.done(charts=tuple(charts), summary=summary, disclosures=tuple(disclosures))
 
 
 render_monitor_map = Capability(

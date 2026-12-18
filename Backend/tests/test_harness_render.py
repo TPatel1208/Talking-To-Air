@@ -189,6 +189,51 @@ class MapTests(RenderCase):
         self.assertTrue(any("time mean" in d for d in result.disclosures))
         self.assertIn(payload["aggregation_meta"]["title_suffix"], payload["title"])
 
+    async def test_by_day_draws_one_map_per_day_each_dated_to_its_day(self):
+        grid = await self.seed_grid(grid_dataset(times=3))
+        result = await invoke(self.env, maps.render_map, {"grid": grid.id, "by_day": True, "title": "NO2 over New Jersey"})
+
+        self.assertEqual(len(result.charts), 3)
+        stored = [self.artifacts.stored[chart] for chart in result.charts]
+        self.assertEqual(
+            [payload["title"] for payload in stored],
+            ["NO2 over New Jersey, June 1, 2024", "NO2 over New Jersey, June 2, 2024", "NO2 over New Jersey, June 3, 2024"],
+        )
+        self.assertEqual(
+            [payload["provenance"]["sources"][0]["period"] for payload in stored],
+            [{"start": day, "end": day} for day in ("2024-06-01", "2024-06-02", "2024-06-03")],
+        )
+        self.assertEqual(len(self.events.charts), 3)
+        self.assertEqual((result.summary["maps"], result.summary["days"][0]), (3, "2024-06-01"))
+        self.assertEqual(result.summary["title"], "NO2 over New Jersey, one map per day")
+        self.assertEqual(result.values["by_day"], True)
+        self.assertIn("One map was drawn per day, each the mean of that day's time steps, for 3 days.", result.disclosures)
+
+    async def test_by_day_dates_every_source_to_its_day_and_says_which_days_had_no_map(self):
+        ds = grid_dataset(times=3)
+        ds["vertical_column_troposphere"][1] = np.nan
+        grid = await self.seed_grid(ds)
+        monitors = await self.seed_points(points([0.05, 0.06, 0.07]), period=Period(start="2024-06-01", end="2024-06-03"))
+        result = await invoke(self.env, maps.render_map, {"grid": grid.id, "points": monitors.id, "by_day": True})
+
+        stored = [self.artifacts.stored[chart] for chart in result.charts]
+        self.assertEqual(result.summary["days"], ["2024-06-01", "2024-06-03"])
+        self.assertEqual(
+            [{s["handle"]: s["period"]["start"] for s in payload["provenance"]["sources"]} for payload in stored],
+            [{grid.id: "2024-06-01", monitors.id: "2024-06-01"}, {grid.id: "2024-06-03", monitors.id: "2024-06-03"}],
+        )
+        self.assertTrue(all("overlays" in payload for payload in stored))
+        self.assertIn("No map was drawn for June 2, 2024: no valid values that day.", result.disclosures)
+
+    async def test_by_day_is_refused_without_a_time_axis_or_past_the_day_limit(self):
+        flat = await self.seed_grid()
+        failure = await self.failure(maps.render_map, {"grid": flat.id, "by_day": True})
+        self.assertEqual(failure.result, {"refusal": "no_days"})
+        long = await self.seed_grid(grid_dataset(times=8))
+        failure = await self.failure(maps.render_map, {"grid": long.id, "by_day": True})
+        self.assertEqual(failure.result, {"refusal": "too_many_days"})
+        self.assertIn("covers 8 days; one map per day draws at most 7", failure.reason)
+
     async def test_points_and_polygons_are_drawn_over_the_map(self):
         grid = await self.seed_grid()
         monitors = await self.seed_points(points([0.05, None, 0.07]))
@@ -432,6 +477,43 @@ class MonitorMapTests(RenderCase):
         rows = self.artifacts.stored[mean.charts[0]]["rows"]
         self.assertAlmostEqual(rows[0]["value"], (0.050 + 0.0712) / 2)
         self.assertTrue(any("is the mean of its rows" in d for d in mean.disclosures))
+
+    async def test_by_day_draws_one_monitor_map_per_date_in_the_table(self):
+        table = await self.seed(
+            "table", self.site_table([0.050, 0.0712, 0.060]),
+            quantity="Ozone daily maximum 8-hour average", unit="ppm", product="EPA AQS", region=NJ,
+            period=Period(start="2024-06-01", end="2024-06-02"),
+        )
+        result = await invoke(self.env, monitor_map.render_monitor_map, {"data": table.id, "by_day": True})
+
+        stored = [self.artifacts.stored[chart] for chart in result.charts]
+        self.assertEqual(
+            [[(r["site_id"], r["value"]) for r in payload["rows"]] for payload in stored],
+            [[("34-001-0001", 0.050), ("34-003-0002", 0.060)], [("34-001-0001", 0.0712)]],
+        )
+        self.assertTrue(stored[0]["title"].endswith(", June 1, 2024"))
+        self.assertEqual(
+            [payload["metadata"]["sources"][0]["period"] for payload in stored],
+            [{"start": "2024-06-01", "end": "2024-06-01"}, {"start": "2024-06-02", "end": "2024-06-02"}],
+        )
+        self.assertEqual((result.summary["maps"], result.summary["days"], result.summary["points"]), (2, ["2024-06-01", "2024-06-02"], 2))
+        self.assertTrue(result.summary["title"].endswith("New Jersey, one map per day"))
+        self.assertEqual(result.summary["by_category"], {"Good": 1, "Moderate": 1, "Unhealthy for Sensitive Groups": 1})
+
+    async def test_by_day_reads_dates_in_mixed_offsets(self):
+        frame = self.site_table([0.050, 0.0712, 0.060])
+        frame["date"] = ["2024-06-01T12:00:00Z", "2024-06-02T08:00:00-04:00", "2024-06-01T09:00:00-04:00"]
+        table = await self.seed("table", frame, quantity="Ozone daily maximum 8-hour average", unit="ppm", region=NJ)
+        result = await invoke(self.env, monitor_map.render_monitor_map, {"data": table.id, "by_day": True})
+        self.assertEqual(result.summary["days"], ["2024-06-01", "2024-06-02"])
+
+    async def test_by_day_needs_a_table_with_dates(self):
+        monitors = await self.seed_points(points([0.05, 0.06, 0.07]))
+        failure = await self.failure(monitor_map.render_monitor_map, {"data": monitors.id, "by_day": True})
+        self.assertEqual(failure.result, {"refusal": "no_days"})
+        undated = await self.seed("table", self.site_table([0.05]).drop(columns=["date"]), quantity="Ozone daily maximum 8-hour average")
+        failure = await self.failure(monitor_map.render_monitor_map, {"data": undated.id, "by_day": True})
+        self.assertEqual(failure.result, {"refusal": "no_days"})
 
     async def test_a_table_without_the_site_columns_or_in_two_units_is_refused(self):
         partial = await self.seed("table", self.site_table([0.05]).drop(columns=["unit", "lat"]), quantity="Ozone")

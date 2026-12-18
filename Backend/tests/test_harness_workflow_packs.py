@@ -46,6 +46,7 @@ CONNECTORS: dict[str, frozenset[str]] = {
 # Connectors that differ in a later version, by (name, version).
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
     ("monitor-readings", 4): frozenset({"epa_aqs", "airnow"}),
+    ("monitor-readings", 5): frozenset({"epa_aqs", "airnow"}),
 }
 
 # What each capability a spec reads sets, read from the capability code. A name under
@@ -159,7 +160,7 @@ RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 
 # Latest version of each workflow. Version 2 of the three below adds the optional cadence input.
 LATEST: dict[str, int] = {name: 1 for name in ORDERS} | {
-    "map": 2, "timeseries": 2, "period-comparison": 2, "monitor-readings": 4,
+    "map": 3, "timeseries": 2, "period-comparison": 2, "monitor-readings": 5,
 }
 # Step orders that differ in a later version, by (name, version).
 VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
@@ -178,6 +179,20 @@ VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
         "exceedances", "figure_exceedances",
         "airnow_find", "airnow_daily", "airnow_daily_series", "airnow_daily_mean", "airnow_daily_max",
         "airnow_hourly", "airnow_hourly_series", "airnow_hourly_mean", "airnow_hourly_max",
+        "airnow_no_view", "airnow_no_exceedances",
+    ),
+    # Version 3 can draw one map per day.
+    ("map", 3): ("data", "figure", "daily_figure"),
+    # Version 5 makes its table one row per monitor from the readings, on either network, and can draw one
+    # monitor map per day.
+    ("monitor-readings", 5): (
+        "aqs_check",
+        "find", "readings", "figure_series", "reading_mean", "reading_max", "summary", "figure_map",
+        "figure_daily_maps", "monitor_table", "figure_table", "exceedances", "figure_exceedances",
+        "airnow_find", "airnow_daily", "airnow_daily_series", "airnow_daily_mean", "airnow_daily_max",
+        "airnow_daily_monitors", "airnow_daily_table",
+        "airnow_hourly", "airnow_hourly_series", "airnow_hourly_mean", "airnow_hourly_max",
+        "airnow_hourly_monitors", "airnow_hourly_table",
         "airnow_no_view", "airnow_no_exceedances",
     ),
 }
@@ -307,12 +322,20 @@ class CadenceTests(unittest.TestCase):
     def test_version_two_takes_an_optional_cadence_choice(self):
         for name in CADENCE_STEPS:
             with self.subTest(name):
-                self.assertEqual(CATALOGUE.versions(name), (1, 2))
+                self.assertEqual(CATALOGUE.versions(name)[:2], (1, 2))
                 declared = CATALOGUE.get(name, 2).inputs["cadence"]
                 self.assertEqual(declared.type, "choice")
                 self.assertEqual(tuple(declared.options or ()), ("hourly", "daily", "monthly"))
                 self.assertTrue(declared.optional)
                 self.assertTrue(declared.nullable)
+
+    def test_map_version_three_keeps_the_cadence_and_adds_daily_maps_and_a_title(self):
+        spec = CATALOGUE.get("map", 3)
+        self.assertEqual(spec.inputs["cadence"].options, CATALOGUE.get("map", 2).inputs["cadence"].options)
+        self.assertEqual((tuple(spec.inputs["maps"].options or ()), spec.inputs["maps"].default), (("period", "daily"), "period"))
+        self.assertTrue(spec.inputs["title"].nullable)
+        self.assertEqual((spec.step("figure").when, spec.step("daily_figure").when), ('maps == "period"', 'maps == "daily"'))
+        self.assertEqual(spec.step("daily_figure").with_["by_day"], True)
 
     def test_version_two_passes_the_cadence_to_every_retrieval(self):
         for name, step_ids in CADENCE_STEPS.items():

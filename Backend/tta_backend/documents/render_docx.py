@@ -51,7 +51,7 @@ import pandas as pd
 
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import is_map_table
-from tta_backend.documents.captions import lineage, panel_dates, source_handles
+from tta_backend.documents.captions import date_span, lineage, panel_dates, recorded_sources, source_handles
 from tta_backend.documents.checks import flagged_numbers
 from tta_backend.documents.model import Document, Revision, Section
 from tta_backend.documents.numbers import format_value, unit_key
@@ -876,13 +876,20 @@ def _shared_title(panels: Sequence[_Panel]) -> str | None:
     if any(payload is None for payload in payloads):
         return None
     found = [payload for payload in payloads if payload is not None]
-    titles = {str(payload.get("title") or "") for payload in found}
-    if len(titles) != 1 or not next(iter(titles)):
-        return None
     dates = panel_dates(found)
     if dates is None:
         return None
+    # A map drawn one per day ends its title with its own day, which the panel labels give instead.
+    titles = {_without_day(str(payload.get("title") or ""), payload) for payload in found}
+    if len(titles) != 1 or not next(iter(titles)):
+        return None
     return f"{titles.pop()}: " + "; ".join(f"({_letter(index)}) {date}" for index, date in enumerate(dates))
+
+
+def _without_day(title: str, payload: Mapping[str, Any]) -> str:
+    """``title`` without a trailing ", <its days>", as a map drawn one per day is titled."""
+    span = date_span(s["period"] for s in recorded_sources(payload) if isinstance(s.get("period"), Mapping))
+    return title.removesuffix(f", {span}") if span else title
 
 
 def _undrawn(panel: _Panel) -> str | None:
