@@ -23,6 +23,7 @@ MISSING = "—"
 EXCEEDANCE_DAYS = "exceedance_days"
 MONITOR_SUMMARY = "monitor_summary"
 MONITOR_MAP = "monitor_map"
+LINE_SUMMARY = "line_summary"
 GENERIC = "generic"
 
 
@@ -58,6 +59,8 @@ def table_layout(columns: Sequence[str]) -> str:
         return MONITOR_MAP
     if {"site_id", "name", "value", "unit"} <= have and have & {"mean", "min", "max", "observation_count"}:
         return MONITOR_SUMMARY
+    if {"series", "min", "mean", "max", "count"} <= have and "unit" not in have:
+        return LINE_SUMMARY
     return GENERIC
 
 
@@ -82,6 +85,7 @@ def report_table(
         EXCEEDANCE_DAYS: _exceedance_days,
         MONITOR_MAP: _monitor_map,
         MONITOR_SUMMARY: _monitor_summary,
+        LINE_SUMMARY: _line_summary,
         GENERIC: _generic,
     }[layout]
     headers, units, cells = build(list(columns), kept, known, unit)
@@ -261,6 +265,23 @@ def _monitor_map(columns: list[str], rows: Sequence[Mapping[str, Any]], pollutan
 
 
 # generic
+
+
+# one row per line of a series
+
+_LINE_HEADERS = {"series": "Series", "min": "Min", "mean": "Mean", "max": "Max", "count": "Values"}
+
+
+def _line_summary(columns: list[str], rows: Sequence[Mapping[str, Any]], pollutant: str | None, unit: str | None) -> Layout:
+    """The table's unit under every value column, a day's or a statistic; the line and its count have none."""
+    truncate = unit is not None and _truncates(pollutant, unit)
+
+    def cell(row: Mapping[str, Any], column: str) -> tuple[ReportCell, str]:
+        if column in ("series", "count"):
+            return _text(row.get(column)), ""
+        return _text(row.get(column), pollutant=pollutant, truncate=truncate), unit or ""
+
+    return _build([(c, _LINE_HEADERS.get(c, c)) for c in columns], rows, cell)
 
 
 def _single_unit(rows: Sequence[Mapping[str, Any]]) -> str | None:

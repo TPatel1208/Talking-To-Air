@@ -5,7 +5,7 @@ from tta_backend.harness.capabilities.registry import Group
 
 GROUP = Group(
     name="operations",
-    description="Compute on handles you already have: reduce over time or area, statistics, differences, daily peaks, thresholds, satellite-to-monitor pairing.",
+    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, daily peaks, thresholds, satellite-to-monitor pairing.",
     notes=(
         "Every operation takes handle ids and returns a new handle with a small summary; it never retrieves data. "
         "aggregate_time turns a grid with a time axis into one map (mean, median, max, min or std per cell). "
@@ -16,6 +16,8 @@ GROUP = Group(
         "mean, min, max, where the max is, and the fraction of cells paired in its summary; grids are not "
         "regridded, and two products are compared only with a disclosure naming both; use over=one_period when "
         "both should cover the same dates. "
+        "line_summary gives a table of one row per line of a series, such as one per monitor: its minimum, mean "
+        "and maximum, with each day's value as a column for a daily series of up to a month. "
         "daily_peak lists each day's highest value, when and where. threshold lists what is above a level you give "
         "(compared as given) or a pollutant's NAAQS level (values truncated to the reporting precision first, as "
         "for the AQI); it does not compute the standard's form. "

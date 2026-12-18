@@ -13,6 +13,7 @@ from tests.test_harness_grids import NJ, granule
 from tta_backend.datasets.qa_flags import QA_VERIFIED
 from tta_backend.datasets.registry import load_registry
 from tta_backend.domain.aggregation.aggregation_service import area_weighted_mean
+from tta_backend.domain.analysis.lines import line_summaries
 from tta_backend.harness.capabilities import CapabilityRegistry, invoke
 from tta_backend.harness.capabilities.operations import compare, events, group, pair, reduce
 from tta_backend.harness.capabilities.shapes import series_frame
@@ -466,6 +467,51 @@ class DailyPeakTests(OperationsCase):
         self.assert_bounded(result)
 
 
+class LineSummaryTests(OperationsCase):
+    async def test_each_monitor_gets_a_row_with_its_days_as_columns(self):
+        frame = pd.DataFrame({
+            "time": ["2024-06-01T00Z", "2024-06-02T00Z", "2024-06-03T00Z", "2024-06-01T00Z", "2024-06-03T00Z"],
+            "value": [0.04, 0.09, 0.05, 0.03, np.nan],
+            "series": ["34-001-0001", "34-001-0001", "34-001-0001", "34-003-0002", "34-003-0002"],
+        })
+        result = await invoke(self.env, reduce.line_summary, {"data": await self.series(frame)})
+
+        self.assertEqual((result.status, result.kind), ("done", "table"))
+        table = await self.opened(result.handle)
+        self.assertEqual(list(table.columns), ["series", "2024-06-01", "2024-06-02", "2024-06-03", "min", "mean", "max", "count"])
+        self.assertEqual(table["series"].tolist(), ["34-001-0001", "34-003-0002"])
+        self.assertEqual(table["count"].tolist(), [3, 1])
+        self.assertAlmostEqual(table["mean"].iloc[0], 0.06)
+        self.assertTrue(np.isnan(table["2024-06-02"].iloc[1]))
+        s = result.summary
+        self.assertEqual((s["lines"], s["max"], s["max_line"], s["highest_mean_line"], s["day_columns"]),
+                         (2, 0.09, "34-001-0001", "34-001-0001", 3))
+        self.assertEqual(result.method, "The minimum, mean and maximum of each line's valid values were computed "
+                                        "for 2 lines; each day's value is a column.")
+        record = await self.record(result.handle)
+        self.assertEqual((record.descriptor.unit, record.descriptor.masking), ("ppm", {"certified": True}))
+
+    async def test_several_values_a_day_make_no_day_columns(self):
+        frame = pd.DataFrame({
+            "time": ["2024-06-01T10Z", "2024-06-01T11Z"], "value": [0.04, 0.06], "series": ["a", "a"],
+        })
+        result = await invoke(self.env, reduce.line_summary, {"data": await self.series(frame)})
+
+        self.assertEqual(list((await self.opened(result.handle)).columns), ["series", "min", "mean", "max", "count"])
+        self.assertIn("no day columns were made", result.method)
+
+    def test_a_value_without_a_line_is_left_out(self):
+        frame = pd.DataFrame({"time": pd.to_datetime(["2024-06-01", "2024-06-01"], utc=True), "value": [1.0, 2.0],
+                              "series": pd.array(["a", None], dtype="string")})
+        table, by_day = line_summaries(frame)
+        self.assertEqual((table["series"].tolist(), table["count"].tolist(), by_day), (["a"], [1], True))
+
+    async def test_a_series_without_valid_values_is_insufficient(self):
+        frame = pd.DataFrame({"time": ["2024-06-01T10Z"], "value": [np.nan], "series": ["a"]})
+        result = await invoke(self.env, reduce.line_summary, {"data": await self.series(frame)})
+        self.assertEqual(result.status, "insufficient_evidence")
+
+
 class ThresholdTests(OperationsCase):
     async def test_a_grid_against_a_given_level_reports_area_and_days(self):
         source = await self.grid(cube(ramp(), THREE_DAYS))
@@ -614,7 +660,8 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(
             {c.name for c in registry.in_group("operations")},
             {"operations.aggregate_time", "operations.regional_series", "operations.statistic",
-             "operations.difference", "operations.daily_peak", "operations.threshold", "operations.pair_with_monitors"},
+             "operations.difference", "operations.daily_peak", "operations.threshold", "operations.pair_with_monitors",
+             "operations.line_summary"},
         )
         self.assertTrue(group.GROUP.notes.strip())
 

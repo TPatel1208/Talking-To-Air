@@ -54,6 +54,20 @@ class TableLayoutTests(unittest.TestCase):
         self.assertEqual(table_layout(["site_id", "name", "lat", "lon", "value", "unit"]), "generic")
 
 
+class LineSummaryTests(unittest.TestCase):
+    COLUMNS = ["series", "2023-06-06", "2023-06-07", "min", "mean", "max", "count"]
+
+    def test_values_carry_the_table_unit_and_the_line_and_count_none(self):
+        row = {"series": "34-001-0001", "2023-06-06": 40.27, "2023-06-07": None, "min": 40.27, "mean": 40.27,
+               "max": 40.27, "count": 1}
+        table = report_table(self.COLUMNS, [row], pollutant="pm25", unit="ug/m3")
+
+        self.assertEqual(table.layout, "line_summary")
+        self.assertEqual(table.headers, ("Series", "2023-06-06", "2023-06-07", "Min", "Mean", "Max", "Values"))
+        self.assertEqual(table.units, ("", "ug/m3", "ug/m3", "ug/m3", "ug/m3", "ug/m3", ""))
+        self.assertEqual([c.text for c in table.rows[0]], ["34-001-0001", "40.2", "—", "40.2", "40.2", "40.2", "1"])
+
+
 class ExceedanceDaysTests(unittest.TestCase):
     def test_headers_units_and_values(self):
         table = report_table(EXCEEDANCE_COLUMNS, [exceedance_row()], pollutant="o3")
