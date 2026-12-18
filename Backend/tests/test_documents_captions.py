@@ -6,6 +6,7 @@ import unittest
 from tta_backend.documents.captions import (
     date_span,
     lineage,
+    panel_dates,
     product_name,
     quantity_text,
     recorded_sources,
@@ -48,6 +49,25 @@ class DateSpanTests(unittest.TestCase):
     def test_unreadable_periods_are_left_out(self):
         self.assertIsNone(date_span([{"start": "soon", "end": "later"}]))
         self.assertIsNone(date_span([]))
+
+
+class PanelDatesTests(unittest.TestCase):
+    @staticmethod
+    def dated(start: str, end: str | None = None) -> dict:
+        return {"metadata": {"sources": [source(start=start, end=end or start)]}}
+
+    def test_days_in_one_year_drop_the_year(self):
+        self.assertEqual(panel_dates([self.dated("2023-06-06"), self.dated("2023-06-07")]), ["June 6", "June 7"])
+        self.assertEqual(panel_dates([self.dated("2023-06-30", "2023-07-02"), self.dated("2023-07-03")]),
+                         ["June 30 – July 2", "July 3"])
+
+    def test_days_across_years_keep_them(self):
+        self.assertEqual(panel_dates([self.dated("2025-12-31"), self.dated("2026-01-01")]),
+                         ["December 31, 2025", "January 1, 2026"])
+
+    def test_repeated_or_missing_days_give_none(self):
+        self.assertIsNone(panel_dates([self.dated("2023-06-06"), self.dated("2023-06-06")]))
+        self.assertIsNone(panel_dates([self.dated("2023-06-06"), {"title": "no sources"}]))
 
 
 class LineageTests(unittest.TestCase):

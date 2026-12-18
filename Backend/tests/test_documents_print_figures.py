@@ -228,6 +228,14 @@ class MonitorMapTests(_EmptyBasemap, unittest.TestCase):
         assert fig is not None
         self.assertEqual(_annotations(fig), [])
 
+    def test_a_panel_labels_fewer_sites(self):
+        width = print_figures.panel_width_in(2)
+        few = print_figures.draw_figure(_monitor_map(print_figures.MAX_PANEL_LABELLED_SITES), width)
+        many = print_figures.draw_figure(_monitor_map(print_figures.MAX_PANEL_LABELLED_SITES + 1), width)
+        assert few is not None and many is not None
+        self.assertEqual(len(_annotations(few)), print_figures.MAX_PANEL_LABELLED_SITES)
+        self.assertEqual(_annotations(many), [])
+
     def test_legend_shows_the_six_categories_and_its_title(self):
         fig = print_figures.draw_figure(_monitor_map(4))
         assert fig is not None

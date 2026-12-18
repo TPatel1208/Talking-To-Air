@@ -249,8 +249,11 @@ async def _propose(
     change: str | None = None,
     backoff: Backoff,
 ) -> Result:
+    desk = env.context.documents
+    artifacts = await _describe(desk, runs, "the outline", env.run_id) if desk is not None else {}
     outline = await propose_outline(
         env, request, runs, revision=revision, previous=previous, change=change, backoff=backoff,
+        artifacts=artifacts,
     )
     if isinstance(outline, str):
         return await _finish(env.context, _ended(env.run_id, "failed", outline))
@@ -362,7 +365,7 @@ async def _fill(
         return await gap(RESULTS_MISSING, NOT_FINISHED_REASON.format(reasons=_not_finished(run_ids, runs)))
     others = [other.title for number, other in enumerate(outline.sections, 1) if number != index]
     listed = ", ".join(run_ids)
-    artifacts = await _describe(desk, chosen, key, env.run_id)
+    artifacts = await _describe(desk, chosen, f"section {key}", env.run_id)
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
         prompt = writer_prompt(outline.title, others, section.title, section.guidance, chosen, failures, artifacts)
@@ -381,14 +384,16 @@ async def _fill(
     return await gap(WRITER_TEXT, WRITER_REFUSED.format(runs=listed))
 
 
-async def _describe(desk: DocumentDesk, chosen: Sequence[Evidence], key: str, run_id: str) -> Mapping[str, DeskArtifact]:
-    """The chosen runs' charts and tables as the desk describes them; empty when the desk cannot."""
+async def _describe(desk: DocumentDesk, chosen: Sequence[Evidence], what: str, run_id: str) -> Mapping[str, DeskArtifact]:
+    """The chosen runs' charts and tables as the desk describes them, for ``what``; empty when the desk cannot."""
     ids = list(dict.fromkeys(i for run in chosen for i in run.result.charts))
+    if not ids:
+        return {}
     try:
         return await desk.describe(ids)
     except Exception as exc:
         # The type name only: an exception's text can carry values or secrets.
-        logger.warning("the figures of section %s of run %s could not be described: %s", key, run_id, type(exc).__name__)
+        logger.warning("the figures for %s of run %s could not be described: %s", what, run_id, type(exc).__name__)
         return {}
 
 

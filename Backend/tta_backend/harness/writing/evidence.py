@@ -103,13 +103,24 @@ def _common(evidence: Evidence, interpretation_chars: int) -> dict[str, Any]:
     return view
 
 
-def outline_view(evidence: Evidence) -> dict[str, Any]:
-    """A run as the outline proposer reads it."""
+def outline_view(evidence: Evidence, artifacts: Mapping[str, DeskArtifact] | None = None) -> dict[str, Any]:
+    """A run as the outline proposer reads it: its figures by kind and title and its tables by title, as
+    the desk described them, so it can plan a section for each; a count of its charts when the desk
+    described none of them."""
     view = _common(evidence, _OUTLINE_INTERPRETATION_CHARS)
     findings = evidence.result.findings[:_MAX_FINDINGS]
     if findings:
         view["findings"] = [{"name": f.name, **_reading(f)} for f in findings]
-    view["charts"] = len(evidence.result.charts)
+    described = [artifacts[i] for i in dict.fromkeys(evidence.result.charts) if i in artifacts] if artifacts else []
+    if not described:
+        view["charts"] = len(evidence.result.charts)
+        return view
+    figures = [{"kind": a.kind, "title": _cut(a.title, _TITLE_CHARS)} for a in described if a.role == "figure"]
+    tables = [{"title": _cut(a.title, _TITLE_CHARS)} for a in described if a.role == "table"]
+    if figures:
+        view["figures"] = figures
+    if tables:
+        view["tables"] = tables
     return view
 
 

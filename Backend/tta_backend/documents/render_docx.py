@@ -51,7 +51,7 @@ import pandas as pd
 
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import is_map_table
-from tta_backend.documents.captions import lineage, source_handles
+from tta_backend.documents.captions import lineage, panel_dates, source_handles
 from tta_backend.documents.model import Document, Revision, Section
 from tta_backend.documents.numbers import format_value, unit_key
 from tta_backend.documents.nodes import (
@@ -699,6 +699,9 @@ class _Builder:
             if panel.payload is not None:
                 title = str(panel.payload.get("title") or f"{panel.kind or 'chart'}")
                 titles.append(f"({_letter(index)}) {title}" if many else title)
+        shared = _shared_title(figure.panels) if many else None
+        if shared is not None:
+            titles = [shared]
         if many:
             self.panels(figure)
         else:
@@ -857,6 +860,22 @@ def _letter(index: int) -> str:
     """A panel's label: a to z, then aa, ab and on."""
     letters = string.ascii_lowercase
     return letters[index] if index < len(letters) else letters[index // len(letters) - 1] + letters[index % len(letters)]
+
+
+def _shared_title(panels: Sequence[_Panel]) -> str | None:
+    """For panels that all share one title and each cover their own days, the title once with each panel
+    labelled by its days, as "Ozone by AQI category: (a) June 6; (b) June 7"; else None."""
+    payloads = [panel.payload for panel in panels]
+    if any(payload is None for payload in payloads):
+        return None
+    found = [payload for payload in payloads if payload is not None]
+    titles = {str(payload.get("title") or "") for payload in found}
+    if len(titles) != 1 or not next(iter(titles)):
+        return None
+    dates = panel_dates(found)
+    if dates is None:
+        return None
+    return f"{titles.pop()}: " + "; ".join(f"({_letter(index)}) {date}" for index, date in enumerate(dates))
 
 
 def _undrawn(panel: _Panel) -> str | None:

@@ -75,6 +75,19 @@ def date_span(periods: Iterable[Mapping[str, Any]]) -> str | None:
     return f"{first:%B} {first.day}–{last.day}, {last.year}"
 
 
+def panel_dates(payloads: Sequence[Mapping[str, Any]]) -> list[str] | None:
+    """Each payload's days, as date_span gives them and without the year when every one ends in the same
+    year; None when a payload records no days or two payloads cover the same days."""
+    spans = [date_span(s["period"] for s in recorded_sources(p) if isinstance(s.get("period"), Mapping)) for p in payloads]
+    if any(span is None for span in spans) or len(set(spans)) != len(spans):
+        return None
+    found = [span for span in spans if span is not None]
+    years = {span[-4:] for span in found}
+    if len(years) == 1 and all(span.count(", ") == 1 for span in found):
+        return [span[:-6] for span in found]
+    return found
+
+
 def product_name(product: str) -> str:
     """A product as a caption credits it: a satellite collection by its provider and instrument when the registry has them."""
     config = load_registry().get(product)

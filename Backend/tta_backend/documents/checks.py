@@ -237,20 +237,26 @@ def _has_digit(text: str) -> bool:
     return any(ch.isnumeric() for ch in text)
 
 
-def typed_numbers(text: str) -> list[str]:
-    """The tokens of ``text`` holding a digit that is not part of an allowed date, year, time, name
-    or standard's number."""
+def _typed_number_spans(text: str) -> list[tuple[str, int, int]]:
+    """Each typed number in ``text`` as the whole word around its digit, with where that word starts and
+    how long it is."""
     if not _has_digit(text):
         return []
     masked = _mask_standards(text)
     for pattern in _ALLOWED_PATTERNS:
         masked = pattern.sub(lambda m: " " * len(m.group(0)), masked)
-    found: list[str] = []
-    # Quoted as the whole word around the digit, as the writer typed it.
+    found: list[tuple[str, int, int]] = []
     for match in re.finditer(r"\S+", text):
         if _has_digit(masked[match.start():match.end()]):
-            found.append(match.group(0).strip("()[]{}\"'“”‘’.,;:!?") or match.group(0))
+            word = match.group(0)
+            found.append((word.strip("()[]{}\"'“”‘’.,;:!?") or word, match.start(), len(word)))
     return found
+
+
+def typed_numbers(text: str) -> list[str]:
+    """The tokens of ``text`` holding a digit that is not part of an allowed date, year, time, name
+    or standard's number, each quoted as the whole word around the digit, as the writer typed it."""
+    return [token for token, _, _ in _typed_number_spans(text)]
 
 
 # Counts from two up written as words; "one" is left to ordinary phrasing.
@@ -481,10 +487,33 @@ def _check_unit_after(
     unit = found[0].unit
     if not repeats_unit(unit, "".join(following)):
         return []
+    after = "".join(following)
     return [CheckFailure(
         "references",
-        f"Finding {node.attrs.name!r} prints with its unit, {unit!r}; the words after it repeat the unit.", path,
+        f"Finding {node.attrs.name!r} prints with its unit, {unit!r}; the words after it, "
+        f"{_around(after, 0, min(len(after), _CONTEXT_CHARS))}, repeat the unit.",
+        path,
     )]
+
+
+# How many characters either side of a refused word are quoted with it.
+_CONTEXT_CHARS = 30
+
+
+def _around(text: str, at: int, length: int) -> str:
+    """The words around ``text[at:at + length]``, quoted, so a writer can find what was refused."""
+    if at < 0:
+        return '"' + " ".join(text.split())[: 2 * _CONTEXT_CHARS] + '"'
+    left, right = max(0, at - _CONTEXT_CHARS), min(len(text), at + length + _CONTEXT_CHARS)
+    # Whole words only: drop a word the cut falls inside.
+    if left > 0 and not text[left - 1].isspace():
+        space = next((i for i in range(left, at) if text[i].isspace()), -1)
+        left = space + 1 if space >= 0 else left
+    if right < len(text) and not text[right].isspace():
+        space = next((i for i in range(right - 1, at + length - 1, -1) if text[i].isspace()), -1)
+        right = space if space >= 0 else right
+    snippet = " ".join(text[left:right].split())
+    return '"' + ("…" if left > 0 else "") + snippet + ("…" if right < len(text) else "") + '"'
 
 
 # A sentence's last mark, then any closing quotes or brackets.
@@ -516,13 +545,21 @@ def _check_model_text(body: SectionBody, current: SectionBody | None) -> list[Ch
     }
 
     def check(text: str, path: str) -> None:
+        for token, at, length in _typed_number_spans(text):
+            failures.append(CheckFailure(
+                "numbers",
+                f"{token!r}, in {_around(text, at, length)}, is a number typed as text; "
+                "a value must be a finding reference.",
+                path,
+            ))
         failures.extend(
-            CheckFailure("numbers", f"{token!r} is a number typed as text; a value must be a finding reference.", path)
-            for token in typed_numbers(text)
-        )
-        failures.extend(
-            CheckFailure("numbers", f"{word!r} is a count written as a word; a count must be a finding reference.", path)
-            for word in number_words(text)
+            CheckFailure(
+                "numbers",
+                f"{match.group(0)!r}, in {_around(text, match.start(), len(match.group(0)))}, is a count written "
+                "as a word; a count must be a finding reference.",
+                path,
+            )
+            for match in _NUMBER_WORDS.finditer(text)
         )
 
     for path, container in _containers(body):

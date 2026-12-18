@@ -8,7 +8,7 @@ with the problems; a second one fails with fixed wording.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -19,6 +19,7 @@ from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.trace import FailureCategory, StepFailure
 from tta_backend.harness.workflows.agent import Prompt, ask_structured, value_json
 from tta_backend.harness.writing.evidence import Evidence, outline_view
+from tta_backend.harness.writing.port import DeskArtifact
 from tta_backend.harness.writing.recording import usage_view
 
 OUTLINE_STEP = "document.outline"
@@ -64,7 +65,9 @@ SYSTEM = (
     "You plan a report written from results already in this conversation. Propose the document's title and its "
     "sections in order. Each section has a title, the ids of the listed runs it draws on, and one short guidance "
     "line saying what it should cover. When the request names sections, use them as written, in its order. "
-    "Use only run ids from the list. An overview, summary or conclusion section draws on every listed run; any "
+    "Use only run ids from the list. A section the request asks for, such as a table or a figure, draws on the "
+    "runs whose tables or figures hold it; never fold a requested table or figure into another section. "
+    "An overview, summary or conclusion section draws on every listed run; any "
     "other section no run supports gets no run ids. Do not write the report itself. "
     f"Give your answer by calling {OUTLINE_TOOL} once."
 )
@@ -122,9 +125,10 @@ def outline_prompt(
     previous: Outline | None = None,
     change: str | None = None,
     problems: Sequence[str] = (),
+    artifacts: Mapping[str, DeskArtifact] | None = None,
 ) -> Prompt:
     lines = [f"Request: {request}", "", "Runs:"]
-    lines.extend(value_json(outline_view(run)) for run in runs)
+    lines.extend(value_json(outline_view(run, artifacts)) for run in runs)
     if previous is not None and change is not None:
         lines.extend(["", f"Current outline: {value_json(previous.model_dump(mode='json'))}",
                       f"The user's changes: {change}", REVISE])
@@ -151,13 +155,16 @@ async def propose_outline(
     previous: Outline | None = None,
     change: str | None = None,
     backoff: Backoff = DEFAULT_BACKOFF,
+    artifacts: Mapping[str, DeskArtifact] | None = None,
 ) -> Outline | str:
     """The checked outline, or the fixed reason none was proposed. Each model call is an ``agent``
     entry of step ``OUTLINE_STEP`` recording ``revision``, 0 for the first proposal."""
     eligible = {run.run_id for run in runs}
     problems: list[str] = []
     for attempt in (1, 2):
-        prompt = outline_prompt(request, runs, previous=previous, change=change, problems=problems)
+        prompt = outline_prompt(
+            request, runs, previous=previous, change=change, problems=problems, artifacts=artifacts,
+        )
         params = {"revision": revision, "attempt": attempt, "runs": len(runs)}
         try:
             async with env.recorder.step(kind="agent", step=OUTLINE_STEP, params=params) as scope:

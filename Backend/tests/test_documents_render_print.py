@@ -60,8 +60,9 @@ def map_rows(count: int) -> list[dict[str, Any]]:
     ]
 
 
-def map_table(source: HandleRecord, run_id: str, count: int = 3) -> dict[str, Any]:
+def map_table(source: HandleRecord, run_id: str, count: int = 3, day: str | None = None) -> dict[str, Any]:
     rows = map_rows(count)
+    start, end = (day, day) if day is not None else ("2026-07-15", "2026-07-17")
     return {
         "title": "Ozone 8-hour by AQI category, New Jersey",
         "columns": list(rows[0]),
@@ -70,7 +71,7 @@ def map_table(source: HandleRecord, run_id: str, count: int = 3) -> dict[str, An
             "has_coordinates": True,
             "source_handles": [source.id],
             "sources": [{"handle": source.id, "kind": "table", "product": "EPA AQS", "quantity": "Ozone MDA8",
-                         "unit": "ppm", "period": {"start": "2026-07-15", "end": "2026-07-17"}}],
+                         "unit": "ppm", "period": {"start": start, "end": end}}],
             "colouring": {"method": "aqi_category", "pollutant": "o3", "averaging_period": "8-hour", "unit": "ppm",
                           "legend": legend("o3", "8-hour")},
             "run_id": run_id,
@@ -210,6 +211,20 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(drawn[0]["width_in"], 3.25)
         self.assertEqual(captions(data)[0].split(". ")[1], "(a) Ozone 8-hour by AQI category, New Jersey; (b) Ozone 8-hour by AQI category, New Jersey; (c) Ozone 8-hour by AQI category, New Jersey")
         self.assertIn("at 5 monitors", captions(data)[0])
+
+    async def test_panels_of_one_title_are_labelled_by_their_days(self):
+        for index, day in enumerate(("2026-07-15", "2026-07-16", "2026-07-17"), start=4):
+            self.tables[f"tbl_00000000000{index}"] = map_table(self.summary, self.run_id, day=day)
+
+        with mock.patch("tta_backend.documents.render_docx.print_png", fake_print):
+            data = await self.render(FigureRef(attrs=FigureAttrs(
+                charts=("tbl_000000000004", "tbl_000000000005", "tbl_000000000006"), caption="One panel per day.",
+            )))
+
+        self.assertEqual(captions(data), [
+            "Figure 1. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16; (c) July 17. "
+            "Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary). One panel per day.",
+        ])
 
     async def test_a_report_table_prints_every_row_of_its_source_handle(self):
         with mock.patch("tta_backend.documents.render_docx.print_png", fake_print):

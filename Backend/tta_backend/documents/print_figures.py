@@ -55,6 +55,8 @@ PRINT_DPI = 300
 TEXT_WIDTH_IN = 6.5
 PANEL_GAP_IN = 0.2
 MAX_LABELLED_SITES = 12
+# A panel is half as wide, so its labels collide sooner.
+MAX_PANEL_LABELLED_SITES = 6
 
 Extent = tuple[float, float, float, float]  # (west, east, south, north), cartopy's order
 
@@ -464,7 +466,7 @@ def _draw_monitor_map(payload: Mapping[str, Any], width_in: float, extent: Exten
             [float(row["longitude"]) for row in empty], [float(row["latitude"]) for row in empty], s=size,
             facecolors="white", edgecolors=NO_VALUE_EDGE, linewidths=0.8, transform=ccrs.PlateCarree(), zorder=4,
         )
-    if len(rows) <= MAX_LABELLED_SITES:
+    if len(rows) <= (MAX_LABELLED_SITES if full else MAX_PANEL_LABELLED_SITES):
         halo = [patheffects.withStroke(linewidth=1.6, foreground="white")]
         for row in rows:
             x, y = ax.projection.transform_point(float(row["longitude"]), float(row["latitude"]), ccrs.PlateCarree())
@@ -724,6 +726,7 @@ async def print_png(payload: Mapping[str, Any], *, width_in: float = TEXT_WIDTH_
 __all__ = [
     "MAP_KINDS",
     "MAX_LABELLED_SITES",
+    "MAX_PANEL_LABELLED_SITES",
     "PANEL_GAP_IN",
     "PRINT_DPI",
     "TEXT_WIDTH_IN",

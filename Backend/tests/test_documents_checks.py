@@ -174,8 +174,10 @@ class NumberWordTests(ChecksBase):
     async def test_counts_from_two_up_written_as_words_are_refused(self):
         failures = await self.check(body(para(text("Of these, five monitors lie outside; Two days exceeded."))))
         self.assertEqual([(f.check, f.message) for f in failures], [
-            ("numbers", "'five' is a count written as a word; a count must be a finding reference."),
-            ("numbers", "'Two' is a count written as a word; a count must be a finding reference."),
+            ("numbers", "'five', in \"Of these, five monitors lie outside; Two…\", is a count written as a word; "
+                        "a count must be a finding reference."),
+            ("numbers", "'Two', in \"…five monitors lie outside; Two days exceeded.\", is a count written as a "
+                        "word; a count must be a finding reference."),
         ])
 
     async def test_one_and_words_holding_a_count_are_left(self):
@@ -267,7 +269,8 @@ class RepeatedUnitTests(ChecksBase):
             with self.subTest(after=after):
                 self.assert_one(
                     await self.written(name, after), "references",
-                    f"Finding {name!r} prints with its unit, {unit!r}; the words after it repeat the unit.",
+                    f"Finding {name!r} prints with its unit, {unit!r}; the words after it, "
+                    f"\"{after.strip()}\", repeat the unit.",
                     "/content/0/content/1",
                 )
 
@@ -435,20 +438,34 @@ class ExternalFigureTests(ChecksBase):
         self.assertEqual(await self.check(self.external(), author="user", run_ids=[]), [])
 
 
+REACHED_85 = "'85', in \"Ozone reached 85 ppb.\", is a number typed as text; a value must be a finding reference."
+
+
 class NumberTests(ChecksBase):
+    async def test_a_refusal_quotes_the_word_it_refused_not_an_earlier_match(self):
+        failures = await self.check(body(para(text("Since 2018 the site logged 8 days."))))
+        self.assert_one(
+            failures, "numbers",
+            "'8', in \"Since 2018 the site logged 8 days.\", is a number typed as text; a value must be a finding "
+            "reference.",
+        )
+        long = "Readings in 2018 and later showed the same pattern across the region; then 8 monitors failed."
+        [failure] = await self.check(body(para(text(long))))
+        self.assertIn('"…across the region; then 8 monitors failed."', failure.message)
+
     async def test_a_typed_value_is_refused_and_quoted(self):
         failures = await self.check(body(para(text("Ozone reached 85 ppb."))))
         self.assert_one(
-            failures, "numbers", "'85' is a number typed as text; a value must be a finding reference.", "/content/0",
+            failures, "numbers", REACHED_85, "/content/0",
         )
 
     async def test_every_typed_value_is_reported(self):
         failures = await self.check(body(para(text("3 monitors saw 85 ppb, 12% above 2023."))))
-        self.assertEqual([f.message.split(" is ")[0] for f in failures], ["'3'", "'85'", "'12%'"])
+        self.assertEqual([f.message.split(", in ")[0] for f in failures], ["'3'", "'85'", "'12%'"])
 
     async def test_a_number_split_by_marks_is_still_one_token(self):
         failures = await self.check(body(para(text("Ozone reached 8", "bold"), text("5 ppb."))))
-        self.assertEqual([f.message.split(" is ")[0] for f in failures], ["'85'"])
+        self.assertEqual([f.message.split(", in ")[0] for f in failures], ["'85'"])
 
     async def test_a_person_may_type_numbers(self):
         self.assertEqual(await self.check(body(para(text("Ozone reached 85 ppb."))), author="user"), [])
@@ -473,7 +490,7 @@ class NumberTests(ChecksBase):
                 failures = await self.check(body(para(text("Ozone reached 85 ppb."), edited=True)), author=author)
                 self.assertEqual([(f.check, f.message, f.path) for f in failures], [
                     ("shape", EDITED, "/content/0"),
-                    ("numbers", "'85' is a number typed as text; a value must be a finding reference.", "/content/0"),
+                    ("numbers", REACHED_85, "/content/0"),
                 ])
 
     async def test_a_person_s_paragraph_changed_by_a_model_is_refused(self):
@@ -493,7 +510,7 @@ class NumberTests(ChecksBase):
     async def test_gap_text_is_checked_for_a_model(self):
         gap = SectionBody.gap("Data for 3 monitors", "The run returned 0 rows on June 1, 2024.")
         failures = await self.check(gap, run_ids=[])
-        self.assertEqual([(f.message.split(" is ")[0], f.path) for f in failures], [("'3'", "/content/0"), ("'0'", "/content/0")])
+        self.assertEqual([(f.message.split(", in ")[0], f.path) for f in failures], [("'3'", "/content/0"), ("'0'", "/content/0")])
         self.assertEqual(await self.check(gap, run_ids=[], author="user"), [])
 
     async def test_headings_and_list_paragraphs_are_checked(self):
@@ -502,13 +519,13 @@ class NumberTests(ChecksBase):
             BulletList(content=(ListItem(content=(para(text("Day 6 was worst.")),)),)),
         )
         failures = await self.check(revision)
-        self.assertEqual([(f.message.split(" is ")[0], f.path) for f in failures], [
+        self.assertEqual([(f.message.split(", in ")[0], f.path) for f in failures], [
             ("'5'", "/content/0"), ("'6'", "/content/1/content/0/content/0"),
         ])
 
     async def test_captions_are_checked(self):
         failures = await self.check(body(figure(CHART, caption="Ozone above 70 ppb."), table(caption="Top 10 days.")))
-        self.assertEqual([(f.message.split(" is ")[0], f.path) for f in failures], [("'70'", "/content/0"), ("'10'", "/content/1")])
+        self.assertEqual([(f.message.split(", in ")[0], f.path) for f in failures], [("'70'", "/content/0"), ("'10'", "/content/1")])
 
     async def test_section_numbers_must_be_section_references(self):
         self.assertEqual([f.check for f in await self.check(body(para(text("See Section 6.4."))))], ["numbers"])

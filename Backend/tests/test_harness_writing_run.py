@@ -37,7 +37,7 @@ from tta_backend.harness.workflows.runner import (
 from tta_backend.harness.writing.draft import Draft
 from tta_backend.harness.writing.evidence import DOCUMENT_STEP, eligible_runs
 from tta_backend.harness.writing.outline import OUTLINE_FAILED, OUTLINE_INVALID, OUTLINE_STEP, outline_prompt
-from tta_backend.harness.writing.evidence import Evidence, writer_view
+from tta_backend.harness.writing.evidence import Evidence, outline_view, writer_view
 from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Proposed, SectionBusy
 from tta_backend.harness.writing.run import (
     BAD_REPLY,
@@ -164,6 +164,10 @@ class FakeDesk:
 
     def made(self, kind: str) -> list[tuple[Any, ...]]:
         return [call for call in self.calls if call[0] == kind]
+
+    def writes(self) -> list[tuple[Any, ...]]:
+        """Every call but describe, which only reads."""
+        return [call for call in self.calls if call[0] != "describe"]
 
 
 class Responder(ScriptedChatModel):
@@ -336,7 +340,7 @@ class StartTests(WritingCase):
         self.assertIn(f'"run_id": "{first}"', sent)
         self.assertIn('"name": "max ozone", "value": 71, "unit": "ppb"', sent)
         self.assertEqual(self.finished(), ["needs_input"])
-        self.assertEqual(self.desk.calls, [])
+        self.assertEqual(self.desk.writes(), [])
 
     async def test_a_long_request_is_cut_to_a_thousand_characters(self):
         run = await seed(self.context)
@@ -410,7 +414,7 @@ class ReplyTests(WritingCase):
         self.assertIn("Request: Write this up as a report.", sent)
         revisions = [e.params["revision"] for e in await self.entries(paused.trace_id) if e.step == OUTLINE_STEP]
         self.assertEqual(revisions, [0, 1])
-        self.assertEqual(self.desk.calls, [])
+        self.assertEqual(self.desk.writes(), [])
 
     async def test_after_three_revisions_a_change_ends_the_run(self):
         run = await seed(self.context)
@@ -457,7 +461,7 @@ class ReplyTests(WritingCase):
         self.assertEqual(await expire_paused(self.context, cast(Any, None), self.build), (expired.trace_id,))
         saved = await self.context.storage.results.get("user-a", expired.trace_id)
         self.assertEqual((saved.status, saved.reason), ("cancelled", EXPIRED_REASON))
-        self.assertEqual(self.desk.calls, [])
+        self.assertEqual(self.desk.writes(), [])
 
 
 class WriteTests(WritingCase):
@@ -483,7 +487,7 @@ class WriteTests(WritingCase):
         self.assertEqual(result.status, "done", result.reason)
         self.assertEqual((result.documents, result.gaps, result.mode), (("doc_1",), (), Mode.exploratory()))
         self.assertEqual(await self.status(run_id), "done")
-        self.assertEqual(self.desk.calls[:3], [
+        self.assertEqual(self.desk.writes()[:3], [
             ("create", "Ozone report"),
             ("add_section", "doc_1", "s1", "Summary"),
             ("add_section", "doc_1", "s2", "Maps"),
@@ -507,8 +511,9 @@ class WriteTests(WritingCase):
         self.assertIn(f'"cite": {{"run_id": "{first}", "name": "max ozone"}}', summary)
         self.assertIn('"figures": [{"id": "chart_1", "kind": "heatmap", "title": "NO2 map"}]', writer_calls["Maps"])
         self.assertNotIn("chart_ids", writer_calls["Maps"])
+        # Once for the outline, then once for each section.
         self.assertEqual(
-            sorted(self.desk.made("describe")), [("describe", ("chart_1",)), ("describe", ("chart_1",))],
+            sorted(self.desk.made("describe")), [("describe", ("chart_1",))] * 3,
         )
         self.assertEqual(self.model.tools_offered[1:], [["Draft"], ["Draft"]])
 
@@ -528,7 +533,8 @@ class WriteTests(WritingCase):
             result = await self.resume(paused.trace_id, WRITE_IT)
         self.assertEqual((result.status, result.gaps), ("done", ()))
         self.assertEqual(len(self.desk.made("propose")), 1)
-        self.assertEqual(len(self.desk.made("describe")), 1)
+        # Once for the outline, once for the section.
+        self.assertEqual(len(self.desk.made("describe")), 2)
         sent = human(self.model.received[-1])
         self.assertNotIn('"figures"', sent)
         self.assertNotIn('"tables"', sent)
@@ -689,6 +695,33 @@ class PromptRuleTests(unittest.TestCase):
         artifacts = {"chart_1": DeskArtifact("chart_1", "figure", "timeseries", "Daily mean")}
         prompt = writer_prompt("Report", (), "NO2", "", (evidence,), artifacts=artifacts)
         self.assertIn('"figures": [{"id": "chart_1", "kind": "timeseries", "title": "Daily mean"}]', prompt.human)
+
+    def test_the_outline_sees_each_runs_figures_and_tables_by_kind_and_title(self):
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN,
+                        charts=("chart_1", "tbl_bbbbbbbbbbbb", "chart_gone"))
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+        artifacts = {
+            "chart_1": DeskArtifact("chart_1", "figure", "timeseries", "Daily mean"),
+            "tbl_bbbbbbbbbbbb": DeskArtifact("tbl_bbbbbbbbbbbb", "table", "table", "Monitor summary"),
+        }
+
+        view = outline_view(evidence, artifacts)
+        prompt = outline_prompt("Report with a table.", (evidence,), artifacts=artifacts)
+
+        self.assertEqual(view["figures"], [{"kind": "timeseries", "title": "Daily mean"}])
+        self.assertEqual(view["tables"], [{"title": "Monitor summary"}])
+        self.assertNotIn("charts", view)
+        self.assertIn('"tables": [{"title": "Monitor summary"}]', prompt.human)
+        self.assertIn("never fold a requested table or figure into another section", prompt.system)
+
+    def test_the_outline_counts_charts_when_nothing_was_described(self):
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, charts=("chart_1", "chart_2"))
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+
+        view = outline_view(evidence, {})
+
+        self.assertEqual(view["charts"], 2)
+        self.assertNotIn("figures", view)
 
     def test_a_refused_draft_is_told_to_rewrite_the_sentence(self):
         prompt = writer_prompt("Report", (), "NO2", "", (), failures=["references: no finding named 'x'."])
