@@ -8,8 +8,12 @@ from tests.test_artifact_store import FakeArtifactRepository
 from tta_backend.documents.checks import (
     ALLOWED_NUMERIC_NAMES,
     CheckFailure,
+    UNFINISHED,
     StoreReferenceReader,
     check_revision,
+    ends_sentence,
+    number_words,
+    repeats_unit,
     typed_numbers,
 )
 from tta_backend.documents.model import Section
@@ -158,6 +162,125 @@ class ChecksBase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failures[0].path, path)
 
 
+class NumberWordTests(ChecksBase):
+    async def test_counts_from_two_up_written_as_words_are_refused(self):
+        failures = await self.check(body(para(text("Of these, five monitors lie outside; Two days exceeded."))))
+        self.assertEqual([(f.check, f.message) for f in failures], [
+            ("numbers", "'five' is a count written as a word; a count must be a finding reference."),
+            ("numbers", "'Two' is a count written as a word; a count must be a finding reference."),
+        ])
+
+    async def test_one_and_words_holding_a_count_are_left(self):
+        for line in ("One monitor recorded no readings.", "Readings were often higher.",
+                     "Tender notes.", "The network expanded twofold."):
+            with self.subTest(line=line):
+                self.assertEqual(number_words(line), [])
+
+    async def test_compounds_and_scales_are_caught(self):
+        self.assertEqual(number_words("twenty-one sites, hundreds of readings, a dozen days"),
+                         ["twenty", "hundreds", "dozen"])
+
+    async def test_captions_are_checked_and_a_person_may_write_them(self):
+        caption = figure(CHART, caption="Readings at three monitors.")
+        self.assertEqual([f.check for f in await self.check(body(caption))], ["numbers"])
+        self.assertEqual(await self.check(body(para(text("Three monitors."))), author="user"), [])
+
+
+class UnfinishedParagraphTests(ChecksBase):
+    async def test_a_model_paragraph_without_a_last_mark_is_refused(self):
+        for author in ("writer", "reviewer"):
+            for nodes in (
+                (text("The map displays the time mean of the grid from"),),
+                (text("Ozone peaked at "), finding(self.run)),
+                (text("Ozone peaked at "), finding(self.run), text(" ")),
+            ):
+                with self.subTest(author=author, nodes=nodes):
+                    self.assert_one(await self.check(body(para(*nodes)), author=author), "shape", UNFINISHED, "/content/0")
+
+    async def test_finished_paragraphs_are_accepted(self):
+        for ending in (".", "!", "?", ":", "…", ".)", ".”", ". "):
+            with self.subTest(ending=ending):
+                revision = body(para(text("Ozone peaked at "), finding(self.run), text(ending)))
+                self.assertEqual(await self.check(revision), [])
+
+    async def test_every_unfinished_paragraph_is_reported(self):
+        failures = await self.check(body(para(text("Ozone rose.")), para(text("PM2.5 fell")), para(text("NO2 rose"))))
+        self.assertEqual([f.path for f in failures], ["/content/1", "/content/2"])
+
+    async def test_list_items_headings_and_empty_paragraphs_need_no_last_mark(self):
+        revision = body(
+            Heading(attrs=HeadingAttrs(level=2), content=(text("Ozone"),)),
+            BulletList(content=(ListItem(content=(para(text("Peak: "), finding(self.run)),)),)),
+            para(text("Ozone rose.")),
+            para(),
+        )
+        self.assertEqual(await self.check(revision), [])
+
+    async def test_a_person_may_leave_one_unfinished(self):
+        self.assertEqual(await self.check(body(para(text("Draft in progress"))), author="user"), [])
+
+    async def test_a_carried_through_person_s_paragraph_is_not_checked(self):
+        theirs = para(text("Staff to finish this"), edited=True)
+        self.assertEqual(await self.check(body(theirs, para(text("Ozone rose."))), current=body(theirs)), [])
+
+    def test_ends_sentence(self):
+        self.assertTrue(ends_sentence(para()))
+        self.assertTrue(ends_sentence(para(text("Done."))))
+        self.assertFalse(ends_sentence(para(text("Done. "), finding(run_id()))))
+        self.assertFalse(ends_sentence(para(text("grid from"))))
+
+
+class RepeatedUnitTests(ChecksBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.counts = run_id()
+        self.reader.add(USER, Result(
+            status="done", mode=Mode.draft("monitor-readings", 4), trace_id=self.counts, charts=(),
+            findings=(
+                Finding(name="monitors_found", value=10, unit="monitors", source_handle="h_1"),
+                Finding(name="exceedance_days", value=2, unit="days", source_handle="h_1"),
+                Finding(name="monitor_days_exceeding", value=20, unit="monitor-days", source_handle="h_1"),
+                Finding(name="reading_mean", value=70.7, unit="ug/m3", source_handle="h_1"),
+                Finding(name="note", value="smoke", source_handle="h_1"),
+            ),
+        ))
+
+    async def written(self, name: str, after: str, author: str = "writer") -> list[CheckFailure]:
+        revision = body(para(text("It saw "), finding(self.counts, name), text(after)))
+        return await self.check(revision, run_ids=[self.counts], author=author)
+
+    async def test_a_unit_typed_again_after_its_reference_is_refused(self):
+        for name, after, unit in (
+            ("exceedance_days", " days during the period.", "days"),
+            ("monitors_found", " PM2.5 monitors and more.", "monitors"),
+            ("monitor_days_exceeding", " individual monitor-day readings.", "monitor-days"),
+            ("reading_mean", " µg/m³ on average.", "ug/m3"),
+        ):
+            with self.subTest(after=after):
+                self.assert_one(
+                    await self.written(name, after), "references",
+                    f"Finding {name!r} prints with its unit, {unit!r}; the words after it repeat the unit.",
+                    "/content/0/content/1",
+                )
+
+    async def test_the_unit_further_on_or_none_typed_is_accepted(self):
+        for name, after in (
+            ("monitors_found", " across the state, more than the other monitors."),
+            ("exceedance_days", ", above the standard."),
+            ("note", " notes in the notes."),
+        ):
+            with self.subTest(after=after):
+                self.assertEqual(await self.written(name, after), [])
+
+    async def test_a_person_may_repeat_it(self):
+        self.assertEqual(await self.written("exceedance_days", " days.", author="user"), [])
+
+    def test_units_compare_loosely(self):
+        self.assertTrue(repeats_unit("monitors", "monitor readings"))
+        self.assertTrue(repeats_unit("ug/m3", "(μg/m³)"))
+        self.assertFalse(repeats_unit("ppm", "parts per million"))
+
+
 class CleanRevisionTests(ChecksBase):
     async def test_a_body_of_every_reference_passes(self):
         revision = body(
@@ -185,7 +308,7 @@ class ShapeTests(ChecksBase):
 class FindingReferenceTests(ChecksBase):
     async def test_a_finding_from_a_run_the_revision_does_not_name_is_refused(self):
         stranger = self.reader.add(USER, result(run_id())).trace_id
-        failures = await self.check(body(para(text("Peak "), finding(stranger))))
+        failures = await self.check(body(para(text("Peak "), finding(stranger), text("."))))
         self.assert_one(
             failures, "references",
             f"Finding 'peak ozone' is from run {stranger}, which this revision does not name.",
@@ -197,7 +320,7 @@ class FindingReferenceTests(ChecksBase):
         missing = run_id()
         for run in (theirs, missing):
             with self.subTest(run=run):
-                failures = await self.check(body(para(finding(run))), run_ids=[run])
+                failures = await self.check(body(para(finding(run), text("."))), run_ids=[run])
                 self.assert_one(failures, "ownership", f"Run {run} has no result you can read.")
 
     async def test_a_named_run_without_a_result_is_refused_even_unreferenced(self):
@@ -206,18 +329,18 @@ class FindingReferenceTests(ChecksBase):
         self.assert_one(failures, "ownership", f"Run {missing} has no result you can read.")
 
     async def test_a_name_with_no_finding_is_refused(self):
-        failures = await self.check(body(para(finding(self.run, "mean ozone"))))
+        failures = await self.check(body(para(finding(self.run, "mean ozone"), text("."))))
         self.assert_one(failures, "references", f"Run {self.run} has no finding named 'mean ozone'.")
 
     async def test_a_name_matching_two_findings_is_refused(self):
         twice = self.reader.add(USER, result(run_id(), findings=("peak", "peak"))).trace_id
-        failures = await self.check(body(para(finding(twice, "peak"))), run_ids=[twice])
+        failures = await self.check(body(para(finding(twice, "peak"), text("."))), run_ids=[twice])
         self.assert_one(
             failures, "references", f"Run {twice} has 2 findings named 'peak'; a reference must pick out one.",
         )
 
     async def test_names_match_exactly(self):
-        failures = await self.check(body(para(finding(self.run, "Peak ozone"))))
+        failures = await self.check(body(para(finding(self.run, "Peak ozone"), text("."))))
         self.assertEqual([f.check for f in failures], ["references"])
 
     async def test_a_finding_inside_a_list_is_checked(self):
@@ -267,9 +390,9 @@ class FigureAndTableReferenceTests(ChecksBase):
 
 class SectionReferenceTests(ChecksBase):
     async def test_a_key_the_document_has_passes_and_one_it_lacks_is_refused(self):
-        known = body(para(text("See "), SectionRef(attrs=SectionAttrs(key="overview/introduction"))))
+        known = body(para(text("See "), SectionRef(attrs=SectionAttrs(key="overview/introduction")), text(".")))
         self.assertEqual(await self.check(known), [])
-        unknown = body(para(text("See "), SectionRef(attrs=SectionAttrs(key="overview/missing"))))
+        unknown = body(para(text("See "), SectionRef(attrs=SectionAttrs(key="overview/missing")), text(".")))
         self.assert_one(await self.check(unknown), "references", "The document has no section 'overview/missing'.")
 
 
@@ -424,7 +547,7 @@ class ModeTests(ChecksBase):
         for kind, min_mode, ok in cases:
             with self.subTest(kind=kind, min_mode=min_mode):
                 run = self.reader.add(USER, result(run_id(), mode=kind)).trace_id  # type: ignore[arg-type]
-                failures = await self.check(body(para(finding(run))), run_ids=[run], min_mode=min_mode)  # type: ignore[arg-type]
+                failures = await self.check(body(para(finding(run), text("."))), run_ids=[run], min_mode=min_mode)  # type: ignore[arg-type]
                 if ok:
                     self.assertEqual(failures, [])
                 else:
@@ -441,7 +564,7 @@ class ModeTests(ChecksBase):
 
     async def test_an_unreferenced_low_result_is_not_refused(self):
         low = self.reader.add(USER, result(run_id(), mode="exploratory", charts=())).trace_id
-        self.assertEqual(await self.check(body(para(finding(self.run))), run_ids=[self.run, low]), [])
+        self.assertEqual(await self.check(body(para(finding(self.run), text("."))), run_ids=[self.run, low]), [])
 
     async def test_a_chart_in_a_good_and_a_low_result_takes_the_good_one(self):
         low = self.reader.add(USER, result(run_id(), mode="exploratory")).trace_id
@@ -451,14 +574,15 @@ class ModeTests(ChecksBase):
         for status in ("failed", "insufficient_evidence", "incomplete", "needs_input"):
             with self.subTest(status=status):
                 run = self.reader.add(USER, result(run_id(), status=status)).trace_id  # type: ignore[arg-type]
-                failures = await self.check(body(para(finding(run))), run_ids=[run])
+                failures = await self.check(body(para(finding(run), text("."))), run_ids=[run])
                 self.assert_one(
                     failures, "mode", f"Run {run} ended {status}; only a finished run's result can be referred to.",
                 )
 
     async def test_a_result_is_reported_once_however_often_it_is_referred_to(self):
         run = self.reader.add(USER, result(run_id(), mode="exploratory")).trace_id
-        failures = await self.check(body(para(finding(run)), para(finding(run)), figure(CHART)), run_ids=[run])
+        twice = body(para(finding(run), text(".")), para(finding(run), text(".")), figure(CHART))
+        failures = await self.check(twice, run_ids=[run])
         self.assertEqual([f.check for f in failures], ["mode"])
 
 
@@ -468,7 +592,7 @@ class CollectsEveryFailureTests(ChecksBase):
         self.reader.own_chart(CHART, OTHER)
         revision = body(
             para(text("Ozone reached 85 ppb; "), finding(low, "low"), finding(self.run, "absent"),
-                 SectionRef(attrs=SectionAttrs(key="nowhere"))),
+                 SectionRef(attrs=SectionAttrs(key="nowhere")), text(".")),
             figure(CHART),
             ExternalFigure(attrs=ExternalFigureAttrs(asset="upload-1", source="NOAA")),
         )

@@ -74,6 +74,14 @@ class SectionLocked(Exception):
         self.section_id = section_id
 
 
+class SectionLeased(Exception):
+    """Another run holds a live lease on the section."""
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__(f"section is leased to another run: {section_id}")
+        self.section_id = section_id
+
+
 @dataclass(frozen=True, kw_only=True)
 class Document:
     id: str
@@ -106,6 +114,15 @@ class Section:
     lease_expires_at: datetime.datetime | None = None
     locked_by_user: str | None = None
     stale_reason: str | None = None
+
+
+def holds_lease(section: Section, run_id: str, now: datetime.datetime) -> bool:
+    """Whether ``run_id`` holds a lease on the section that has not expired at ``now``."""
+    return (
+        section.lease_run_id == run_id
+        and section.lease_expires_at is not None
+        and section.lease_expires_at > now
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -186,4 +203,18 @@ class DocumentStore(Protocol):
         document's ``updated_at`` moves on commit. Checks are the caller's; this
         only stores.
         """
+        ...
+
+    async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
+        """Lease the section to ``run_id`` for ``seconds`` and return it.
+
+        SectionLocked when a person holds the section; SectionLeased when
+        another run's lease has not expired. A run's own lease is renewed and
+        an expired one is taken over. SectionNotFound for a missing section
+        and for one in another user's document alike.
+        """
+        ...
+
+    async def release_lease(self, user_id: str, section_id: str, *, run_id: str) -> None:
+        """End ``run_id``'s lease; a lease held by another run, or none, and a missing section, change nothing."""
         ...

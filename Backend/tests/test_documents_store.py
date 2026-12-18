@@ -1,12 +1,14 @@
 """The document store's behaviour, written once and run against each store."""
 import asyncio
 import dataclasses
+import datetime
 import unittest
 
 from tta_backend.documents.model import (
     DocumentNotFound,
     DuplicateSectionKey,
     RevisionNotFound,
+    SectionLeased,
     SectionLocked,
     SectionNotFound,
     SectionStatus,
@@ -358,6 +360,81 @@ class DocumentStoreContract:
         self.assertEqual(got.current_revision, committed.id)
         states = [r.state for r in await self.store.revisions("user-a", section.id)]
         self.assertEqual(sorted(states), ["committed", "suggested", "suggested", "suggested"])
+
+    async def test_a_claim_leases_the_section_to_the_run(self):
+        _, section = await self.make_section()
+        before = datetime.datetime.now(datetime.UTC)
+        claimed = await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        self.assertEqual(claimed.lease_run_id, "run-1")
+        assert claimed.lease_expires_at is not None
+        self.assertGreater(claimed.lease_expires_at, before + datetime.timedelta(seconds=59))
+        got = await self.store.get_section("user-a", section.id)
+        self.assertEqual((got.lease_run_id, got.lease_expires_at), (claimed.lease_run_id, claimed.lease_expires_at))
+
+    async def test_a_live_lease_refuses_another_run_but_renews_for_its_own(self):
+        _, section = await self.make_section()
+        first = await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        with self.assertRaises(SectionLeased):
+            await self.store.claim_lease("user-a", section.id, run_id="run-2", seconds=60)
+        renewed = await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=120)
+        assert first.lease_expires_at is not None and renewed.lease_expires_at is not None
+        self.assertGreater(renewed.lease_expires_at, first.lease_expires_at)
+        self.assertEqual((await self.store.get_section("user-a", section.id)).lease_run_id, "run-1")
+
+    async def test_an_expired_lease_can_be_taken(self):
+        _, section = await self.make_section()
+        await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=0)
+        taken = await self.store.claim_lease("user-a", section.id, run_id="run-2", seconds=60)
+        self.assertEqual(taken.lease_run_id, "run-2")
+
+    async def test_a_section_a_person_holds_cannot_be_leased(self):
+        _, section = await self.make_section()
+        await self.force_lock(section.id, "user-a")
+        with self.assertRaises(SectionLocked):
+            await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        self.assertIsNone((await self.store.get_section("user-a", section.id)).lease_run_id)
+
+    async def test_only_the_holder_releases_a_lease(self):
+        _, section = await self.make_section()
+        await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        await self.store.release_lease("user-a", section.id, run_id="run-2")
+        self.assertEqual((await self.store.get_section("user-a", section.id)).lease_run_id, "run-1")
+        await self.store.release_lease("user-a", section.id, run_id="run-1")
+        got = await self.store.get_section("user-a", section.id)
+        self.assertEqual((got.lease_run_id, got.lease_expires_at), (None, None))
+        claimed = await self.store.claim_lease("user-a", section.id, run_id="run-2", seconds=60)
+        self.assertEqual(claimed.lease_run_id, "run-2")
+        # Releasing again, or a section that is not there, changes nothing.
+        await self.store.release_lease("user-a", section.id, run_id="run-1")
+        await self.store.release_lease("user-a", "sec_" + "0" * 32, run_id="run-1")
+
+    async def test_another_users_section_is_not_found_for_a_lease(self):
+        _, section = await self.make_section()
+        with self.assertRaises(SectionNotFound):
+            await self.store.claim_lease("user-b", section.id, run_id="run-1", seconds=60)
+        await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        await self.store.release_lease("user-b", section.id, run_id="run-1")
+        self.assertEqual((await self.store.get_section("user-a", section.id)).lease_run_id, "run-1")
+
+    async def test_a_lease_does_not_change_the_text_or_the_version(self):
+        _, section = await self.make_section()
+        await self.store.add_revision("user-a", section.id, body=prose(), base_version=0, author_kind="user")
+        await self.store.claim_lease("user-a", section.id, run_id="run-1", seconds=60)
+        got = await self.store.get_section("user-a", section.id)
+        self.assertEqual((got.version, got.status), (1, "draft"))
+        committed = await self.store.add_revision("user-a", section.id, body=prose("two"), base_version=1, author_kind="writer")
+        self.assertEqual(committed.state, "committed")
+
+    async def test_racing_claims_have_one_winner(self):
+        _, section = await self.make_section()
+        outcomes = await asyncio.gather(
+            *(self.store.claim_lease("user-a", section.id, run_id=f"run-{i}", seconds=60) for i in range(8)),
+            return_exceptions=True,
+        )
+        winners = [o for o in outcomes if not isinstance(o, BaseException)]
+        self.assertEqual(len(winners), 1)
+        self.assertTrue(all(isinstance(o, SectionLeased) for o in outcomes if isinstance(o, BaseException)))
+        self.assertEqual((await self.store.get_section("user-a", section.id)).lease_run_id, winners[0].lease_run_id)
 
 
 class InMemoryDocumentStoreTests(DocumentStoreContract, unittest.IsolatedAsyncioTestCase):

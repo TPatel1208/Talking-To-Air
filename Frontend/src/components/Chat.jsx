@@ -14,6 +14,7 @@ import VariableChoicePicker from './VariableChoicePicker'
 import QuestionPicker from './QuestionPicker'
 import ModeBadge from './ModeBadge'
 import ResultActions from './ResultActions'
+import DocumentActions from './DocumentActions'
 import { answerBadge, modeBadge } from '../utils/resultMode'
 import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
@@ -391,6 +392,8 @@ function MessageBubble({
         {!isUser && !msg.isLoading && (
           <ResultActions results={msg.results} onOpenConnectors={onOpenConnectors} />
         )}
+
+        {!isUser && !msg.isLoading && <DocumentActions documents={msg.documents} />}
 
         {/* The deterministic variable-choice picker — shown when the
             resolver couldn't confidently choose. Clicking a candidate sends

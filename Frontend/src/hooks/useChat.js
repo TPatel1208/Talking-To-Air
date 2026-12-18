@@ -4,6 +4,7 @@ import { applyWorkflowEvent, INITIAL_WORKFLOW_STATE } from '../utils/workflowSta
 import { extractSuggestedFollowups } from '../utils/followups'
 import { hydrateHistoryMessage, normalizeResults } from '../utils/resultMode'
 import { extractVariableChoice } from '../utils/variableChoice'
+import { normalizeDocuments } from '../utils/documentDownload'
 import { extractQuestion } from '../utils/pausedQuestion.js'
 import { pausedRunFields } from '../utils/pausedRuns.js'
 import { classifyHistoryFetchFailure, historyStateReducer } from '../utils/historyLoad'
@@ -449,6 +450,7 @@ export function useChat(onJobProgress) {
           suggestedFollowups: extractSuggestedFollowups(data),
           label: typeof data.label === 'string' ? data.label : null,
           results: normalizeResults(data.results),
+          documents: normalizeDocuments(data.documents),
           // The deterministic variable-choice picker, when the resolver
           // couldn't confidently choose. null the vast majority of turns.
           variableChoice: extractVariableChoice(data),
@@ -531,6 +533,7 @@ export function useChat(onJobProgress) {
     charts: [],
     artifacts: [],
     suggestedFollowups: [],
+    documents: [],
     variableChoice: null,
     question: null,
     isLoading: true,

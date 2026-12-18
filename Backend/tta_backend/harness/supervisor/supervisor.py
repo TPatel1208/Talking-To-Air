@@ -101,6 +101,8 @@ from tta_backend.harness.workflows.runner import (
     cancel_paused,
     expire_paused,
 )
+from tta_backend.harness.writing.evidence import is_document_run
+from tta_backend.harness.writing.run import resume_document
 
 logger = logging.getLogger(__name__)
 
@@ -778,6 +780,10 @@ class Supervisor:
             run = await context.storage.traces.get_run(identity.user_id, answer.run_id)
             if run.conversation_id != identity.conversation_id:
                 raise RunNotFound(answer.run_id)
+            if await is_document_run(context, run.id):
+                return await resume_document(
+                    context, build_env, run.id, answer.value, step=answer.step, backoff=self._backoff,
+                )
             return await self._runner.resume(await build_env(context, run.id), answer.value, step=answer.step)
         except BadAnswer as bad:
             return bad.reason

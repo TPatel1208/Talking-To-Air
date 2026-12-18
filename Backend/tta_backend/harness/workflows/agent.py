@@ -10,6 +10,8 @@ tools besides the one that carries the answer.
 - ``ask_model(choice, ...)``: one agent run through retry and fallback,
   with a wrong-shaped answer retried once. ``Asked.outcome`` says whether an
   answer fit, none did, the models failed, or something else went wrong.
+- ``ask_structured(choice, prompt, schema, correction)``: the same run for
+  any answer schema, which callers outside workflows use too.
 
 Size bounds: each read value is at most ``MAX_READ_BYTES`` of JSON and all of
 them together at most ``MAX_READS_BYTES``.
@@ -220,8 +222,24 @@ async def ask_model(
 ) -> Asked:
     """Ask the step's model for an answer, with retry and fallback around each call.
     With ``choice.prompt_cache`` the system prompt carries a cache breakpoint."""
-    schema = answer_model(returns)
-    correction = _correction(returns)
+    return await ask_structured(
+        choice, prompt, answer_model(returns), _correction(returns), max_retries=max_retries, backoff=backoff,
+    )
+
+
+async def ask_structured(
+    choice: ModelChoice,
+    prompt: Prompt,
+    schema: type[BaseModel],
+    correction: str,
+    *,
+    max_retries: int = 2,
+    backoff: Backoff = DEFAULT_BACKOFF,
+    label: str = "an agent step",
+) -> Asked:
+    """One no-tool model run whose answer must fit ``schema``, given through the
+    tool named after it; a wrong-shaped answer is sent ``correction`` and asked
+    again once. ``label`` names the caller in logs."""
     meter = UsageMeter(choice)
     errors = _ModelErrors()
     agent: Any = create_agent(
@@ -244,9 +262,9 @@ async def ask_model(
     except Exception as exc:
         # The type name only: provider errors can carry request details.
         if exc is errors.last:
-            logger.warning("an agent step's models all failed: %s", type(exc).__name__)
+            logger.warning("%s: every model failed: %s", label, type(exc).__name__)
             return Asked("model_failed", None, meter.usage())
-        logger.error("an agent step's run failed outside its model calls: %s", type(exc).__name__)
+        logger.error("%s: the run failed outside its model calls: %s", label, type(exc).__name__)
         return Asked("internal_error", None, meter.usage())
     answer = state.get("structured_response") if isinstance(state, Mapping) else None
     if not isinstance(answer, schema):

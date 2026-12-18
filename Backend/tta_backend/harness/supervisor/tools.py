@@ -1,4 +1,4 @@
-"""The supervisor's seven tools, built for one turn.
+"""The supervisor's eight tools, built for one turn.
 
 - ``run_workflow(name, inputs)``: a runnable workflow at its latest runnable
   version. Inputs that fail the spec's checks come back with the reason; a
@@ -6,13 +6,16 @@
   fixed message saying not to retry it.
 - ``resume_run(run_id, answer)``: a waiting workflow run whose jobs the
   turn's ledger shows as ready, failed or unchecked, with no answer; or a
-  workflow run the ledger shows waiting on a question, with the answer. Each
-  run is resumed at most once per turn. An answer that does not fit comes
-  back with the fixed reason once per run in a turn; after that the model is
-  told to ask the user again.
+  workflow or document run the ledger shows waiting on a question, with the
+  answer. Each run is resumed at most once per turn. An answer that does not
+  fit comes back with the fixed reason once per run in a turn; after that the
+  model is told to ask the user again.
 - ``cancel_run(run_id)``: a run the ledger shows paused or waiting, finished
   as cancelled. Its provider jobs are not cancelled.
 - ``explore(tasks)``: at most ``MAX_TASKS`` exploration tasks, run together.
+- ``write_document(request)``: a document run written from the
+  conversation's results, at most one per turn. Refused when the context has
+  no document desk or nothing in the conversation can be written up.
 - ``resolve_area``, ``search_datasets``, ``check_availability``: lookups
   through ``invoke``. A turn's lookups share one exploratory run, started on
   the first and closed with ``close`` at the end of the turn.
@@ -73,11 +76,13 @@ from tta_backend.harness.workflows.runner import (
     WorkflowRunner,
     cancel_paused,
 )
+from tta_backend.harness.writing.run import DocumentRefused, resume_document, start_document
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAMES = (
-    "run_workflow", "resume_run", "cancel_run", "explore", "resolve_area", "search_datasets", "check_availability",
+    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "resolve_area", "search_datasets",
+    "check_availability",
 )
 LOOKUPS = {
     "resolve_area": "sources.areas.resolve",
@@ -116,6 +121,8 @@ NOT_CANCELLABLE = (
     "Only a run the session ledger shows as waiting, on the user or on its data, can be cancelled; "
     "this one cannot be cancelled now."
 )
+DOCUMENT_REQUEST = "write_document takes the user's request for the document, in their words."
+ONE_DOCUMENT = "A report was already started this turn; answer from its result."
 TOO_MANY_TASKS = f"An explore call takes 1 to {MAX_TASKS} tasks; split the work or drop a task."
 SPLIT_PLACE = (
     "'{place}' is one part of a place the user joined with '+'. Pass the whole place exactly as the user "
@@ -144,7 +151,7 @@ RUN_WORKFLOW_DESCRIPTION = (
     "or normalise a place. An area input takes a handle from the session ledger or the place in the user's words."
 )
 RESUME_DESCRIPTION = (
-    "Continue a workflow run the session ledger shows as waiting, as its advice for that run says; "
+    "Continue a workflow or document run the session ledger shows as waiting, as its advice for that run says; "
     "not one whose jobs are still running. For a run waiting on a question, give the user's answer as answer."
 )
 CANCEL_DESCRIPTION = (
@@ -159,6 +166,12 @@ EXPLORE_DESCRIPTION = (
     "objective and a bundle, and any handles from the session ledger. Pass places, the variable and dates "
     "exactly as the user wrote them; do not expand, correct or normalise them, code resolves places."
 )
+WRITE_DOCUMENT_DESCRIPTION = (
+    "Start a report written from finished results in this conversation. Code proposes an outline and asks the "
+    "user to confirm or change it; no new data is retrieved, so when no result covers the request, run what it "
+    "needs first and call this once those runs finish."
+)
+REQUEST_FIELD = "The user's request for the document, in their words, including any sections they named."
 TASK_FIELDS = {
     "objective": "What the task must establish, in one or two sentences.",
     "bundle": "analyse retrieves and computes, investigate works on existing handles, find-data learns what data exists.",
@@ -277,6 +290,11 @@ def tool_schemas(workflow_names: Sequence[str], capabilities: CapabilityRegistry
             "properties": {"tasks": {"type": "array", "items": _task_schema(), "minItems": 1, "maxItems": MAX_TASKS}},
             "required": ["tasks"],
         },
+        "write_document": {
+            "type": "object",
+            "properties": {"request": {"type": "string", "description": REQUEST_FIELD}},
+            "required": ["request"],
+        },
     }
     for tool, capability in LOOKUPS.items():
         schemas[tool] = provider_schema(tool_schema(capabilities.get(capability)))
@@ -351,6 +369,7 @@ class TurnTools:
         self._resumed: set[str] = set()
         # Answers that did not fit, by run, this turn.
         self._bad_answers: Counter[str] = Counter()
+        self._document_started = False
         self._lookup_env: RunEnv | None = None
         self._lookup_lock = asyncio.Lock()
         self.lookup_handles: list[str] = []
@@ -366,12 +385,14 @@ class TurnTools:
             "resume_run": self.resume_run,
             "cancel_run": self.cancel_run,
             "explore": self.explore,
+            "write_document": self.write_document,
         }
         descriptions = {
             "run_workflow": RUN_WORKFLOW_DESCRIPTION,
             "resume_run": RESUME_DESCRIPTION,
             "cancel_run": CANCEL_DESCRIPTION,
             "explore": EXPLORE_DESCRIPTION,
+            "write_document": WRITE_DOCUMENT_DESCRIPTION,
         }
         for tool, name in LOOKUPS.items():
             capability = self._capabilities.get(name)
@@ -473,10 +494,10 @@ class TurnTools:
 
     async def resume_run(self, run_id: Any = None, answer: Any = None, **extra: Any) -> str:
         open_run = next((run for run in self._ledger.open_runs if run.run_id == run_id), None)
-        if extra or open_run is None or not open_run.workflow or open_run.run_id in self._resumed:
+        if extra or open_run is None or not (open_run.workflow or open_run.document) or open_run.run_id in self._resumed:
             return _refused(NOT_READY)
         if open_run.status == "needs_input" and answerable(open_run.question, open_run.run_id):
-            return await self._answer(open_run.run_id, answer)
+            return await self._answer(open_run.run_id, answer, document=open_run.document)
         if answer is not None:
             return _refused(NOT_ASKING)
         if open_run.status != "waiting" or open_run.job_state not in RESUMABLE:
@@ -490,15 +511,17 @@ class TurnTools:
         self._produced(result)
         return result_view(result)
 
-    async def _answer(self, run_id: str, answer: Any) -> str:
+    async def _answer(self, run_id: str, answer: Any, *, document: bool = False) -> str:
         """Resume a run waiting on a question with the model's reading of the user's answer, checked in code."""
         if answer is None:
             return _refused(ANSWER_NEEDED)
         if self._bad_answers[run_id] >= 2:
             return _refused(ASK_AGAIN)
-        env = await self._build_env(self.context, run_id)
         try:
-            result = await self._runner.resume(env, answer)
+            if document:
+                result = await resume_document(self.context, self._build_env, run_id, answer, backoff=self._backoff)
+            else:
+                result = await self._runner.resume(await self._build_env(self.context, run_id), answer)
         except BadAnswer as bad:
             self._bad_answers[run_id] += 1
             return _refused(ASK_AGAIN if self._bad_answers[run_id] >= 2 else BAD_ANSWER.format(reason=bad.reason))
@@ -526,6 +549,21 @@ class TurnTools:
         except (RunNotResumable, RunNotFound, RunClosed):
             return _refused(NOT_CANCELLABLE)
         self._resumed.add(open_run.run_id)
+        self._produced(result)
+        return result_view(result)
+
+    # write_document
+
+    async def write_document(self, request: Any = None, **extra: Any) -> str:
+        if extra or not isinstance(request, str) or not request.strip():
+            return _refused(DOCUMENT_REQUEST)
+        if self._document_started:
+            return _refused(ONE_DOCUMENT)
+        try:
+            result = await start_document(self.context, self._build_env, request, backoff=self._backoff)
+        except DocumentRefused as refused:
+            return _refused(refused.reason)
+        self._document_started = True
         self._produced(result)
         return result_view(result)
 

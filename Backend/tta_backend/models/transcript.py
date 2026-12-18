@@ -49,6 +49,18 @@ class TranscriptResult(BaseModel):
         return view
 
 
+class TranscriptDocument(BaseModel):
+    """A document a turn wrote: its id and title, for the link the answer shows."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1)
+    title: str
+
+    def view(self) -> dict[str, str]:
+        return {"id": self.id, "title": self.title}
+
+
 class TranscriptTurn(BaseModel):
     """One turn as the user saw it. Charts and artifacts are references, not data."""
 
@@ -63,6 +75,7 @@ class TranscriptTurn(BaseModel):
     sources: list[str] = Field(default_factory=list)
     label: Mode | None = None
     results: list[TranscriptResult] = Field(default_factory=list)
+    documents: list[TranscriptDocument] = Field(default_factory=list)
     suggested_followups: list[str] = Field(default_factory=list)
     status: Literal["done", "stopped", "error"] = "done"
     created_at: datetime | None = None
@@ -73,7 +86,8 @@ class TranscriptTurn(BaseModel):
         fields = (
             self.thread_id, self.user_id, self.user_text, self.answer_text,
             self.sources, self.charts, [a.model_dump() for a in self.artifacts],
-            [r.model_dump() for r in self.results], self.suggested_followups,
+            [r.model_dump() for r in self.results], [d.model_dump() for d in self.documents],
+            self.suggested_followups,
         )
         if _contains_nul(fields):
             raise ValueError("transcript text cannot contain NUL characters")

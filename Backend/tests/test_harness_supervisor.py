@@ -73,7 +73,7 @@ RESOLVE = "sources.areas.resolve"
 NJ_NOTE = "\n\nNotes:\n- 'NJ' was resolved to New Jersey."
 # The keys a compact result view may hold.
 VIEW_KEYS = {"run_id", "status", "mode", "findings", "handles", "charts", "reason", "question", "interpretation",
-             "followups"}
+             "followups", "documents"}
 
 
 class Partial:
@@ -1156,7 +1156,7 @@ class HistoryTests(SupervisorCase):
 
 
 class ToolSetTests(SupervisorCase):
-    async def test_exactly_the_seven_tools_are_offered(self):
+    async def test_exactly_the_eight_tools_are_offered(self):
         model = Model(script=[answer("Hi.")])
         await self.turn(self.supervisor(model), "Hello")
         self.assertEqual(model.tools_offered, [list(TOOL_NAMES)])

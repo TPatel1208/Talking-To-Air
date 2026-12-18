@@ -6,16 +6,26 @@ proposal's ``base_version`` and keeps it as a suggestion otherwise.
 """
 from __future__ import annotations
 
+import datetime
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from tta_backend.documents.checks import CheckFailure, ReferenceReader, check_revision
-from tta_backend.documents.model import AuthorKind, Document, DocumentStore, Revision, Section, SectionLocked
+from tta_backend.documents.model import (
+    AuthorKind,
+    Document,
+    DocumentStore,
+    Revision,
+    Section,
+    SectionLocked,
+    holds_lease,
+)
 from tta_backend.documents.nodes import SectionBody
 from tta_backend.harness.results import ModeKind
 
 LOCKED = "A person is editing this section, so only a person's revision is accepted."
+NO_LEASE = "A writer revision needs the proposing run to hold the section's live lease."
 
 
 @dataclass(frozen=True)
@@ -50,14 +60,22 @@ class DocumentService:
             user_id, document_id, key=key, title=title, min_mode=min_mode, position=position,
         )
 
+    async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
+        """Lease the section to ``run_id``; SectionLocked or SectionLeased when it is not free."""
+        return await self._store.claim_lease(user_id, section_id, run_id=run_id, seconds=seconds)
+
+    async def release_lease(self, user_id: str, section_id: str, *, run_id: str) -> None:
+        await self._store.release_lease(user_id, section_id, run_id=run_id)
+
     async def propose(
         self, user_id: str, section_id: str, body: SectionBody, *, base_version: int,
-        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+        author_kind: AuthorKind, run_ids: Sequence[str] = (), lease_run_id: str | None = None,
     ) -> Proposal:
         """Check ``body`` and store it, or store nothing and return the failures.
 
         SectionNotFound for a missing section and for another user's alike.
         ValueError for a "system" author: only section_gap writes as system.
+        A writer revision is refused unless ``lease_run_id`` is the run holding the section's live lease.
         """
         if author_kind == "system":
             raise ValueError("a system revision is written by section_gap, not proposed")
@@ -67,6 +85,10 @@ class DocumentService:
         if section.current_revision is not None:
             current = (await self._store.get_revision(user_id, section.current_revision)).body
         failures = self._lock_failures(section, author_kind)
+        if author_kind == "writer" and not (
+            lease_run_id is not None and holds_lease(section, lease_run_id, datetime.datetime.now(datetime.UTC))
+        ):
+            failures.append(CheckFailure("version", NO_LEASE))
         failures.extend(await check_revision(
             body, user_id=user_id, author_kind=author_kind, run_ids=run_ids,
             section=section, document_keys=keys, reader=self._reader, current=current,

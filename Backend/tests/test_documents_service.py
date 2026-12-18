@@ -5,8 +5,11 @@ import unittest
 from tests.test_documents_checks import CHART, USER, FakeReader, finding, para, result, run_id, text
 from tta_backend.documents.model import SectionLocked, SectionNotFound
 from tta_backend.documents.nodes import FigureAttrs, FigureRef, GapNode, SectionBody
-from tta_backend.documents.service import LOCKED, DocumentService
+from tta_backend.documents.service import LOCKED, NO_LEASE, DocumentService
 from tta_backend.documents.store import InMemoryDocumentStore
+
+
+LEASE_RUN = "run-writer"
 
 
 def prose(run: str) -> SectionBody:
@@ -23,6 +26,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.section = await self.service.add_section(
             USER, self.document.id, key="monitoring/hourly", title="Hourly ozone", min_mode="draft",
         )
+        await self.service.claim_lease(USER, self.section.id, run_id=LEASE_RUN, seconds=60)
 
     async def lock(self, person: str | None = USER) -> None:
         # The store offers no call that takes a lock, so the field is set directly.
@@ -31,7 +35,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_clean_writer_revision_commits(self):
         proposal = await self.service.propose(
-            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertTrue(proposal.accepted)
         self.assertEqual(proposal.failures, ())
@@ -50,11 +54,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_failing_revision_stores_nothing_and_returns_every_failure(self):
         bad = SectionBody(content=(
-            para(text("Ozone reached 85 ppb, "), finding(self.run, "absent")),
+            para(text("Ozone reached 85 ppb, "), finding(self.run, "absent"), text(".")),
             FigureRef(attrs=FigureAttrs(charts=("chart-nowhere",))),
         ))
         proposal = await self.service.propose(
-            USER, self.section.id, bad, base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, bad, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertFalse(proposal.accepted)
         self.assertIsNone(proposal.revision)
@@ -66,8 +70,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.add_section(USER, self.document.id, key="overview/introduction", title="Introduction")
         ok = SectionBody.model_validate({"content": [{"type": "paragraph", "content": [
             {"type": "text", "text": "See "}, {"type": "sectionRef", "attrs": {"key": "overview/introduction"}},
+            {"type": "text", "text": "."},
         ]}]})
-        proposal = await self.service.propose(USER, self.section.id, ok, base_version=0, author_kind="writer")
+        proposal = await self.service.propose(USER, self.section.id, ok, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN)
         self.assertTrue(proposal.accepted)
 
     async def test_a_stale_base_version_is_kept_as_a_suggestion(self):
@@ -75,7 +80,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         first = await self.service.propose(USER, self.section.id, person, base_version=0, author_kind="user")
         assert first.revision is not None
         late = await self.service.propose(
-            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         assert late.revision is not None
         self.assertEqual((late.revision.state, late.revision.version), ("suggested", None))
@@ -87,7 +92,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         for author in ("writer", "reviewer"):
             with self.subTest(author=author):
                 proposal = await self.service.propose(
-                    USER, self.section.id, prose(self.run), base_version=0, author_kind=author, run_ids=[self.run],
+                    USER, self.section.id, prose(self.run), base_version=0, author_kind=author, run_ids=[self.run], lease_run_id=LEASE_RUN,
                 )
                 self.assertEqual([(f.check, f.message) for f in proposal.failures], [("version", LOCKED)])
         self.assertEqual(await self.store.revisions(USER, self.section.id), [])
@@ -100,7 +105,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_lock_failure_comes_with_the_checks_failures(self):
         await self.lock()
         bad = SectionBody(content=(para(text("Ozone reached 85 ppb.")),))
-        proposal = await self.service.propose(USER, self.section.id, bad, base_version=0, author_kind="writer")
+        proposal = await self.service.propose(USER, self.section.id, bad, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN)
         self.assertEqual([f.check for f in proposal.failures], ["version", "numbers"])
 
     async def test_another_users_section_reads_as_missing(self):
@@ -112,13 +117,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_low_mode_result_is_refused_for_the_section(self):
         low = self.reader.add(USER, result(run_id(), mode="exploratory")).trace_id
         proposal = await self.service.propose(
-            USER, self.section.id, prose(low), base_version=0, author_kind="writer", run_ids=[low],
+            USER, self.section.id, prose(low), base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[low],
         )
         self.assertEqual([f.check for f in proposal.failures], ["mode"])
 
     async def test_a_gap_commits_at_the_current_version(self):
         await self.service.propose(
-            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         gap = await self.service.section_gap(
             USER, self.section.id, missing="Hourly ozone", reason="The run ended insufficient_evidence.",
@@ -148,7 +153,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_figure_from_the_runs_commits(self):
         figure = SectionBody(content=(FigureRef(attrs=FigureAttrs(charts=(CHART,))),))
         proposal = await self.service.propose(
-            USER, self.section.id, figure, base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, figure, base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertTrue(proposal.accepted)
 
@@ -161,22 +166,54 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(person.accepted)
         carried = SectionBody(content=(theirs, *prose(self.run).content))
         proposal = await self.service.propose(
-            USER, self.section.id, carried, base_version=1, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, carried, base_version=1, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertTrue(proposal.accepted)
         own = SectionBody(content=(para(text("The writer wrote this."), edited=True),))
-        refused = await self.service.propose(USER, self.section.id, own, base_version=2, author_kind="writer")
+        refused = await self.service.propose(USER, self.section.id, own, base_version=2, author_kind="writer", lease_run_id=LEASE_RUN)
         self.assertEqual([f.check for f in refused.failures], ["shape"])
 
     async def test_a_lock_taken_after_the_read_is_honoured(self):
         service = DocumentService(LockingStore(self.store), self.reader)
         proposal = await service.propose(
-            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", run_ids=[self.run],
+            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertEqual([(f.check, f.message) for f in proposal.failures], [("version", LOCKED)])
         gap = await service.section_gap(USER, self.section.id, missing="x", reason="y")
         self.assertEqual([(f.check, f.message) for f in gap.failures], [("version", LOCKED)])
         self.assertEqual(await self.store.revisions(USER, self.section.id), [])
+
+    async def propose_as_writer(self, lease: str | None):
+        return await self.service.propose(
+            USER, self.section.id, prose(self.run), base_version=0, author_kind="writer", run_ids=[self.run],
+            lease_run_id=lease,
+        )
+
+    async def test_a_writer_revision_needs_the_proposing_runs_lease(self):
+        for lease in (None, "run-other"):
+            with self.subTest(lease=lease):
+                proposal = await self.propose_as_writer(lease)
+                self.assertEqual([(f.check, f.message) for f in proposal.failures], [("version", NO_LEASE)])
+        self.assertEqual(await self.store.revisions(USER, self.section.id), [])
+
+    async def test_a_writer_revision_is_refused_once_the_lease_is_released_or_has_expired(self):
+        await self.service.release_lease(USER, self.section.id, run_id=LEASE_RUN)
+        released = await self.propose_as_writer(LEASE_RUN)
+        self.assertEqual([f.message for f in released.failures], [NO_LEASE])
+        await self.service.claim_lease(USER, self.section.id, run_id=LEASE_RUN, seconds=0)
+        expired = await self.propose_as_writer(LEASE_RUN)
+        self.assertEqual([f.message for f in expired.failures], [NO_LEASE])
+        await self.service.claim_lease(USER, self.section.id, run_id=LEASE_RUN, seconds=60)
+        self.assertTrue((await self.propose_as_writer(LEASE_RUN)).accepted)
+
+    async def test_a_lease_is_not_needed_by_a_person_or_a_gap(self):
+        await self.service.release_lease(USER, self.section.id, run_id=LEASE_RUN)
+        person = await self.service.propose(
+            USER, self.section.id, SectionBody(content=(para(text("Staff text.")),)), base_version=0, author_kind="user",
+        )
+        self.assertTrue(person.accepted)
+        gap = await self.service.section_gap(USER, self.section.id, missing="x", reason="y")
+        self.assertTrue(gap.accepted)
 
 
 class LockingStore:

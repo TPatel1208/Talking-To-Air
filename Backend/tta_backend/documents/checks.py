@@ -4,7 +4,10 @@ Checks only read: they return every failure found, never the first alone, and
 write nothing. A revision may refer only to findings and charts of the
 results it names in ``run_ids``, to tables those results produced, and to
 sections the document has. Model-written text may not type numbers other
-than dates, years, times of day and the names in ``ALLOWED_NUMERIC_NAMES``.
+than dates, years, times of day and the names in ``ALLOWED_NUMERIC_NAMES``,
+nor write counts from two up as words, nor repeat a finding's unit just
+after its reference, which prints the unit itself, nor leave a top-level
+paragraph without a sentence's last mark.
 A model may mark a paragraph ``edited`` only by carrying a person's paragraph
 through unchanged from the section's current revision.
 """
@@ -159,6 +162,36 @@ def typed_numbers(text: str) -> list[str]:
     return found
 
 
+# Counts from two up written as words; "one" is left to ordinary phrasing.
+_NUMBER_WORDS = re.compile(
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
+    r"|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+    r"|hundreds?|thousands?|millions?|billions?|dozens?)\b",
+    re.IGNORECASE,
+)
+
+
+def number_words(text: str) -> list[str]:
+    """The counts from two up that ``text`` writes as words, as written."""
+    return [match.group(0) for match in _NUMBER_WORDS.finditer(text)]
+
+
+# How many words after a reference are looked at for its unit typed again.
+_UNIT_WINDOW = 3
+
+
+def _unit_key(word: str) -> str:
+    """A unit or word compared loosely: case, micro signs, superscript 3 and a plural s ignored."""
+    key = word.lower().replace("µ", "u").replace("μ", "u").replace("³", "3").strip("()[]{}\"'“”‘’.,;:!?")
+    return key[:-1] if len(key) > 1 and key.endswith("s") else key
+
+
+def repeats_unit(unit: str, following: str) -> bool:
+    """Whether ``following``, the text just after a reference, types its ``unit`` again in its first words."""
+    wanted = _unit_key(unit)
+    return bool(wanted) and any(_unit_key(word) == wanted for word in following.split()[:_UNIT_WINDOW])
+
+
 # Walking the body.
 
 Container = Paragraph | Heading
@@ -244,6 +277,8 @@ async def check_revision(
             node_path = f"{path}/content/{n}"
             if isinstance(node, FindingRef):
                 failures.extend(_check_finding(node, node_path, declared, results, refer))
+                if author_kind in MODEL_AUTHORS:
+                    failures.extend(_check_unit_after(container, n, node, node_path, results))
             elif isinstance(node, SectionRef) and node.attrs.key not in document_keys:
                 failures.append(
                     CheckFailure("references", f"The document has no section {node.attrs.key!r}.", node_path)
@@ -329,12 +364,47 @@ def _check_finding(
     return []
 
 
+def _check_unit_after(
+    container: Container, n: int, node: FindingRef, path: str, results: Mapping[str, Result],
+) -> list[CheckFailure]:
+    result = results.get(node.attrs.run_id)
+    found = [f for f in result.findings if f.name == node.attrs.name] if result is not None else []
+    if len(found) != 1 or not found[0].unit:
+        return []
+    following: list[str] = []
+    for later in container.content[n + 1:]:
+        if not isinstance(later, Text):
+            break
+        following.append(later.text)
+    unit = found[0].unit
+    if not repeats_unit(unit, "".join(following)):
+        return []
+    return [CheckFailure(
+        "references",
+        f"Finding {node.attrs.name!r} prints with its unit, {unit!r}; the words after it repeat the unit.", path,
+    )]
+
+
+# A sentence's last mark, then any closing quotes or brackets.
+_SENTENCE_END = re.compile(r"[.!?:…][\"'”’)\]]*\s*$")
+UNFINISHED = "The paragraph does not end with a full stop; finish its last sentence, with a full stop after any finding."
+
+
+def ends_sentence(paragraph: Paragraph) -> bool:
+    """Whether ``paragraph`` ends on a sentence's last mark; one ending on a reference does not."""
+    if not paragraph.content:
+        return True
+    last = paragraph.content[-1]
+    return isinstance(last, Text) and bool(_SENTENCE_END.search(last.text))
+
+
 def _paragraph_key(paragraph: Paragraph) -> str:
     return paragraph.model_dump_json()
 
 
 def _check_model_text(body: SectionBody, current: SectionBody | None) -> list[CheckFailure]:
-    """A model's text: edited paragraphs it did not carry through, and numbers it typed."""
+    """A model's text: edited paragraphs it did not carry through, numbers it typed, and paragraphs it
+    left unfinished. Only top-level paragraphs must end a sentence; list items may be fragments."""
     failures: list[CheckFailure] = []
     # A person's paragraphs in the current revision, which a model may carry through unchanged.
     carried = {
@@ -348,6 +418,10 @@ def _check_model_text(body: SectionBody, current: SectionBody | None) -> list[Ch
             CheckFailure("numbers", f"{token!r} is a number typed as text; a value must be a finding reference.", path)
             for token in typed_numbers(text)
         )
+        failures.extend(
+            CheckFailure("numbers", f"{word!r} is a count written as a word; a count must be a finding reference.", path)
+            for word in number_words(text)
+        )
 
     for path, container in _containers(body):
         if isinstance(container, Paragraph) and container.attrs.edited:
@@ -359,8 +433,13 @@ def _check_model_text(body: SectionBody, current: SectionBody | None) -> list[Ch
         for text in _text_runs(container):
             check(text, path)
     for i, block in enumerate(body.content):
+        if isinstance(block, Paragraph):
+            if block.attrs.edited and _paragraph_key(block) in carried:
+                continue
+            if not ends_sentence(block):
+                failures.append(CheckFailure("shape", UNFINISHED, f"/content/{i}"))
         # Captions and gaps are model-written sentences too.
-        if isinstance(block, FigureRef | TableRef) and block.attrs.caption is not None:
+        elif isinstance(block, FigureRef | TableRef) and block.attrs.caption is not None:
             check(block.attrs.caption, f"/content/{i}")
         elif isinstance(block, GapNode):
             check(block.attrs.missing, f"/content/{i}")

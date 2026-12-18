@@ -175,8 +175,11 @@ def make_chat(
     clock: Any = None,
     earthdata: FakeEarthdata | None = None,
     reachable: Any = None,
+    documents: Any = None,
 ) -> HarnessChat:
-    """A chat host on ``supervisor``, memory stores and fake earthdata, its runs' jobs reported as the app's are."""
+    """A chat host on ``supervisor``, memory stores and fake earthdata, its runs' jobs reported as the app's are.
+
+    ``documents`` is a (DocumentService, DocumentStore) pair the host keeps documents in."""
     session = earthdata or FakeEarthdata()
 
     def default_ports(user_id: str, report_job: Any) -> TurnPorts:
@@ -189,4 +192,5 @@ def make_chat(
         credentials=lambda user_id: StaticCredentials(credentials or {}),
         chart_service=ChartService(), chat_turn_timeout_seconds=timeout, long_request_seconds=999.0, clock=clock,
         **({} if reachable is None else {"reachable": reachable}),
+        **({} if documents is None else {"documents": documents[0], "document_store": documents[1]}),
     )

@@ -1,0 +1,123 @@
+"""What a document is written from: the conversation's finished runs, and the mark of a document run.
+
+A document run's first trace entry is an ``agent`` entry of step
+``DOCUMENT_STEP`` holding the user's request. Evidence is the conversation's
+top-level runs with a saved result that ended done, incomplete,
+insufficient_evidence or failed, other than document runs and runs whose
+result holds no finding, chart or gap (a turn's lookups).
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from tta_backend.harness.results import Result
+from tta_backend.harness.run_context import RunContext
+from tta_backend.harness.trace import TraceEntry
+
+DOCUMENT_STEP = "document.request"
+EVIDENCE_STATUSES = frozenset({"done", "incomplete", "insufficient_evidence", "failed"})
+# Statuses a section's writer is given a run in; the others make the section a gap.
+WRITABLE_STATUSES = frozenset({"done", "incomplete"})
+# The newest runs a document may draw on.
+MAX_EVIDENCE_RUNS = 30
+
+_MAX_FINDINGS = 30
+_MAX_LINES = 10
+_LINE_CHARS = 300
+_OUTLINE_INTERPRETATION_CHARS = 300
+_WRITER_INTERPRETATION_CHARS = 2000
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One run a document may draw on, with its saved result."""
+
+    run_id: str
+    mode_label: str
+    status: str
+    result: Result
+
+
+def is_document_entries(entries: Sequence[TraceEntry]) -> bool:
+    """Whether a run with these entries, in order, is a document run."""
+    return bool(entries) and entries[0].kind == "agent" and entries[0].step == DOCUMENT_STEP
+
+
+async def is_document_run(context: RunContext, run_id: str) -> bool:
+    """Whether the context user's run ``run_id`` is a document run; raises RunNotFound for another user's."""
+    return is_document_entries(await context.storage.traces.entries(context.identity.user_id, run_id))
+
+
+async def eligible_runs(context: RunContext) -> tuple[Evidence, ...]:
+    """The conversation's runs a document may draw on, oldest first, at most the newest ``MAX_EVIDENCE_RUNS``."""
+    traces, user_id = context.storage.traces, context.identity.user_id
+    runs = [
+        run for run in await traces.list_runs(user_id, context.identity.conversation_id)
+        if run.parent_run_id is None and run.status in EVIDENCE_STATUSES
+    ]
+    saved = await context.storage.results.for_runs(user_id, [run.id for run in runs])
+    found: list[Evidence] = []
+    for run in runs:
+        result = saved.get(run.id)
+        if result is None or not (result.findings or result.charts or result.gaps):
+            continue
+        if is_document_entries(await traces.entries(user_id, run.id)):
+            continue
+        found.append(Evidence(run_id=run.id, mode_label=run.mode.label(), status=run.status, result=result))
+    return tuple(found[-MAX_EVIDENCE_RUNS:])
+
+
+def _cut(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _lines(texts: Sequence[str]) -> list[str]:
+    return [_cut(text, _LINE_CHARS) for text in list(dict.fromkeys(texts))[:_MAX_LINES]]
+
+
+def _reading(finding: Any) -> dict[str, Any]:
+    read: dict[str, Any] = {"value": finding.value}
+    for name in ("unit", "period", "region"):
+        value = getattr(finding, name)
+        if value is not None:
+            read[name] = value
+    return read
+
+
+def _common(evidence: Evidence, interpretation_chars: int) -> dict[str, Any]:
+    result = evidence.result
+    view: dict[str, Any] = {"run_id": evidence.run_id, "mode": evidence.mode_label, "status": evidence.status}
+    if result.reason:
+        view["reason"] = _cut(result.reason, _LINE_CHARS)
+    if result.disclosures:
+        view["disclosures"] = _lines(result.disclosures)
+    if result.gaps:
+        view["gaps"] = _lines([gap.reason for gap in result.gaps])
+    if result.interpretation:
+        view["interpretation"] = _cut(result.interpretation, interpretation_chars)
+    return view
+
+
+def outline_view(evidence: Evidence) -> dict[str, Any]:
+    """A run as the outline proposer reads it."""
+    view = _common(evidence, _OUTLINE_INTERPRETATION_CHARS)
+    findings = evidence.result.findings[:_MAX_FINDINGS]
+    if findings:
+        view["findings"] = [{"name": f.name, **_reading(f)} for f in findings]
+    view["charts"] = len(evidence.result.charts)
+    return view
+
+
+def writer_view(evidence: Evidence) -> dict[str, Any]:
+    """A run as the section writer reads it: each finding with what to cite it by and what it says."""
+    view = _common(evidence, _WRITER_INTERPRETATION_CHARS)
+    findings = evidence.result.findings[:_MAX_FINDINGS]
+    if findings:
+        view["findings"] = [
+            {"cite": {"run_id": evidence.run_id, "name": f.name}, **_reading(f)} for f in findings
+        ]
+    view["chart_ids"] = list(evidence.result.charts)
+    return view

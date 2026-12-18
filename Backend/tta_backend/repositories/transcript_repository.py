@@ -6,12 +6,12 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from tta_backend.harness.results import Mode
-from tta_backend.models.transcript import TranscriptResult, TranscriptTurn
+from tta_backend.models.transcript import TranscriptDocument, TranscriptResult, TranscriptTurn
 from tta_backend.utils.db import pg_connection
 
 _COLUMNS = (
     "thread_id, user_id, turn_index, user_text, answer_text, "
-    "charts, artifacts, sources, label, status, created_at, results, suggested_followups"
+    "charts, artifacts, sources, label, status, created_at, results, suggested_followups, documents"
 )
 
 
@@ -41,6 +41,7 @@ def _from_row(row: Any) -> TranscriptTurn:
         created_at=row[10],
         results=[TranscriptResult.model_validate(r) for r in row[11]],
         suggested_followups=row[12],
+        documents=[TranscriptDocument.model_validate(d) for d in row[13]],
     )
 
 
@@ -62,12 +63,13 @@ async def ensure_transcript_table() -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 results JSONB NOT NULL DEFAULT '[]'::jsonb,
                 suggested_followups JSONB NOT NULL DEFAULT '[]'::jsonb,
+                documents JSONB NOT NULL DEFAULT '[]'::jsonb,
                 PRIMARY KEY (user_id, thread_id, turn_index)
             )
             """
         )
         # Tables made before these columns existed gain them empty.
-        for column in ("results", "suggested_followups"):
+        for column in ("results", "suggested_followups", "documents"):
             await conn.execute(
                 f"ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS {column} JSONB NOT NULL DEFAULT '[]'::jsonb"
             )
@@ -88,15 +90,16 @@ async def append_turn(turn: TranscriptTurn) -> TranscriptTurn:
     artifacts = _sanitize_non_finite([a.model_dump(exclude_none=True) for a in turn.artifacts])
     label = _sanitize_non_finite(turn.label.model_dump(mode="json")) if turn.label else None
     results = [r.model_dump(mode="json") for r in turn.results]
+    documents = [d.model_dump(mode="json") for d in turn.documents]
     async with pg_connection() as conn:
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{len(turn.user_id)}:{turn.user_id}:{turn.thread_id}",))
         cursor = await conn.execute(
             f"""
             INSERT INTO conversation_turns
                 (thread_id, turn_index, user_id, user_text, answer_text, charts, artifacts, sources, label, status,
-                 created_at, results, suggested_followups)
+                 created_at, results, suggested_followups, documents)
             SELECT %s, COALESCE(MAX(turn_index) + 1, 0), %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()),
-                %s, %s
+                %s, %s, %s
             FROM conversation_turns WHERE user_id = %s AND thread_id = %s
             RETURNING {_COLUMNS}
             """,
@@ -104,7 +107,7 @@ async def append_turn(turn: TranscriptTurn) -> TranscriptTurn:
                 turn.thread_id, turn.user_id, turn.user_text, turn.answer_text,
                 Jsonb(charts), Jsonb(artifacts), Jsonb(list(turn.sources)),
                 Jsonb(label) if label is not None else None,
-                turn.status, turn.created_at, Jsonb(results), Jsonb(list(turn.suggested_followups)),
+                turn.status, turn.created_at, Jsonb(results), Jsonb(list(turn.suggested_followups)), Jsonb(documents),
                 turn.user_id, turn.thread_id,
             ),
         )

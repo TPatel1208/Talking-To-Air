@@ -29,7 +29,7 @@ from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.specialists.bundles import BUNDLES
 from tta_backend.harness.storage import memory_stores
 from tta_backend.harness.testing import FixedClock, StaticCredentials, make_run_context, make_run_env
-from tta_backend.harness.trace import FailureCategory, StepFailure
+from tta_backend.harness.trace import MAX_JSON_BYTES, FailureCategory, StepFailure, serialize_json
 
 FIXTURES = Path(__file__).parent / "fixtures" / "airnow"
 PACKS = Path(__file__).resolve().parent.parent / "packs"
@@ -500,9 +500,35 @@ class DailyTests(_AirNowCase):
         self.assertEqual(result.disclosures[0], airnow.PRELIMINARY)
         self.assertIn("one per site's local standard day, stamped at midnight UTC", result.disclosures[1])
         self.assertIn("OZONE-8HR", result.method)
-        lineage = self.lineage_of(result, airnow_files.daily_url(datetime.date(2026, 11, 25)))
-        self.assertEqual(lineage["last_modified"], LAST_MODIFIED)
+        daily = result.values["files"][1]
+        self.assertEqual((daily["daily_files"], daily["newest_last_modified"]), (1, LAST_MODIFIED))
+        self.assertEqual(daily["first_url"], airnow_files.daily_url(datetime.date(2026, 11, 25)))
+        self.assertEqual(len(daily["sha256"]), 64)
         self.assertEqual(self.api.requests, [])
+
+    async def test_a_31_day_read_stays_within_the_trace_limit(self):
+        start = datetime.date(2026, 10, 27)
+        days = [start + timedelta(days=n) for n in range(31)]
+        unreadable = b"\nnot-a-date|340130017|Newark|OZONE-8HR|PPM|0.02|8|NJ DEP|20|0|40.72|-74.19|840340130017\n"
+        for day in days:
+            body = DAILY.replace(b"11/25/26", day.strftime("%m/%d/%y").encode()) + unreadable
+            self.files.files[airnow_files.daily_url(day)] = body
+        monitors = [NEWARK, BAYONNE, "36-005-0110", *(f"36-005-{n:04d}" for n in range(900, 907))]
+
+        result = await self.call(
+            self.daily, self.params(monitors=monitors, start=days[0].isoformat(), end=days[-1].isoformat()),
+        )
+
+        self.assertEqual(result.status, "done")
+        self.assertLessEqual(len(serialize_json(result.recorded(), "result").encode()), MAX_JSON_BYTES)
+        frame = await self.frame(result)
+        self.assertEqual(frame["time"].nunique(), 31)
+        site_list, daily = result.values["files"]
+        self.assertEqual(site_list["source_url"], airnow_files.SITE_LIST_URL)
+        self.assertEqual(daily["daily_files"], 31)
+        self.assertEqual((daily["first_url"], daily["last_url"]),
+                         (airnow_files.daily_url(days[0]), airnow_files.daily_url(days[-1])))
+        self.assertIn("31 unreadable rows in AirNow's daily files were skipped.", result.disclosures)
 
     async def test_pm25_and_co_take_their_statistics(self):
         pm = await self.call(self.daily, self.params(pollutant="pm25", monitors=[NEWARK]))

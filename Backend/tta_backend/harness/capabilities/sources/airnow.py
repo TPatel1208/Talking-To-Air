@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import email.utils
+import hashlib
 import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -268,6 +270,33 @@ def _stats(values: Iterable[float]) -> dict[str, JsonValue]:
 def _files(*provenances: Provenance) -> list[JsonValue]:
     """The lineage of each file a result read: its URL, Last-Modified and SHA-256."""
     return [p.lineage() for p in provenances]
+
+
+def _http_date(value: str | None) -> datetime.datetime | None:
+    """An HTTP date as an aware datetime, or None when missing or unreadable."""
+    if not value:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.UTC)
+
+
+def _daily_files(results: Sequence[FileResult[DailyRow]]) -> JsonValue:
+    """The daily files a read used, as one entry so a month's read stays small:
+    the first and last URL, the newest Last-Modified, and one SHA-256 over each
+    file's URL and SHA-256 in day order."""
+    provenances = [r.provenance for r in results]
+    digest = hashlib.sha256("\n".join(f"{p.source_url} {p.sha256}" for p in provenances).encode()).hexdigest()
+    dated = [(when, p.last_modified) for p in provenances if (when := _http_date(p.last_modified)) is not None]
+    return {
+        "daily_files": len(provenances),
+        "first_url": provenances[0].source_url,
+        "last_url": provenances[-1].source_url,
+        "newest_last_modified": max(dated)[1] if dated else None,
+        "sha256": digest,
+    }
 
 
 def _temporary_line(count: int) -> list[str]:
@@ -724,7 +753,8 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         f"Daily values are AirNow's {statistic} values (the {standard.statistic} the {standard.name} standard uses), "
         f"in {unit}, one per site's local standard day, stamped at midnight UTC.",
     ]
-    disclosures.extend(NOT_PUBLISHED.format(date=day.isoformat()) for day in unpublished)
+    if unpublished:
+        disclosures.append(NOT_PUBLISHED.format(date=", ".join(day.isoformat() for day in unpublished)))
     partial, changing = _unsettled_days(call, target, [day for day in days if day not in unpublished])
     disclosures.extend(PARTIAL_DAY.format(date=day.isoformat()) for day in partial)
     disclosures.extend(CHANGING_DAY.format(date=day.isoformat()) for day in changing)
@@ -735,9 +765,9 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         disclosures.append(f"{unconverted} values in a unit other than {unit} were left out.")
     disclosures.extend(_temporary_line(target.temporary(with_data)))
     disclosures.extend(_stale_sites(sites))
-    for result in read:
-        file = f"daily file for {result.rows[0].day.isoformat()}" if result.rows else "daily file"
-        disclosures.extend(_skipped(result, file))
+    skipped = sum(result.skipped_rows for result in read)
+    if skipped:
+        disclosures.append(SKIPPED_ROWS.format(n=skipped, file="daily files" if len(read) > 1 else "daily file"))
     record = await call.mint(
         "series", frame,
         Descriptor(
@@ -752,7 +782,7 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         values={
             "monitor_ids": with_data,
             "statistic": statistic,
-            "files": _files(sites.provenance, *(r.provenance for r in read)),
+            "files": [*_files(sites.provenance), _daily_files(read)],
         },
         disclosures=tuple(disclosures),
     )

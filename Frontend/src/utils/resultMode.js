@@ -2,6 +2,8 @@
 // validated / draft / exploratory badge, a missing-connector notice and the
 // result archive link. Every function takes the plain frame or history shape.
 
+import { normalizeDocuments } from './documentDownload.js'
+
 const KIND_NAMES = {
   validated: 'Validated',
   draft: 'Draft',
@@ -90,6 +92,7 @@ export function hydrateHistoryMessage(message, extractFollowups) {
     artifacts: message.artifacts || [],
     suggestedFollowups: extractFollowups(message),
     results: normalizeResults(message.results),
+    documents: normalizeDocuments(message.documents),
     label: typeof message.label === 'string' ? message.label : null,
   }
 }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -126,6 +126,8 @@ class Result(_Model):
     interpretation: str | None = Field(default=None, min_length=1)
     # Follow-up questions the model suggests.
     followups: tuple[str, ...] = ()
+    # Documents the run wrote, by the host's document id.
+    documents: tuple[Annotated[str, Field(min_length=1)], ...] = ()
 
     @model_validator(mode="after")
     def _check(self) -> Self:

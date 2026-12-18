@@ -152,6 +152,7 @@ def introduction_body() -> SectionBody:
     ))
 
 
+WRITER_RUN = "run-writer"
 GAP_TITLE = "Emissions: Q over D"
 GAP_MISSING = "q-over-d"
 GAP_REASON = "No workflow for q-over-d is available yet."
@@ -188,11 +189,12 @@ async def build_report(service: DocumentService, runs: RecordedRuns) -> Report:
     monitoring = await service.add_section(user, document.id, key=MONITORING_KEY, title=MONITORING_TITLE, min_mode="draft")
     gap = await service.add_section(user, document.id, key=GAP_KEY, title=GAP_TITLE)
     ids = [runs.ozone.trace_id, runs.pm25.trace_id]
+    await service.claim_lease(user, monitoring.id, run_id=WRITER_RUN, seconds=3600)
 
     first = await service.propose(user, intro.id, introduction_body(), base_version=0, author_kind="user")
     assert first.accepted, first.failures
     second = await service.propose(
-        user, monitoring.id, monitoring_body(runs), base_version=0, author_kind="writer", run_ids=ids,
+        user, monitoring.id, monitoring_body(runs), base_version=0, author_kind="writer", run_ids=ids, lease_run_id=WRITER_RUN,
     )
     assert second.accepted, second.failures
     third = await service.section_gap(user, gap.id, missing=GAP_MISSING, reason=GAP_REASON)
@@ -227,7 +229,7 @@ async def check_refusals(test: unittest.TestCase, service: DocumentService, stor
     user = runs.user_id
     before = await store.revisions(user, report.monitoring.id)
     proposal = await service.propose(
-        user, report.monitoring.id, corrupted_body(runs), base_version=1, author_kind="writer",
+        user, report.monitoring.id, corrupted_body(runs), base_version=1, author_kind="writer", lease_run_id=WRITER_RUN,
         run_ids=[runs.ozone.trace_id, runs.pm25.trace_id],
     )
     test.assertFalse(proposal.accepted)

@@ -22,6 +22,7 @@ from tta_backend.documents.model import (
     Revision,
     RevisionNotFound,
     Section,
+    SectionLeased,
     SectionLocked,
     SectionNotFound,
     SectionStatus,
@@ -246,6 +247,34 @@ class InMemoryDocumentStore:
             document = self._documents[section.document_id]
             self._documents[document.id] = dataclasses.replace(document, updated_at=revision.created_at)
         return self._revision(revision.id)
+
+    async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
+        _check_text(run_id)
+        section = self._section(user_id, section_id)
+        now = datetime.datetime.now(datetime.UTC)
+        if section.locked_by_user is not None:
+            raise SectionLocked(section_id)
+        if _held_by_another(section.lease_run_id, section.lease_expires_at, run_id, now):
+            raise SectionLeased(section_id)
+        leased = dataclasses.replace(
+            section, lease_run_id=run_id, lease_expires_at=now + datetime.timedelta(seconds=seconds),
+        )
+        self._sections[section_id] = leased
+        return leased
+
+    async def release_lease(self, user_id: str, section_id: str, *, run_id: str) -> None:
+        try:
+            section = self._section(user_id, section_id)
+        except SectionNotFound:
+            return
+        if section.lease_run_id == run_id:
+            self._sections[section_id] = dataclasses.replace(section, lease_run_id=None, lease_expires_at=None)
+
+
+def _held_by_another(
+    holder: str | None, expires_at: datetime.datetime | None, run_id: str, now: datetime.datetime,
+) -> bool:
+    return holder is not None and holder != run_id and expires_at is not None and expires_at > now
 
 
 _TABLES = (
@@ -576,3 +605,48 @@ class PostgresDocumentStore:
                     "UPDATE documents SET updated_at = %s WHERE id = %s", (revision.created_at, document_id),
                 )
         return revision
+
+    async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
+        _check_text(run_id)
+        now = datetime.datetime.now(datetime.UTC)
+        async with self._connect() as conn:
+            # One statement decides and takes the lease, so two runs never both win.
+            cur = await conn.execute(
+                f"""
+                UPDATE document_sections s SET lease_run_id = %s, lease_expires_at = %s
+                FROM documents d
+                WHERE s.id = %s AND d.id = s.document_id AND d.user_id = %s
+                  AND s.locked_by_user IS NULL
+                  AND (s.lease_run_id IS NULL OR s.lease_run_id = %s
+                       OR s.lease_expires_at IS NULL OR s.lease_expires_at <= %s)
+                RETURNING {_SECTION_COLUMNS}
+                """,
+                (run_id, now + datetime.timedelta(seconds=seconds), section_id, user_id, run_id, now),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                return _section_from_row(row)
+            cur = await conn.execute(
+                """
+                SELECT s.locked_by_user FROM document_sections s JOIN documents d ON d.id = s.document_id
+                WHERE s.id = %s AND d.user_id = %s
+                """,
+                (section_id, user_id),
+            )
+            found = await cur.fetchone()
+        if found is None:
+            raise SectionNotFound(section_id)
+        if found[0] is not None:
+            raise SectionLocked(section_id)
+        raise SectionLeased(section_id)
+
+    async def release_lease(self, user_id: str, section_id: str, *, run_id: str) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                UPDATE document_sections s SET lease_run_id = NULL, lease_expires_at = NULL
+                FROM documents d
+                WHERE s.id = %s AND d.id = s.document_id AND d.user_id = %s AND s.lease_run_id = %s
+                """,
+                (section_id, user_id, run_id),
+            )
