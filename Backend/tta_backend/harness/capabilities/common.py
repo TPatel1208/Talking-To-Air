@@ -73,11 +73,28 @@ def counted(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
+def area_label(region: Any) -> str | None:
+    """The name a title gives a recorded region: its short label, else its name; None when it has neither."""
+    if not isinstance(region, dict):
+        return None
+    for key in ("label", "name"):
+        value = region.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def region_name(record: HandleRecord) -> str:
-    """The name of the area a handle covers, or ``DEFAULT_AREA_NAME``."""
+    """The full name of the area a handle covers, or ``DEFAULT_AREA_NAME``: what provenance and exports keep,
+    since they look the place up again by it."""
     region = record.descriptor.region
     name = region.get("name") if isinstance(region, dict) else None
     return name if isinstance(name, str) and name else DEFAULT_AREA_NAME
+
+
+def region_title(record: HandleRecord) -> str:
+    """The name a title or summary gives the area a handle covers: its short label, else its full name."""
+    return area_label(record.descriptor.region) or DEFAULT_AREA_NAME
 
 
 def period_json(period: Period | None) -> dict[str, JsonValue] | None:

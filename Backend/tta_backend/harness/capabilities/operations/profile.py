@@ -17,7 +17,7 @@ from tta_backend.domain.aggregation.aggregation_service import AggregationServic
 from tta_backend.domain.charts.profile import profile_scale_guard, profile_table, reduce_profile, vertical_dim
 from tta_backend.domain.geo import identify_time
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import col_info_for, region_name
+from tta_backend.harness.capabilities.common import col_info_for, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.grids import open_grid_param
 from tta_backend.harness.capabilities.operations.common import derived, insufficient, refuse
@@ -68,7 +68,7 @@ async def _vertical_profile(call: Call[VerticalProfileParams]) -> CapabilityResu
     masking["region_cells"] = grid.region_cells
     descriptor = derived(
         record,
-        f"Vertical profile of {variable} over {region_name(record)}, {len(profile.layers)} layers ({meta['aggregation_label']})",
+        f"Vertical profile of {variable} over {region_title(record)}, {len(profile.layers)} layers ({meta['aggregation_label']})",
         unit=record.descriptor.unit or (str(da.attrs.get("units")) if da.attrs.get("units") else None),
         masking=masking,
     )

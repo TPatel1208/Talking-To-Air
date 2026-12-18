@@ -200,6 +200,7 @@ class HostAdapterTests(unittest.IsolatedAsyncioTestCase):
         region = await places.resolve("New Jersey")
         assert region is not None
         self.assertIn("New Jersey", region.name)
+        self.assertEqual(region.label, "New Jersey" if region.name != "New Jersey" else None)
         west, south, east, north = region.bounds
         self.assertTrue(-76 < west < east < -73 and 38 < south < north < 42)
         self.assertIn(region.geometry["type"], ("Polygon", "MultiPolygon"))

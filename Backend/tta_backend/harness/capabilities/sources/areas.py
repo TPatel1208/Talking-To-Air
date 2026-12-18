@@ -123,26 +123,32 @@ def area_feature_collection(region: Region) -> dict[str, Any]:
 @dataclass(frozen=True)
 class AreaFacts:
     """What an area handle records: its id, resolved ``name``, ``bounds`` as
-    (west, south, east, north), the user's ``wording`` and the ``region_type``."""
+    (west, south, east, north), the user's ``wording``, the ``region_type``
+    and the shorter ``label`` titles use, when there is one."""
 
     id: str
     name: str
     bounds: tuple[float, float, float, float]
     wording: str | None
     region_type: str | None
+    label: str | None = None
 
     def region(self) -> dict[str, JsonValue]:
-        """The region a handle made over this area records: name, bounds, the area's id and the wording."""
-        return {"name": self.name, "bounds": list(self.bounds), "area": self.id, "wording": self.wording}
+        """The region a handle made over this area records: name, bounds, the area's id, the wording and
+        the label, when there is one."""
+        region: dict[str, JsonValue] = {"name": self.name, "bounds": list(self.bounds), "area": self.id, "wording": self.wording}
+        if self.label:
+            region["label"] = self.label
+        return region
 
 
 def monitors_region(ids: Sequence[str], source: HandleRecord | None = None) -> dict[str, JsonValue]:
-    """The region a handle read from monitors records: their ids, and the area name and area id of the
-    handle they were listed from, when it records them, so titles and captions can name the place."""
+    """The region a handle read from monitors records: their ids, and the area name, label and area id of
+    the handle they were listed from, when it records them, so titles and captions can name the place."""
     region: dict[str, JsonValue] = {"monitors": list(ids)}
     given = source.descriptor.region if source is not None else None
     if isinstance(given, dict):
-        for key in ("name", "area"):
+        for key in ("name", "label", "area"):
             value = given.get(key)
             if isinstance(value, str) and value:
                 region[key] = value
@@ -175,13 +181,14 @@ def area_facts(record: HandleRecord, *, call: Call[Any] | None = None, param: st
     west, south, east, north = (float(b) for b in bounds)  # type: ignore[arg-type]
     if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
         raise _not_an_area(call, param)
-    wording, region_type = region.get("wording"), region.get("region_type")
+    wording, region_type, label = region.get("wording"), region.get("region_type"), region.get("label")
     return AreaFacts(
         id=record.id,
         name=name,
         bounds=(west, south, east, north),
         wording=wording if isinstance(wording, str) else None,
         region_type=region_type if isinstance(region_type, str) else None,
+        label=label if isinstance(label, str) and label.strip() else None,
     )
 
 
@@ -308,15 +315,15 @@ async def _resolve(call: Call[ResolveParams]) -> CapabilityResult:
             ),
         ))
     west, south, east, north = (float(v) for v in region.bounds)
-    descriptor = Descriptor(
-        summary=f"Area: {_quoted(region.name)}",
-        region={
-            "name": region.name,
-            "bounds": [west, south, east, north],
-            "wording": place,
-            "region_type": region.region_type,
-        },
-    )
+    recorded: dict[str, JsonValue] = {
+        "name": region.name,
+        "bounds": [west, south, east, north],
+        "wording": place,
+        "region_type": region.region_type,
+    }
+    if region.label:
+        recorded["label"] = region.label
+    descriptor = Descriptor(summary=f"Area: {_quoted(region.name)}", region=recorded)
     record = await call.mint("polygons", area_feature_collection(region), descriptor)
     disclosures: tuple[str, ...] = ()
     if " ".join(place.lower().split()) != " ".join(region.name.lower().split()):

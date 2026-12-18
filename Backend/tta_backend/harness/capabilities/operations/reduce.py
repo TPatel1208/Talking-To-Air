@@ -11,7 +11,7 @@ from tta_backend.domain.analysis.comparison import field_summary
 from tta_backend.domain.analysis.reduction import reduce_over_time, regional_series
 from tta_backend.domain.analysis.statistics import grid_statistic, series_statistic
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import number, plain, region_name
+from tta_backend.harness.capabilities.common import number, plain, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.operations.common import (
     derived,
@@ -104,7 +104,7 @@ async def _regional_series(call: Call[RegionalSeriesParams]) -> CapabilityResult
     if frame.empty:
         return insufficient(grid.record.descriptor.summary)
     source = grid.record
-    name = region_name(source)
+    name = region_title(source)
     frame["series"] = name
     frame = series_frame(frame)
     record = await call.mint(

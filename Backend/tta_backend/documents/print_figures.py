@@ -22,15 +22,19 @@ from typing import Any
 import cartopy.crs as ccrs
 import matplotlib.patheffects as patheffects
 import numpy as np
+import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import to_rgba
-from matplotlib.dates import ConciseDateFormatter
+from matplotlib.dates import ConciseDateFormatter, DayLocator, num2date
 from matplotlib.figure import Figure
 from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter
 from shapely.geometry import shape
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
+from shapely.validation import make_valid
 
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import is_map_table
@@ -45,7 +49,7 @@ from tta_backend.domain.charts.monitor_map import (
     NO_VALUE_LABEL,
 )
 from tta_backend.services.export_service import ExportService
-from tta_backend.services.payload_figures import _colormap, _number, draw_timeseries
+from tta_backend.services.payload_figures import _colormap, _lines, _number, draw_timeseries
 
 PRINT_DPI = 300
 TEXT_WIDTH_IN = 6.5
@@ -70,7 +74,7 @@ GRID_STYLE: dict[str, Any] = {"linewidth": 0.3, "color": "#9ca3af", "alpha": 0.7
 SITE_EDGE = "#1f2937"
 NO_VALUE_EDGE = "#6b7280"
 POINT_COLOR = "#111827"
-# Smoke drawn by density, lightest first so heavier smoke lies on top.
+# Smoke densities, lightest first. Where densities overlap only the heaviest is drawn.
 SMOKE_COLORS: dict[str, str] = {
     "unknown": "#d39b4a",
     "light": "#e8cf9b",
@@ -78,7 +82,7 @@ SMOKE_COLORS: dict[str, str] = {
     "heavy": "#7f4a1c",
 }
 SMOKE_EDGE = "#6b3d12"
-SMOKE_ALPHA = 0.55
+SMOKE_ALPHA = 0.8
 UNIT_LABELS = {"ug/m3": "µg/m³"}
 UNIT_POWERS = {"^-2": "⁻²", "^-3": "⁻³", "^2": "²", "^3": "³"}
 
@@ -483,19 +487,33 @@ def _draw_monitor_map(payload: Mapping[str, Any], width_in: float, extent: Exten
 # --- Polygon map -----------------------------------------------------------
 
 
-def _draw_polygons(ax: Any, features: Sequence[tuple[BaseGeometry, str]]) -> list[str]:
-    """Fill the features by density, lightest first; the densities drawn, in that order."""
-    drawn: list[str] = []
-    for density, color in SMOKE_COLORS.items():
-        geometries = [geometry for geometry, d in features if d == density]
-        if not geometries:
+def _smoke_layers(features: Sequence[tuple[BaseGeometry, str]]) -> list[tuple[str, BaseGeometry]]:
+    """Each density's smoke merged into one shape, less what a heavier density covers, lightest first;
+    densities left with nothing to show are dropped. "unknown" counts as lighter than light."""
+    merged: dict[str, BaseGeometry] = {}
+    for density in SMOKE_COLORS:
+        shapes = [g if g.is_valid else make_valid(g) for g, d in features if d == density]
+        if shapes:
+            merged[density] = unary_union(shapes)
+    layers: list[tuple[str, BaseGeometry]] = []
+    covered: BaseGeometry | None = None
+    for density in reversed(SMOKE_COLORS):
+        if density not in merged:
             continue
+        shown = merged[density] if covered is None else merged[density].difference(covered)
+        covered = merged[density] if covered is None else unary_union([covered, merged[density]])
+        if not shown.is_empty and shown.area > 0:
+            layers.append((density, shown))
+    return layers[::-1]
+
+
+def _draw_polygons(ax: Any, layers: Sequence[tuple[str, BaseGeometry]]) -> None:
+    """Fill each density's layer once, so overlapping smoke never darkens past its legend colour."""
+    for density, layer in layers:
         ax.add_geometries(
-            geometries, crs=ccrs.PlateCarree(), facecolor=to_rgba(color, SMOKE_ALPHA), edgecolor=SMOKE_EDGE,
-            linewidth=0.5, zorder=1.5,
+            [layer], crs=ccrs.PlateCarree(), facecolor=to_rgba(SMOKE_COLORS[density], SMOKE_ALPHA),
+            edgecolor=SMOKE_EDGE, linewidth=0.5, zorder=1.5,
         )
-        drawn.append(density)
-    return drawn
 
 
 def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
@@ -503,10 +521,12 @@ def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Exten
     if extent is None:
         return None
     features = _features(payload.get("polygons"))
-    densities = [d for d in SMOKE_COLORS if d != "unknown" and any(fd == d for _, fd in features)]
-    below = _key_height(len(densities) + (1 if any(d == "unknown" for _, d in features) else 0), 4, width_in, titled=False) if densities else 0.0
+    layers = _smoke_layers(features)
+    drawn = [d for d, _ in layers]
+    densities = [d for d in drawn if d != "unknown"]
+    below = _key_height(len(drawn), 4, width_in, titled=False) if densities else 0.0
     fig, ax = _map_axes(width_in, extent, below)
-    drawn = _draw_polygons(ax, features)
+    _draw_polygons(ax, layers)
     _draw_points(ax, _overlay_points(payload), width_in)
     if densities:
         handles = [
@@ -575,8 +595,48 @@ def _print_fonts(fig: Figure, width_in: float) -> None:
                 text.set_fontsize(small)
 
 
+def _daily_dates(payload: Mapping[str, Any]) -> list[pd.Timestamp] | None:
+    """The distinct dates of a series whose every time is a midnight, as daily values are; else None."""
+    found: set[pd.Timestamp] = set()
+    for line in _lines(payload):
+        times = pd.to_datetime(line.get("times") or [], utc=True, errors="coerce")
+        for time in times:
+            if pd.isna(time):
+                continue
+            if time != time.normalize():
+                return None
+            found.add(time)
+    return sorted(found) or None
+
+
+def _day_label(x: float, _: Any) -> str:
+    day = num2date(x)  # type: ignore[no-untyped-call]  # matplotlib leaves it unannotated
+    return f"{day:%b} {day.day}"
+
+
+def _date_axis(ax: Any, dates: Sequence[pd.Timestamp]) -> None:
+    """Ticks on days, labelled like Jun 6, with the year in the axis label when there is one year."""
+    days = (dates[-1] - dates[0]).days + 1
+    ax.xaxis.set_major_locator(DayLocator(interval=max(1, math.ceil(days / 8))))  # type: ignore[no-untyped-call]  # matplotlib leaves it unannotated
+    ax.xaxis.set_major_formatter(FuncFormatter(_day_label))
+    pad = pd.Timedelta(hours=12)
+    ax.set_xlim(dates[0] - pad, dates[-1] + pad)
+    years = sorted({d.year for d in dates})
+    ax.set_xlabel(f"Date, {years[0]}" if len(years) == 1 else f"Date, {years[0]}–{years[-1]}")
+
+
+# Above this many lines the key goes below the plot, where it covers none of them.
+_KEY_INSIDE_MAX = 4
+_KEY_COLUMNS = 3
+
+
 def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
     height = width_in * (0.5 if _is_full(width_in) else 0.72)
+    labelled = [line for line in _lines(payload) if line.get("times")]
+    below = len(labelled) > _KEY_INSIDE_MAX
+    if below:
+        _, small = _font_sizes(width_in)
+        height += math.ceil(len(labelled) / _KEY_COLUMNS) * small * 1.7 / 72
     fig = draw_timeseries(payload, round(width_in * PRINT_DPI) / PRINT_DPI, height, title=False)
     if fig is None:
         return None
@@ -584,9 +644,21 @@ def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent
     FigureCanvasAgg(fig)
     fig.set_layout_engine("constrained")
     first = fig.axes[0]
-    first.xaxis.set_major_formatter(ConciseDateFormatter(first.xaxis.get_major_locator()))  # type: ignore[no-untyped-call]  # matplotlib leaves it unannotated
+    dates = _daily_dates(payload)
+    if dates is not None:
+        _date_axis(first, dates)
+    else:
+        first.xaxis.set_major_formatter(ConciseDateFormatter(first.xaxis.get_major_locator()))  # type: ignore[no-untyped-call]  # matplotlib leaves it unannotated
     first.tick_params(axis="x", rotation=0)
+    legend = first.get_legend()
+    if below and legend is not None:
+        handles = [h for h in legend.legend_handles if h is not None]
+        labels = [text.get_text() for text in legend.get_texts()]
+        legend.remove()
+        _, small = _font_sizes(width_in)
+        fig.legend(handles, labels, loc="outside lower center", ncols=_KEY_COLUMNS, fontsize=small, frameon=False)
     for ax in fig.axes:
+        ax.set_ylabel(_unit_label(ax.get_ylabel()))
         for line in ax.get_lines():
             line.set_markersize(3 if _is_full(width_in) else 2.5)
             line.set_linewidth(1.1)

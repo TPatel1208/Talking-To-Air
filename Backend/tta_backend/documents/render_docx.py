@@ -78,6 +78,7 @@ from tta_backend.documents.print_figures import (
     shared_extent,
 )
 from tta_backend.documents.report_tables import MAX_REPORT_ROWS, ReportCell, ReportTable, report_table
+from tta_backend.harness.capabilities.common import area_label
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
 from tta_backend.harness.handles.payloads import PayloadStore
@@ -347,11 +348,7 @@ class _Lineage:
         seen = set(generation)
         while generation and len(seen) <= _MAX_LINEAGE:
             records = [r for r in [await self.record(h) for h in generation] if r is not None]
-            names = {
-                name for name in (
-                    r.descriptor.region.get("name") if isinstance(r.descriptor.region, dict) else None for r in records
-                ) if isinstance(name, str) and name
-            }
+            names = {name for name in (area_label(r.descriptor.region) for r in records) if name}
             if names:
                 return names.pop() if len(names) == 1 else None
             generation = [p for r in records for p in r.parents if p not in seen]

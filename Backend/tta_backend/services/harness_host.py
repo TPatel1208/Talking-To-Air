@@ -165,11 +165,14 @@ class ResolverPlaces:
         if region is None:
             return None
         west, south, east, north = (float(v) for v in region["bounds"])
+        name = str(region.get("display_name") or region.get("name") or wording)
+        short = region.get("name")
         return Region(
-            name=str(region.get("display_name") or region.get("name") or wording),
+            name=name,
             bounds=(west, south, east, north),
             geometry=dict(mapping(region["geometry"])),
             region_type=region.get("region_type"),
+            label=short if isinstance(short, str) and short.strip() and short != name else None,
         )
 
     async def _refusal(self, wording: str) -> PlaceRefused | None:

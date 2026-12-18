@@ -5,8 +5,9 @@ write nothing. A revision may refer only to findings and charts of the
 results it names in ``run_ids``, to tables those results produced, and to
 sections the document has. A figure names charts, or map tables, which it
 draws as maps; any other table is refused in a figure. Model-written text may not type numbers other
-than dates, years, times of day and the names in ``ALLOWED_NUMERIC_NAMES``,
-nor write counts from two up as words, nor repeat a finding's unit just
+than dates, years, times of day, the names in ``ALLOWED_NUMERIC_NAMES`` and a
+NAAQS's own numbers (its level with its unit, said of a standard, and the
+percentile and years of its form), nor write counts from two up as words, nor repeat a finding's unit just
 after its reference, which prints the unit itself, nor leave a top-level
 paragraph without a sentence's last mark.
 A model may mark a paragraph ``edited`` only by carrying a person's paragraph
@@ -17,8 +18,10 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal, Protocol
 
+from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import ArtifactInfo, describe, is_map_table
 from tta_backend.documents.model import AuthorKind, Section
 from tta_backend.documents.nodes import (
@@ -139,8 +142,15 @@ _ALLOWED_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?" + _END,
         re.ASCII,
     ),
-    # June 1, June 1-3, June 1, 2024.
-    re.compile(r"\b" + _MONTH + r"\s+" + _DAY + r"(?:" + _DASH + _DAY + r")?(?:,?\s+" + _YEAR + r")?" + _END),
+    # June 1, June 1-3, June 1, 2024, and lists such as June 6, 7 and 8 that end a clause, so a
+    # count just after a date, as in "June 6, 12 monitors", is not read as part of it.
+    re.compile(
+        r"\b" + _MONTH + r"\s+" + _DAY + r"(?:" + _DASH + _DAY + r")?"
+        + r"(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s+through\s+)" + _DAY + r"(?![0-9])"
+        + r"(?:(?:,\s*(?:and\s+)?|\s+and\s+)" + _DAY + r"(?![0-9]))*"
+        + r"(?=(?:,?\s+" + _YEAR + r")?\s*(?:[,.;:!?)]|$)))?"
+        + r"(?:,?\s+" + _YEAR + r")?" + _END
+    ),
     # 1 June, 1-3 June 2024.
     re.compile(_START + _DAY + r"(?:" + _DASH + _DAY + r")?\s+" + _MONTH + r"(?:,?\s+" + _YEAR + r")?" + _END),
     # 14:00, 9:30.
@@ -154,16 +164,85 @@ _ALLOWED_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# Unit spellings a writer may give a standard's level in.
+_UNIT_SPELLINGS: dict[str, tuple[str, ...]] = {
+    "ug/m3": ("ug/m3", "ug/m³", "µg/m3", "µg/m³", "μg/m3", "μg/m³", "micrograms per cubic meter"),
+    "ppm": ("ppm", "parts per million"),
+    "ppb": ("ppb", "parts per billion"),
+}
+_PER_PPM = {"ppm": 1.0, "ppb": 1000.0}
+# Words that say a level is a standard's, looked for within ``_STANDARD_WINDOW`` characters of it.
+_STANDARD_WORDS = re.compile(r"\b(?:standards?|NAAQS)\b", re.IGNORECASE)
+_STANDARD_WINDOW = 40
+
+
+def _spelled(value: float) -> set[str]:
+    """``value`` as a writer may type it: 35, 35.0, 0.07, 0.070."""
+    return {text for text in (f"{value:g}", *(f"{value:.{d}f}" for d in range(1, 4))) if float(text) == value}
+
+
+@lru_cache(maxsize=1)
+def _standard_numbers() -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    """A NAAQS level with its unit (ppm levels also in ppb, and back); a level alone just after a
+    word such as standard; and the numbers of the standards' forms: their percentiles and years."""
+    levels: set[str] = set()
+    bare: set[str] = set()
+    forms: set[str] = set()
+    for pollutant in load_standards().values():
+        for standard in pollutant.naaqs:
+            units = {standard.unit: standard.level}
+            if standard.unit in _PER_PPM:
+                for other, factor in _PER_PPM.items():
+                    units[other] = round(standard.level / _PER_PPM[standard.unit] * factor, 6)
+            for unit, value in units.items():
+                spellings = "|".join(re.escape(u) for u in _UNIT_SPELLINGS.get(unit, (unit,)))
+                levels.update(f"{re.escape(number)}\\s*(?:{spellings})" for number in _spelled(value))
+                bare.update(re.escape(number) for number in _spelled(value))
+            for match in re.finditer(r"([0-9]+)(?:st|nd|rd|th) percentile", standard.form):
+                forms.add(match.group(1) + r"(?:st|nd|rd|th)[\s-]+percentile")
+            for match in re.finditer(r"([0-9]+) years?", standard.form):
+                forms.add(match.group(1) + r"(?:\s+years?|-year)")
+    level = re.compile(_START + "(?:" + "|".join(sorted(levels, key=len, reverse=True)) + ")" + _END, re.IGNORECASE)
+    form = re.compile(_START + "(?:" + "|".join(sorted(forms)) + ")" + _END, re.IGNORECASE)
+    # "the standard of 35", "the NAAQS is 0.070": the number alone, in group 1.
+    after = re.compile(
+        _STANDARD_WORDS.pattern + r"\s+(?:of|is)\s+("
+        + "|".join(sorted(bare, key=len, reverse=True)) + ")" + _END,
+        re.IGNORECASE,
+    )
+    return level, form, after
+
+
+def _blank(text: str, start: int, end: int) -> str:
+    return text[:start] + " " * (end - start) + text[end:]
+
+
+def _mask_standards(text: str) -> str:
+    """``text`` with a standard's level blanked where words near it say it is a standard's, and the
+    numbers of the standards' forms blanked."""
+    level, form, after = _standard_numbers()
+    for match in level.finditer(text):
+        near = text[max(0, match.start() - _STANDARD_WINDOW):match.end() + _STANDARD_WINDOW]
+        if _STANDARD_WORDS.search(near):
+            text = _blank(text, match.start(), match.end())
+    for match in form.finditer(text):
+        text = _blank(text, match.start(), match.end())
+    for match in after.finditer(text):
+        text = _blank(text, match.start(1), match.end(1))
+    return text
+
+
 def _has_digit(text: str) -> bool:
     # isnumeric also catches superscripts, subscripts, fractions and full-width digits.
     return any(ch.isnumeric() for ch in text)
 
 
 def typed_numbers(text: str) -> list[str]:
-    """The tokens of ``text`` holding a digit that is not part of an allowed date, year, time or name."""
+    """The tokens of ``text`` holding a digit that is not part of an allowed date, year, time, name
+    or standard's number."""
     if not _has_digit(text):
         return []
-    masked = text
+    masked = _mask_standards(text)
     for pattern in _ALLOWED_PATTERNS:
         masked = pattern.sub(lambda m: " " * len(m.group(0)), masked)
     found: list[str] = []

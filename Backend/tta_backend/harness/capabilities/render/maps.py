@@ -34,7 +34,7 @@ from tta_backend.domain.charts.heatmap import (
 from tta_backend.domain.charts.provenance import attach_reproducibility
 from tta_backend.domain.geo import identify_time
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import col_info_for, region_name
+from tta_backend.harness.capabilities.common import col_info_for, region_name, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.grids import open_grid_param
 from tta_backend.harness.capabilities.render.common import (
@@ -73,7 +73,7 @@ class MapParams(Params):
 
 
 def _build(
-    data: xr.DataArray, *, style: str, title: str | None, place: str, col_info: dict[str, Any] | None,
+    data: xr.DataArray, *, style: str, title: str | None, place: str, title_place: str, col_info: dict[str, Any] | None,
     masking: dict[str, Any], handles: list[str], region: dict[str, Any] | None,
     artifacts: Artifacts, region_area: float | None,
 ) -> dict[str, Any] | None:
@@ -100,9 +100,9 @@ def _build(
     if title:
         resolved_title = title
     elif is_aggregated:
-        resolved_title = f"{variable} {agg_meta['title_suffix']} over {place}"
+        resolved_title = f"{variable} {agg_meta['title_suffix']} over {title_place}"
     else:
-        resolved_title = f"{variable} over {place}"
+        resolved_title = f"{variable} over {title_place}"
 
     diverging = style == "diverging"
     payload = heatmap_payload(
@@ -140,7 +140,7 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
         raise refuse(call, "wrong_dims", param="grid", dims=", ".join(str(d) for d in grid.data.dims))
 
     payload = await call.compute(
-        _build, grid.data, style=p.style, title=p.title, place=region_name(record),
+        _build, grid.data, style=p.style, title=p.title, place=region_name(record), title_place=region_title(record),
         col_info=col_info_for(record), masking=dict(grid.masking), handles=list(call.input_ids()),
         region=region_of(record), artifacts=call.env.context.artifacts, region_area=grid.region_area,
     )

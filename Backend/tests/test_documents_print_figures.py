@@ -269,6 +269,31 @@ class PolygonMapTests(_EmptyBasemap, unittest.TestCase):
         scatters = [c for c in fig.axes[0].collections if isinstance(c, PathCollection)]
         self.assertEqual(len(scatters), 1)  # the overlay points
 
+    def test_overlapping_smoke_is_merged_by_density_and_heavier_smoke_hides_lighter(self):
+        features = [
+            _polygon(-80, 40, -76, 42, "light"), _polygon(-80, 40, -76, 42, "light"),
+            _polygon(-80, 40, -76, 42, "heavy"), _polygon(-79, 40.5, -77, 41.5, "medium"),
+        ]
+        payload = _polygon_map(features, [-80, 40, -76, 42])
+
+        geometries = [g for g, _ in print_figures._features(payload["polygons"])]
+        layers = print_figures._smoke_layers(print_figures._features(payload["polygons"]))
+        fig = print_figures.draw_figure(payload)
+
+        self.assertEqual([d for d, _ in layers], ["heavy"])
+        self.assertAlmostEqual(layers[0][1].area, geometries[0].area)
+        assert fig is not None
+        self.assertEqual([t.get_text() for t in fig.legends[0].get_texts()], ["Heavy smoke"])
+
+    def test_lighter_smoke_outside_heavier_smoke_keeps_only_its_own_part(self):
+        features = [_polygon(-80, 40, -76, 42, "light"), _polygon(-80, 40, -78, 42, "heavy")]
+
+        layers = dict(print_figures._smoke_layers(print_figures._features(_polygon_map(features, None)["polygons"])))
+
+        self.assertEqual(list(layers), ["light", "heavy"])
+        self.assertAlmostEqual(layers["light"].area, layers["heavy"].area)
+        self.assertFalse(layers["light"].intersects(layers["heavy"].buffer(-0.01)))
+
     def test_points_alone_are_framed_and_drawn(self):
         fig = print_figures.draw_figure(_polygon_map([], None, [{"id": "a", "lat": 41.0, "lon": -78.0}]))
         assert fig is not None
@@ -291,6 +316,41 @@ class HeatmapTests(_EmptyBasemap, unittest.TestCase):
         payload = _heatmap()
         payload["values"] = payload["values"][:-1]
         self.assertIsNone(print_figures.draw_figure(payload))
+
+
+class TimeseriesTests(unittest.TestCase):
+    @staticmethod
+    def daily(lines: int, days: int = 3) -> dict[str, Any]:
+        times = [f"2023-06-{6 + d:02d}T00:00:00Z" for d in range(days)]
+        series = [{"label": f"34-001-{i:04d}", "units": "ug/m3", "times": times, "values": [30.0 + i] * days}
+                  for i in range(lines)]
+        return {"type": "timeseries", "title": "PM2.5", "series": series}
+
+    def test_daily_values_get_day_ticks_and_the_year_in_the_axis_label(self):
+        fig = print_figures.draw_figure(self.daily(2))
+        assert fig is not None
+        ax = fig.axes[0]
+        FigureCanvasAgg(fig).draw()
+
+        self.assertEqual([t.get_text() for t in ax.get_xticklabels()], ["Jun 6", "Jun 7", "Jun 8"])
+        self.assertEqual(ax.get_xlabel(), "Date, 2023")
+        self.assertEqual(ax.get_ylabel(), "µg/m³")
+        self.assertIsNotNone(ax.get_legend())
+
+    def test_hourly_values_keep_their_time_axis(self):
+        fig = print_figures.draw_figure(_timeseries())
+        assert fig is not None
+        self.assertEqual(fig.axes[0].get_xlabel(), "Time (UTC)")
+
+    def test_many_lines_put_the_key_below_the_plot(self):
+        few, many = print_figures.draw_figure(self.daily(4)), print_figures.draw_figure(self.daily(10))
+        assert few is not None and many is not None
+
+        self.assertIsNotNone(few.axes[0].get_legend())
+        self.assertEqual(few.legends, [])
+        self.assertIsNone(many.axes[0].get_legend())
+        self.assertEqual(len(many.legends[0].get_texts()), 10)
+        self.assertGreater(many.get_size_inches()[1], few.get_size_inches()[1])
 
 
 class BasemapTests(unittest.TestCase):

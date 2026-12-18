@@ -223,12 +223,15 @@ class AnsweredRequests:
 class Region:
     """A place resolved to a footprint: its name, (west, south, east, north)
     bounds and GeoJSON geometry. ``region_type`` says what kind of footprint
-    it is, such as polygon, bounding_box or point_buffer."""
+    it is, such as polygon, bounding_box or point_buffer. ``label`` is a
+    shorter name for titles, such as "New Jersey" for "New Jersey (U.S. state)",
+    when there is one."""
 
     name: str
     bounds: tuple[float, float, float, float]
     geometry: dict[str, Any]
     region_type: str | None = None
+    label: str | None = None
 
 
 PlaceRefusalCode = Literal[

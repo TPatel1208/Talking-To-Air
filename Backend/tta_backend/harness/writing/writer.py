@@ -27,8 +27,11 @@ _FAILURE_CHARS = 300
 SYSTEM = (
     "You write one section of a report from results already in this conversation, using only those results.\n"
     "- Cite every number as a finding part, {\"type\": \"finding\", \"run_id\": ..., \"name\": ...}, with a "
-    "run id and finding name listed under cite. Never type a number in text, except dates and years, and never "
-    "write a count from two up as a word.\n"
+    "run id and finding name listed under cite. Never type a number in text, except dates (lists such as "
+    "\"June 6, 7 and 8\" too), years, and a standard's own numbers: its level with its unit, said of the "
+    "standard, as in \"the 24-hour standard of 35 µg/m³\", and its form, as in \"98th percentile\".\n"
+    "- Never write a count from two up as a word or a digit, as in \"three days\" or \"3-day\": cite the count's "
+    "finding, or write without the count, as in \"every day\" or \"the episode\".\n"
     "- A number with no finding listed under cite, such as one only in a disclosure, is left out: write the "
     "sentence so it reads whole without it, and never make up a finding name.\n"
     "- End every paragraph with a full stop; after a finding part that ends a sentence, add a text part \".\".\n"
@@ -53,7 +56,8 @@ CORRECTION = (
 )
 REFUSED = (
     "The document checks refused your last draft:\n{failures}\nWrite the section again so it passes them. "
-    "Where a finding was refused, rewrite its sentence so it reads whole without it; do not just drop the part."
+    "Where a finding was refused, rewrite its sentence so it reads whole without it; do not just drop the part. "
+    "Where a typed number or a count in words was refused, cite its finding or write the sentence without it."
 )
 
 

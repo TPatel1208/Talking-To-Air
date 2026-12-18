@@ -39,7 +39,7 @@ from tta_backend.domain.charts.monitor_map import (
 )
 from tta_backend.domain.monitors.pollutants import convert
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import region_name
+from tta_backend.harness.capabilities.common import region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.render.common import refuse, sources, with_run
 from tta_backend.harness.capabilities.render.group import GROUP
@@ -121,7 +121,7 @@ async def _render_monitor_map(call: Call[MonitorMapParams]) -> CapabilityResult:
     standard = standard_for(pollutant, period)
     columns = list(dict.fromkeys(key for row in rows for key in row))
     per_site = f" (each site's {site_value['stat']})" if site_value["stat"] else ""
-    title = p.title or f"{info.name} {period}{per_site} by AQI category, {region_name(record)}"
+    title = p.title or f"{info.name} {period}{per_site} by AQI category, {region_title(record)}"
     decimals = reporting_decimals(pollutant)
     metadata: dict[str, Any] = {
         "dataset": record.descriptor.product or "",
