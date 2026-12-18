@@ -61,6 +61,7 @@ from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
+from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
 from tta_backend.harness.handles.model import Descriptor, Period
 from tta_backend.harness.trace import FailureCategory
 
@@ -165,10 +166,12 @@ GROUP = Group(
         "has not published yet, or when the user names AirNow; certified data comes from AQS. "
         "Pollutants are o3, pm25, pm10, no2, so2 and co.\n"
         "Only hourly needs the user's AirNow connector (airnow); find, daily and forecast need none.\n"
-        "Start with find, near an area handle or a lat/lon point: it lists active monitors from AirNow's site "
-        "list as points, nearest first, with their ids in values.monitor_ids. US monitors use the AQS id form, "
-        "so they match sources.monitors. Temporary smoke monitors (monitor_type Temporary) are included unless "
-        "include_temporary is false. Near an area it may list monitors just outside it, marked inside_area false.\n"
+        "Start with find, for an area handle or near a lat/lon point: it lists active monitors from AirNow's site "
+        "list as points, with their ids in values.monitor_ids. Near a point they are nearest first. For an area, "
+        "monitors inside it come first, spread across it when more lie inside than the limit; monitors just "
+        "outside, marked inside_area false, are listed only when too few lie inside. US monitors use the AQS id "
+        "form, so they match sources.monitors. Temporary smoke monitors (monitor_type Temporary) are included "
+        "unless include_temporary is false.\n"
         "Pass those ids (up to 10), or the points handle, to hourly or daily; each gives one series line per "
         "monitor, in the unit AQS uses, for up to 31 days. hourly gives measured 1-hour values in UTC, not the "
         "NowCast. daily gives the statistic the pollutant's standard uses, per site's local standard day; it has "
@@ -374,9 +377,10 @@ async def _where(call: Call[Any]) -> _Where:
             raise failures.failure(BAD_AREA, name=_name(call)) from None
         if geometry.is_empty:
             raise failures.failure(BAD_AREA, name=_name(call))
-        west, south, east, north = facts.bounds
+        # The footprint's centroid, not the box's centre, which may lie near a neighbouring area.
+        centre = geometry.centroid
         return _Where(
-            lat=(south + north) / 2, lon=(west + east) / 2, region=facts.region(), label=facts.name,
+            lat=centre.y, lon=centre.x, region=facts.region(), label=facts.name,
             box=facts.bounds, footprint=geometry, prepared=prep(geometry),
         )
     assert p.lat is not None and p.lon is not None
@@ -406,7 +410,6 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         if row.temporary and not p.include_temporary:
             left_out.add(row.site_id)
             continue
-        # Nearest the area's centre, or the point, first.
         distance = _km(where.lat, where.lon, row.lat, row.lon)
         if row.site_id not in nearby or distance < nearby[row.site_id][0]:
             nearby[row.site_id] = (distance, row)
@@ -415,7 +418,16 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         reason = f"AirNow's site list shows no active {name} monitors in {where.label} or within {SEARCH_DEGREES:g} degrees of it."
         return CapabilityResult(status="insufficient_evidence", reason=reason)
 
-    chosen = sorted(nearby.items(), key=lambda item: (item[1][0], item[0]))[: p.limit]
+    # Nearest the area's centre, or the point, first.
+    ranked = sorted(nearby.items(), key=lambda item: (item[1][0], item[0]))
+    inside_found = sum(where.inside(row.lat, row.lon) for _, (_, row) in ranked)
+    if where.footprint is None:
+        chosen = ranked[: p.limit]
+    else:
+        chosen = area_choice(
+            ranked, p.limit, geometry=where.footprint, inside=where.inside,
+            coords=lambda item: (item[1][1].lat, item[1][1].lon),
+        )
     frame = points_frame(pd.DataFrame([
         {
             "id": sid,
@@ -438,11 +450,19 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
     record = await call.mint(
         "points", frame,
         Descriptor(
-            summary=f"{len(frame)} AirNow {name} monitors near {where.label}, nearest first",
+            summary=(
+                f"{len(frame)} AirNow {name} monitors near the point, nearest first" if p.area is None
+                else f"{len(frame)} AirNow {name} monitors for {where.label}, those inside it first"
+            ),
             quantity=f"{name} monitor locations", product=PRODUCT, region=where.region,
         ),
     )
     disclosures = [PRELIMINARY, f"Monitors are those AirNow's site list shows as active and reporting {name}."]
+    if p.area is not None and inside_found > inside:
+        disclosures.append(
+            f"{inside_found} monitors lie inside the area; the {inside} listed were chosen to spread across it, "
+            "starting from the one nearest its centre."
+        )
     if inside < len(frame):
         if p.area is not None:
             disclosures.append(
@@ -460,6 +480,7 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         summary={
             "monitors": len(frame),
             "inside": inside,
+            "inside_found": inside_found,
             "temporary": temporary,
             "nearest_km": float(frame["distance_km"].min()),
             "farthest_km": float(frame["distance_km"].max()),
@@ -953,11 +974,14 @@ def make_capabilities(
     return (
         Capability(
             name="sources.airnow.find",
-            description="Find active AirNow monitors for a pollutant near an area handle or a lat/lon point, nearest first, temporary smoke monitors included.",
+            description=(
+                "Find active AirNow monitors for a pollutant in an area handle, those inside it first and spread "
+                "across it, or near a lat/lon point, nearest first; temporary smoke monitors included."
+            ),
             params=FindParams,
             output_kind="points",
             label="Finding AirNow monitors",
-            method="AirNow's site list was searched for active {pollutant} monitors, nearest first; {summary.monitors} were found.",
+            method="AirNow's site list was searched for active {pollutant} monitors; {summary.monitors} were found.",
             # A listing of monitors from a public file, so the find-data bundle has it.
             retrieves=False,
             retry_safe=True,
