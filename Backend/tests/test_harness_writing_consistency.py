@@ -176,6 +176,10 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((found.other_section, found.other_quote, found.other_block), ("results", "exceeded the standard", 1))
         self.assertEqual(found.fingerprint, fingerprint("intro", "The episode lasted three days", "results", "exceeded the standard"))
 
+    def test_a_reason_loses_what_a_document_cannot_store(self):
+        [found] = checked(answer(conflict(reason="Different\x00 dates.")), sections())
+        self.assertEqual(found.reason, "Different dates.")
+
     def test_bad_keys_the_same_key_and_quotes_not_found_are_dropped(self):
         dropped = [
             conflict(section="methods"),

@@ -115,12 +115,12 @@ def _sentence(text: str) -> str:
     return text if text.endswith((".", "!", "?")) else f"{text}."
 
 
-def _said(found: Found, target: str, titles: Mapping[str, str]) -> str:
+def _said(found: Found, target: str, titles: Mapping[str, str], quote_chars: int = _BODY_QUOTE_CHARS) -> str:
     """What the two sides say and why both cannot be true, from ``target``'s side."""
     other = found.other_of(target)
     return (
-        f'This section says "{_cut(found.quote_of(target), _BODY_QUOTE_CHARS)}", but the "{titles[other]}" section '
-        f'says "{_cut(found.quote_of(other), _BODY_QUOTE_CHARS)}". {_sentence(found.reason)}'
+        f'This section says "{_cut(found.quote_of(target), quote_chars)}", but the "{titles[other]}" section '
+        f'says "{_cut(found.quote_of(other), quote_chars)}". {_sentence(found.reason)}'
     )
 
 
@@ -132,10 +132,11 @@ def comment_body(found: Sequence[Found], target: str, titles: Mapping[str, str],
         if note is None:
             body += f' Make this section agree with the "{titles[found[0].other_of(target)]}" section.'
     else:
-        lines = ["This section disagrees with other sections:"]
-        lines.extend(f"- {_said(f, target, titles)}" for f in found)
-        lines.append("Make this section agree with them.")
-        body = "\n".join(lines)
+        head = "This section disagrees with other sections. Make it agree with them:"
+        # Each conflict gets an equal share, so none is cut off the end and left without a fix.
+        room = (MAX_COMMENT_CHARS - len(head)) // len(found) - 1
+        quote_chars = min(_BODY_QUOTE_CHARS, max(40, room // 4))
+        body = "\n".join([head, *(_cut(f"- {_said(f, target, titles, quote_chars)}", room) for f in found)])
     if note is not None:
         body += f" {note}"
     return _cut(body, MAX_COMMENT_CHARS)
@@ -303,11 +304,12 @@ class ReviewJobs:
         raised = {c.fingerprint for r in earlier for c in r.conflicts}
 
         run_id = new_run_id()
+        # Saved first, so a review cancelled meanwhile never opens a run that nothing finishes.
+        await store.update_review(user_id, job.id, "reviewing", run_id=run_id, versions=versions)
         await context.storage.traces.start_run(Run(
             id=run_id, user_id=user_id, conversation_id=context.identity.conversation_id, mode=MODE,
             started=context.clock.now(),
         ))
-        await store.update_review(user_id, job.id, "reviewing", run_id=run_id, versions=versions)
         answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed)
         if answer is None:
             await store.update_review(user_id, job.id, "failed", reason=REVIEWER_FAILED)

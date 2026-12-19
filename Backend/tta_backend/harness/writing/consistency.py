@@ -147,6 +147,11 @@ def normalised(text: str) -> str:
     return " ".join(text.split())
 
 
+def _storable(text: str) -> str:
+    """``text`` normalised, without the NUL a document cannot store."""
+    return normalised(text.replace("\x00", ""))
+
+
 def locate(blocks: Sequence[str], quote: str) -> int | None:
     """The first block, counted from 0, holding ``quote`` word for word once whitespace is normalised; None when
     no single block holds it."""
@@ -210,7 +215,7 @@ def checked(answer: Conflicts, sections: Sequence[ReviewedSection]) -> list[Foun
         found.append(Found(
             section=one.key, quote=normalised(conflict.quote), block=block,
             other_section=other.key, other_quote=normalised(conflict.other_quote), other_block=other_block,
-            reason=normalised(conflict.reason), fix=conflict.fix, fingerprint=mark,
+            reason=_storable(conflict.reason), fix=conflict.fix, fingerprint=mark,
         ))
     return found
 

@@ -20,7 +20,7 @@ if TESTS_DIR not in sys.path:
 from harness_chat_helpers import PlaybackSupervisor, make_chat  # noqa: E402
 from tests.test_documents_checks import FakeReader  # noqa: E402
 from tests.test_harness_writing_run import Responder, human  # noqa: E402
-from tta_backend.documents.model import ReviewBusy, RewriteJob  # noqa: E402
+from tta_backend.documents.model import MAX_COMMENT_CHARS, ReviewBusy, RewriteJob  # noqa: E402
 from tta_backend.documents.nodes import Paragraph, ParagraphAttrs, SectionBody, Text  # noqa: E402
 from tta_backend.documents.service import DocumentService  # noqa: E402
 from tta_backend.documents.store import InMemoryDocumentStore  # noqa: E402
@@ -33,6 +33,7 @@ from tta_backend.harness.writing.consistency import (  # noqa: E402
     HELD_NOTE,
     PERSONS_NOTE,
     UNSURE_NOTE,
+    Found,
 )
 from tta_backend.harness.writing.evidence import REVIEW_STEP, is_document_entries  # noqa: E402
 from tta_backend.services import consistency_review, section_rewrite  # noqa: E402
@@ -305,12 +306,47 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         done = await self.review(answer(*(conflict(quote=q) for q in quotes)))
         [comment] = await self.comments()
         self.assertIsNone(comment.quote)
-        self.assertTrue(comment.body.startswith("This section disagrees with other sections:\n- This section says \"Smoke\""))
-        self.assertTrue(comment.body.endswith("Make this section agree with them."))
+        self.assertTrue(comment.body.startswith(
+            "This section disagrees with other sections. Make it agree with them:\n- This section says \"Smoke\""
+        ))
         self.assertEqual(comment.body.count("\n- "), 5)
         [rewrite] = await self.store.rewrites(USER, self.document.id)
         self.assertEqual([c.quote for c in done.conflicts], quotes[:5])
         self.assertEqual({(c.comment_id, c.rewrite_id) for c in done.conflicts}, {(comment.id, rewrite.id)})
+
+    def test_a_shared_comment_keeps_every_conflict_however_long_their_quotes_and_reasons(self):
+        found = [
+            Found(
+                section="intro", quote=f"{i} " + "q" * 400, block=0, other_section="results", other_quote="o" * 400,
+                other_block=0, reason=f"Reason {i} " + "r" * 490, fix="section", fingerprint=str(i),
+            )
+            for i in range(5)
+        ]
+        text = consistency_review.comment_body(found, "intro", {"intro": "Introduction", "results": "Results"}, None)
+        self.assertLessEqual(len(text), MAX_COMMENT_CHARS)
+        self.assertTrue(text.startswith("This section disagrees with other sections. Make it agree with them:\n"))
+        self.assertEqual(text.count("\n- "), 5)
+        for i in range(5):
+            self.assertIn(f'This section says "{i} q', text)
+
+    async def test_a_reason_the_store_cannot_hold_is_cleaned(self):
+        done = await self.review(answer(conflict(reason="Different\x00 dates.")))
+        self.assertEqual(done.status, "done")
+        self.assertEqual(done.conflicts[0].reason, "Different dates.")
+
+    async def test_the_run_is_saved_on_the_review_before_it_is_opened(self):
+        traces = self.chat.stores.traces
+        original = traces.start_run
+        saved_first: list[bool] = []
+
+        async def start_run(run: Run) -> None:
+            [job] = await self.store.reviews(USER, self.document.id)
+            saved_first.append(job.run_id == run.id)
+            await original(run)
+
+        with mock.patch.object(traces, "start_run", start_run):
+            await self.review(answer())
+        self.assertEqual(saved_first, [True])
 
     async def test_comments_are_grouped_per_section_in_the_reviewers_order(self):
         done = await self.review(answer(
