@@ -8,6 +8,7 @@ import HeatmapMultiPanel from './HeatmapMultiPanel.jsx'
 import CompareGrid from './CompareGrid.jsx'
 import ArtifactMessage, { TableArtifactMessage } from './ArtifactMessage'
 import TableMapPanel from './TableMapPanel.jsx'
+import DocumentViewer from './DocumentViewer.jsx'
 import RelatedVariablesPanel from './RelatedVariablesPanel.jsx'
 import MapScrubber from './MapScrubber.jsx'
 import DiscoverJobsControl from './DiscoverJobsControl.jsx'
@@ -900,7 +901,7 @@ function HeaderRightControls({
           tab={null}
           onSelectTab={onSelectRightPanelTab}
           hasRunningJobs={hasRunningJobs}
-          style={{ width: '210px' }}
+          style={{ width: '300px' }}
         />
       </div>
     )
@@ -1149,6 +1150,24 @@ export default function OutputPanel({
             Run an analysis in the chat, then click any output card to open it here — map, chart, statistics, and metadata all in one place.
           </div>
         </div>
+      </div>
+    )
+  }
+
+  if (kind === 'document') {
+    const doc = focusedOutput.data
+    return (
+      <div style={panelRootClipped}>
+        <div style={{ ...panelHeaderStyle, justifyContent: 'space-between' }}>
+          <div title={doc.title} style={panelTitleStyle}>{doc.title || 'Report'}</div>
+          <HeaderRightControls
+            compareControlProps={compareControlProps}
+            rightPanelTab={rightPanelTab}
+            onSelectRightPanelTab={onSelectRightPanelTab}
+            hasRunningJobs={hasRunningJobs}
+          />
+        </div>
+        <DocumentViewer key={doc.id} documentId={doc.id} title={doc.title} />
       </div>
     )
   }

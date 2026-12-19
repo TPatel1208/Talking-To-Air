@@ -393,7 +393,13 @@ function MessageBubble({
           <ResultActions results={msg.results} onOpenConnectors={onOpenConnectors} />
         )}
 
-        {!isUser && !msg.isLoading && <DocumentActions documents={msg.documents} />}
+        {!isUser && !msg.isLoading && (
+          <DocumentActions
+            documents={msg.documents}
+            onOpen={onFocusOutput ? (item) => onFocusOutput({ kind: 'document', data: item }) : undefined}
+            openId={focusedOutput?.kind === 'document' ? focusedOutput.data.id : null}
+          />
+        )}
 
         {/* The deterministic variable-choice picker — shown when the
             resolver couldn't confidently choose. Clicking a candidate sends
