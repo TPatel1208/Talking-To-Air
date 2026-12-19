@@ -65,3 +65,13 @@ test('an empty or missing message list is not a crash', () => {
   assert.equal(turnCompletionFocus(true, false, []), null)
   assert.equal(turnCompletionFocus(true, false, undefined), null)
 })
+
+test('a turn that wrote a document opens its newest document, ahead of any chart', () => {
+  const msg = { ...assistantWithCharts, documents: [{ id: 'doc_1', title: 'First' }, { id: 'doc_2', title: ' Second ' }] }
+  assert.deepEqual(turnCompletionFocus(true, false, [msg]), { kind: 'document', data: { id: 'doc_2', title: 'Second' } })
+})
+
+test('malformed documents are ignored and focus falls back to the chart', () => {
+  const msg = { ...assistantWithCharts, documents: [{ title: 'no id' }] }
+  assert.equal(turnCompletionFocus(true, false, [msg]).kind, 'chart')
+})

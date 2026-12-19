@@ -372,6 +372,12 @@ function AuthenticatedApp({ user, onLogout }) {
 
   const exitCompare = useCallback(() => resetCompare(), [resetCompare])
 
+  // A document opened from the Documents tab replaces whatever the centre pane shows, compare included.
+  const openDocument = useCallback((item) => {
+    resetCompare()
+    setFocusedOutput({ kind: 'document', data: item })
+  }, [resetCompare])
+
   const toggleCompareSlot = useCallback((chart) => {
     setCompareSelection(prev => toggleSlot(prev, chart).selection)
   }, [])
@@ -522,6 +528,8 @@ function AuthenticatedApp({ user, onLogout }) {
           onCancelRun={cancelRun}
           onContinueRun={handleContinueRun}
           onAnswerRun={handleAnswerRun}
+          onOpenDocument={openDocument}
+          openDocumentId={focusedOutput?.kind === 'document' ? focusedOutput.data.id : null}
         />
       )}
     </div>

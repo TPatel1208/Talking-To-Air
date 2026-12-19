@@ -5,9 +5,15 @@ import datetime
 import unittest
 
 from tta_backend.documents.model import (
+    CommentNotFound,
     DocumentNotFound,
     DuplicateSectionKey,
+    NotASuggestion,
     RevisionNotFound,
+    RewriteBusy,
+    RewriteClosed,
+    RewriteNotFound,
+    SuggestionStale,
     SectionLeased,
     SectionLocked,
     SectionNotFound,
@@ -435,6 +441,303 @@ class DocumentStoreContract:
         self.assertEqual(len(winners), 1)
         self.assertTrue(all(isinstance(o, SectionLeased) for o in outcomes if isinstance(o, BaseException)))
         self.assertEqual((await self.store.get_section("user-a", section.id)).lease_run_id, winners[0].lease_run_id)
+
+    # Comments and suggestions
+
+    async def written_section(self, key: str = "intro", user: str = "user-a"):
+        document, section = await self.make_section(key, user)
+        first = await self.store.add_revision(user, section.id, body=prose("one"), base_version=0, author_kind="writer")
+        return document, section, first
+
+    async def test_a_comment_reads_back_on_the_current_revision(self):
+        document, section, first = await self.written_section()
+        made = await self.store.add_comment(
+            "user-a", section.id, body="  Too thin.  ", quote="  Ozone was high. ", category="missing-evidence",
+        )
+        got = await self.store.get_comment("user-a", made.id)
+        self.assertEqual(got, made)
+        self.assertEqual(
+            (got.section_id, got.revision_id, got.body, got.quote, got.category, got.status, got.author_kind),
+            (section.id, first.id, "Too thin.", "Ozone was high.", "missing-evidence", "open", "user"),
+        )
+        self.assertIsNone(got.resolved_by_revision)
+        self.assertEqual(await self.store.comments("user-a", document.id), [made])
+
+    async def test_a_comment_needs_no_quote_category_or_text_yet(self):
+        _, section = await self.make_section()
+        made = await self.store.add_comment("user-a", section.id, body="Start here.", quote="   ")
+        self.assertEqual((made.quote, made.category, made.revision_id), (None, None, None))
+
+    async def test_a_comment_that_does_not_fit_is_refused(self):
+        _, section = await self.make_section()
+        for kwargs in (
+            {"body": "   "},
+            {"body": "x" * 2001},
+            {"body": "ok", "quote": "q" * 1001},
+            {"body": "ok", "category": "rude"},
+            {"body": "ok", "author_kind": "writer"},
+            {"body": "a\x00b"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                await self.store.add_comment("user-a", section.id, **kwargs)
+
+    async def test_comments_are_the_documents_own_oldest_first(self):
+        document, first = await self.make_section("first")
+        second = await self.store.add_section("user-a", document.id, key="second", title="Second")
+        _, elsewhere = await self.make_section("other")
+        made = [
+            await self.store.add_comment("user-a", second.id, body="b"),
+            await self.store.add_comment("user-a", first.id, body="a"),
+        ]
+        await self.store.add_comment("user-a", elsewhere.id, body="not this document")
+        self.assertEqual([c.id for c in await self.store.comments("user-a", document.id)], [c.id for c in made])
+
+    async def test_another_users_comments_are_missing(self):
+        document, section = await self.make_section()
+        made = await self.store.add_comment("user-a", section.id, body="mine")
+        with self.assertRaises(SectionNotFound):
+            await self.store.add_comment("user-b", section.id, body="theirs")
+        with self.assertRaises(CommentNotFound):
+            await self.store.get_comment("user-b", made.id)
+        with self.assertRaises(CommentNotFound):
+            await self.store.resolve_comment("user-b", made.id)
+        with self.assertRaises(DocumentNotFound):
+            await self.store.comments("user-b", document.id)
+        self.assertEqual((await self.store.get_comment("user-a", made.id)).status, "open")
+
+    async def test_resolving_a_comment_twice_changes_nothing_more(self):
+        _, section = await self.make_section()
+        made = await self.store.add_comment("user-a", section.id, body="fix")
+        once = await self.store.resolve_comment("user-a", made.id)
+        twice = await self.store.resolve_comment("user-a", made.id)
+        self.assertEqual((once.status, twice.status), ("resolved", "resolved"))
+        self.assertEqual(await self.store.get_comment("user-a", made.id), twice)
+
+    async def test_a_suggestion_at_the_current_version_stays_a_suggestion(self):
+        document, section, first = await self.written_section()
+        comment = await self.store.add_comment("user-a", section.id, body="fix")
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+            comment_id=comment.id,
+        )
+        self.assertEqual((suggested.state, suggested.version, suggested.comment_id), ("suggested", None, comment.id))
+        now = await self.store.get_section("user-a", section.id)
+        self.assertEqual((now.version, now.current_revision), (1, first.id))
+        self.assertEqual(await self.store.suggestions("user-a", document.id), [suggested])
+        self.assertEqual((await self.store.get_revision("user-a", suggested.id)).comment_id, comment.id)
+
+    async def test_a_suggestion_must_answer_a_comment_on_its_own_section(self):
+        document, section, _ = await self.written_section()
+        other = await self.store.add_section("user-a", document.id, key="other", title="Other")
+        comment = await self.store.add_comment("user-a", other.id, body="elsewhere")
+        with self.assertRaises(CommentNotFound):
+            await self.store.add_revision(
+                "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+                comment_id=comment.id,
+            )
+        self.assertEqual(await self.store.suggestions("user-a", document.id), [])
+
+    async def test_accepting_a_suggestion_commits_it_and_resolves_its_comment(self):
+        document, section, first = await self.written_section()
+        await self.force_status(section.id, "reviewed")
+        comment = await self.store.add_comment("user-a", section.id, body="fix")
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+            comment_id=comment.id,
+        )
+        before = (await self.store.get_document("user-a", document.id)).updated_at
+        accepted = await self.store.accept_suggestion("user-a", suggested.id)
+        self.assertEqual((accepted.state, accepted.version), ("committed", 2))
+        now = await self.store.get_section("user-a", section.id)
+        self.assertEqual((now.version, now.current_revision, now.status), (2, suggested.id, "draft"))
+        self.assertEqual((await self.store.get_revision("user-a", first.id)).state, "superseded")
+        self.assertEqual(await self.store.get_revision("user-a", suggested.id), accepted)
+        resolved = await self.store.get_comment("user-a", comment.id)
+        self.assertEqual((resolved.status, resolved.resolved_by_revision), ("resolved", suggested.id))
+        self.assertEqual(await self.store.suggestions("user-a", document.id), [])
+        self.assertGreater((await self.store.get_document("user-a", document.id)).updated_at, before)
+
+    async def test_a_suggestion_on_an_unwritten_section_can_be_accepted(self):
+        _, section = await self.make_section()
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=gaps(), base_version=0, author_kind="writer", suggest=True,
+        )
+        await self.store.accept_suggestion("user-a", suggested.id)
+        now = await self.store.get_section("user-a", section.id)
+        self.assertEqual((now.version, now.status), (1, "gap"))
+
+    async def test_a_stale_suggestion_is_refused_and_can_still_be_rejected(self):
+        document, section, _ = await self.written_section()
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+        )
+        await self.store.add_revision("user-a", section.id, body=prose("by hand"), base_version=1, author_kind="user")
+        with self.assertRaises(SuggestionStale):
+            await self.store.accept_suggestion("user-a", suggested.id)
+        self.assertEqual((await self.store.get_section("user-a", section.id)).version, 2)
+        rejected = await self.store.reject_suggestion("user-a", suggested.id)
+        self.assertEqual(rejected.state, "rejected")
+        self.assertEqual(await self.store.get_revision("user-a", suggested.id), rejected)
+        self.assertEqual(await self.store.suggestions("user-a", document.id), [])
+
+    async def test_rejecting_leaves_the_section_and_comment_alone(self):
+        _, section, first = await self.written_section()
+        comment = await self.store.add_comment("user-a", section.id, body="fix")
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+            comment_id=comment.id,
+        )
+        await self.store.reject_suggestion("user-a", suggested.id)
+        self.assertEqual((await self.store.get_section("user-a", section.id)).current_revision, first.id)
+        self.assertEqual((await self.store.get_comment("user-a", comment.id)).status, "open")
+
+    async def test_only_a_pending_suggestion_is_accepted_or_rejected(self):
+        _, section, first = await self.written_section()
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+        )
+        await self.store.reject_suggestion("user-a", suggested.id)
+        for revision_id in (first.id, suggested.id):
+            for act in (self.store.accept_suggestion, self.store.reject_suggestion):
+                with self.subTest(revision=revision_id, act=act.__name__), self.assertRaises(NotASuggestion):
+                    await act("user-a", revision_id)
+
+    async def test_another_users_suggestion_is_missing(self):
+        document, section, _ = await self.written_section()
+        suggested = await self.store.add_revision(
+            "user-a", section.id, body=prose("two"), base_version=1, author_kind="writer", suggest=True,
+        )
+        for act in (self.store.accept_suggestion, self.store.reject_suggestion):
+            with self.subTest(act=act.__name__), self.assertRaises(RevisionNotFound):
+                await act("user-b", suggested.id)
+        with self.assertRaises(DocumentNotFound):
+            await self.store.suggestions("user-b", document.id)
+        self.assertEqual((await self.store.get_revision("user-a", suggested.id)).state, "suggested")
+
+    async def test_racing_accepts_from_one_version_commit_exactly_one(self):
+        _, section, _ = await self.written_section()
+        suggested = [
+            await self.store.add_revision(
+                "user-a", section.id, body=prose(f"s{i}"), base_version=1, author_kind="writer", suggest=True,
+            )
+            for i in range(4)
+        ]
+        outcomes = await asyncio.gather(
+            *(self.store.accept_suggestion("user-a", s.id) for s in suggested), return_exceptions=True,
+        )
+        winners = [o for o in outcomes if not isinstance(o, BaseException)]
+        self.assertEqual(len(winners), 1)
+        self.assertTrue(all(isinstance(o, SuggestionStale) for o in outcomes if isinstance(o, BaseException)))
+        now = await self.store.get_section("user-a", section.id)
+        self.assertEqual((now.version, now.current_revision), (2, winners[0].id))
+
+
+    # Rewrite jobs
+
+    async def test_a_rewrite_starts_fetching_and_moves_through_its_statuses(self):
+        document, section = await self.make_section()
+        comment = await self.store.add_comment("user-a", section.id, body="Add a map.")
+        job = await self.store.start_rewrite("user-a", comment.id)
+        self.assertEqual((job.status, job.comment_id, job.section_id, job.run_ids), ("fetching", comment.id, section.id, ()))
+        question = {"run_id": "run_1", "step": "pick", "options": ["a", "b"]}
+        asking = await self.store.update_rewrite("user-a", job.id, "asking", run_ids=["run_1"], question=question)
+        self.assertEqual((asking.status, asking.run_ids, asking.question), ("asking", ("run_1",), question))
+        question["options"].append("c")
+        self.assertEqual((await self.store.get_rewrite("user-a", job.id)).question["options"], ["a", "b"])
+        writing = await self.store.update_rewrite("user-a", job.id, "writing")
+        self.assertEqual((writing.run_ids, writing.question), (("run_1",), None))
+        done = await self.store.update_rewrite("user-a", job.id, "done", suggestion_id="rev_1", reason="No NO2 data.")
+        self.assertEqual((done.suggestion_id, done.reason), ("rev_1", "No NO2 data."))
+        self.assertGreaterEqual(done.updated_at, job.updated_at)
+        self.assertEqual(await self.store.rewrites("user-a", document.id), [done])
+        with self.assertRaises(RewriteClosed):
+            await self.store.update_rewrite("user-a", job.id, "failed", reason="late")
+        self.assertEqual((await self.store.get_rewrite("user-a", job.id)).status, "done")
+
+    async def test_a_section_has_one_rewrite_under_way_at_a_time(self):
+        _, section = await self.make_section()
+        first = await self.store.add_comment("user-a", section.id, body="one")
+        second = await self.store.add_comment("user-a", section.id, body="two")
+        job = await self.store.start_rewrite("user-a", first.id)
+        for status in ("waiting", "asking", "writing"):
+            await self.store.update_rewrite("user-a", job.id, status)
+            with self.subTest(status=status), self.assertRaises(RewriteBusy):
+                await self.store.start_rewrite("user-a", second.id)
+        await self.store.update_rewrite("user-a", job.id, "cancelled")
+        self.assertEqual((await self.store.start_rewrite("user-a", second.id)).status, "fetching")
+
+    async def test_racing_starts_on_one_section_start_one(self):
+        _, section = await self.make_section()
+        comments = [await self.store.add_comment("user-a", section.id, body=f"c{i}") for i in range(4)]
+        outcomes = await asyncio.gather(
+            *(self.store.start_rewrite("user-a", c.id) for c in comments), return_exceptions=True,
+        )
+        self.assertEqual(len([o for o in outcomes if not isinstance(o, BaseException)]), 1)
+        self.assertTrue(all(isinstance(o, RewriteBusy) for o in outcomes if isinstance(o, BaseException)))
+
+    async def test_another_users_rewrites_are_missing(self):
+        document, section = await self.make_section()
+        comment = await self.store.add_comment("user-a", section.id, body="mine")
+        with self.assertRaises(CommentNotFound):
+            await self.store.start_rewrite("user-b", comment.id)
+        job = await self.store.start_rewrite("user-a", comment.id)
+        with self.assertRaises(RewriteNotFound):
+            await self.store.get_rewrite("user-b", job.id)
+        with self.assertRaises(RewriteNotFound):
+            await self.store.update_rewrite("user-b", job.id, "cancelled")
+        with self.assertRaises(DocumentNotFound):
+            await self.store.rewrites("user-b", document.id)
+        self.assertEqual((await self.store.get_rewrite("user-a", job.id)).status, "fetching")
+
+    async def test_a_rewrite_that_does_not_fit_is_refused(self):
+        _, section = await self.make_section()
+        job = await self.store.start_rewrite("user-a", (await self.store.add_comment("user-a", section.id, body="x")).id)
+        for kwargs in ({"status": "lost"}, {"status": "failed", "reason": "r" * 4001}, {"status": "failed", "reason": "a\x00b"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                await self.store.update_rewrite("user-a", job.id, **kwargs)
+
+    async def test_only_rewrites_gone_quiet_are_stopped_and_never_one_asking(self):
+        document, section = await self.make_section()
+        other = await self.store.add_section("user-a", document.id, key="other", title="Other")
+        third = await self.store.add_section("user-a", document.id, key="third", title="Third")
+        jobs = []
+        for target, status in ((section, "waiting"), (other, "asking"), (third, "done")):
+            comment = await self.store.add_comment("user-a", target.id, body="x")
+            job = await self.store.start_rewrite("user-a", comment.id)
+            jobs.append(await self.store.update_rewrite("user-a", job.id, status, question={"q": 1} if status == "asking" else None))
+        before = max(j.updated_at for j in jobs)
+        self.assertEqual(await self.store.stop_stale_rewrites("gone", before=jobs[0].updated_at), 0)
+        await asyncio.sleep(0.01)
+        moment = datetime.datetime.now(datetime.UTC)
+        self.assertEqual(await self.store.stop_stale_rewrites("The app restarted.", before=moment), 1)
+        got = [await self.store.get_rewrite("user-a", j.id) for j in jobs]
+        self.assertEqual([j.status for j in got], ["failed", "asking", "done"])
+        self.assertEqual(got[0].reason, "The app restarted.")
+        self.assertGreaterEqual(moment, before)
+
+    async def test_a_touched_rewrite_is_not_stale(self):
+        _, section = await self.make_section()
+        job = await self.store.start_rewrite("user-a", (await self.store.add_comment("user-a", section.id, body="x")).id)
+        await asyncio.sleep(0.01)
+        moment = datetime.datetime.now(datetime.UTC)
+        await asyncio.sleep(0.01)
+        await self.store.touch_rewrite("user-a", job.id)
+        self.assertEqual(await self.store.stop_stale_rewrites("gone", before=moment), 0)
+        self.assertGreater((await self.store.get_rewrite("user-a", job.id)).updated_at, moment)
+        with self.assertRaises(RewriteNotFound):
+            await self.store.touch_rewrite("user-b", job.id)
+        ended = await self.store.update_rewrite("user-a", job.id, "cancelled")
+        await self.store.touch_rewrite("user-a", job.id)
+        self.assertEqual((await self.store.get_rewrite("user-a", job.id)).updated_at, ended.updated_at)
+
+    async def test_an_expected_status_that_has_moved_on_is_refused(self):
+        _, section = await self.make_section()
+        job = await self.store.start_rewrite("user-a", (await self.store.add_comment("user-a", section.id, body="x")).id)
+        await self.store.update_rewrite("user-a", job.id, "asking", question={"q": 1})
+        await self.store.update_rewrite("user-a", job.id, "waiting", expect="asking")
+        with self.assertRaises(RewriteClosed):
+            await self.store.update_rewrite("user-a", job.id, "waiting", expect="asking")
+        self.assertEqual((await self.store.get_rewrite("user-a", job.id)).status, "waiting")
 
 
 class InMemoryDocumentStoreTests(DocumentStoreContract, unittest.IsolatedAsyncioTestCase):

@@ -1161,6 +1161,26 @@ class ToolSetTests(SupervisorCase):
         await self.turn(self.supervisor(model), "Hello")
         self.assertEqual(model.tools_offered, [list(TOOL_NAMES)])
 
+    async def test_a_gathering_turn_has_its_own_history_and_cannot_write_or_cancel(self):
+        model = Model(script=[answer("Chat answer."), answer("Fetched nothing."), answer("Chat again.")])
+        supervisor = self.supervisor(model)
+        await self.turn(supervisor, "Hello")
+        await supervisor.turn(
+            self.f.context, self.build, self.service.earthdata(), "Get the data.", thread="rewrite/rwr_1",
+            gathering=True,
+        )
+        await self.turn(supervisor, "And now?")
+
+        self.assertEqual(model.tools_offered[1], [t for t in TOOL_NAMES if t not in ("write_document", "cancel_run")])
+        self.assertEqual(model.tools_offered[2], list(TOOL_NAMES))
+        self.assertEqual([m.text for m in await self.checkpoint()], ["Hello", "Chat answer.", "And now?", "Chat again."])
+        key = f"{thread_id(self.f.context.identity)}/rewrite%2Frwr_1"
+        saved = await self.saver.aget_tuple({"configurable": {"thread_id": key}})
+        assert saved is not None
+        self.assertEqual(
+            [m.text for m in saved.checkpoint["channel_values"]["messages"]], ["Get the data.", "Fetched nothing."],
+        )
+
     def test_every_schema_uses_only_keywords_every_provider_accepts(self):
         schemas = tool_schemas(["map", "timeseries"], self.f.registry)
         self.assertEqual(set(schemas), set(TOOL_NAMES))

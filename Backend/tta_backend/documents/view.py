@@ -1,0 +1,395 @@
+"""A document as the app shows it: its sections' blocks as JSON, each figure drawn when the page asks for it.
+
+``document_view`` gives every section in order, numbered as the Word export
+numbers them, with its blocks: headings, paragraphs and lists whose findings
+are their printed values (each naming the run and finding it came from),
+figures with their captions and panels but no pictures, report tables in full,
+gaps and notices. Wordings and captions are the Word export's (``resolve``).
+
+Each section also carries its comments and its pending suggestions, a
+suggestion's blocks shown as the section's would be, its figures and tables
+numbered from where the section's own start.
+
+``figure_view`` draws one figure's panels at VIEW_DPI, as the page reaches it,
+through a FigureCache so a figure seen again is not drawn again; a figure of a
+suggestion is asked for by the suggestion's id.
+"""
+from __future__ import annotations
+
+import base64
+import threading
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
+from typing import Any
+
+from tta_backend.documents.checks import flagged_numbers
+from tta_backend.documents.model import ACTIVE_REWRITE, Comment, Document, Revision, RewriteJob, Section
+from tta_backend.documents.nodes import (
+    BulletList,
+    ExternalFigure,
+    FigureRef,
+    FindingRef,
+    GapNode,
+    Heading,
+    OrderedList,
+    Paragraph,
+    SectionBody,
+    SectionRef,
+    TableRef,
+    Text,
+    figure_refs,
+)
+from tta_backend.documents.print_figures import Extent, print_png
+from tta_backend.documents.report_tables import ReportTable
+from tta_backend.documents.resolve import (
+    EXTERNAL_FIGURE_PLACEHOLDER,
+    NOT_WRITTEN,
+    UNVERIFIED_NOTE,
+    Panel,
+    RenderReader,
+    Resolved,
+    bodies,
+    caption_tail,
+    draw_panels,
+    figure_sources,
+    letter,
+    panel_titles,
+    plan_figure,
+    resolve,
+    unavailable,
+    undrawn,
+    with_period,
+)
+
+# Screen resolution: half the print's, so a full-width figure is about 975 pixels wide.
+VIEW_DPI = 150
+# How many bytes of drawn figures the cache keeps, least recently used dropped first.
+FIGURE_CACHE_BYTES = 64 * 1024 * 1024
+
+Json = dict[str, Any]
+
+
+class FigureCache:
+    """Drawn panels by (user, artifact, width, extent), kept within a byte budget; safe across threads."""
+
+    def __init__(self, max_bytes: int = FIGURE_CACHE_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._entries: OrderedDict[tuple[Any, ...], bytes | None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[Any, ...]) -> tuple[bool, bytes | None]:
+        with self._lock:
+            if key not in self._entries:
+                return False, None
+            self._entries.move_to_end(key)
+            return True, self._entries[key]
+
+    def put(self, key: tuple[Any, ...], png: bytes | None) -> None:
+        size = len(png) if png is not None else 0
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            self._bytes -= len(old) if old is not None else 0
+            self._entries[key] = png
+            self._bytes += size
+            while self._bytes > self._max_bytes:
+                _, dropped = self._entries.popitem(last=False)
+                self._bytes -= len(dropped) if dropped is not None else 0
+
+    def for_user(self, user_id: str) -> MutableMapping[tuple[str, float, Any], bytes | None]:
+        """The cache as draw_panels reads and fills it, for one user's figures."""
+        return _UserCache(self, user_id)
+
+
+class StaleFigure(Exception):
+    """The figure was asked for from a version of the section that is no longer its current one."""
+
+
+class _UserCache(MutableMapping[tuple[str, float, Any], bytes | None]):
+    def __init__(self, cache: FigureCache, user_id: str) -> None:
+        self._cache = cache
+        self._user_id = user_id
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, tuple) and self._cache.get((self._user_id, VIEW_DPI, *key))[0]
+
+    def __getitem__(self, key: tuple[str, float, Any]) -> bytes | None:
+        found, png = self._cache.get((self._user_id, VIEW_DPI, *key))
+        if not found:
+            raise KeyError(key)
+        return png
+
+    def __setitem__(self, key: tuple[str, float, Any], png: bytes | None) -> None:
+        self._cache.put((self._user_id, VIEW_DPI, *key), png)
+
+    def __delitem__(self, key: tuple[str, float, Any]) -> None:
+        raise NotImplementedError
+
+    def __iter__(self) -> Iterator[tuple[str, float, Any]]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+def _shown(sections: Sequence[Section]) -> list[Section]:
+    return [s for s in sections if s.status != "excluded"]
+
+
+class _Blocks:
+    """Each section's blocks as JSON, figures and tables numbered through the document as the export numbers them."""
+
+    def __init__(
+        self, resolved: Resolved, numbers: Mapping[str, int], *, figures_before: int = 0, tables_before: int = 0,
+    ) -> None:
+        self.resolved = resolved
+        self.numbers = numbers
+        # How many figures and tables the document has before the first of these.
+        self.figures_before = figures_before
+        self.tables_before = tables_before
+        self.figures = 0
+        self.tables = 0
+
+    def inlines(self, nodes: Iterable[Text | FindingRef | SectionRef]) -> list[Json]:
+        out: list[Json] = []
+        for node in nodes:
+            if isinstance(node, Text):
+                marks = {m.type for m in node.marks}
+                out.append({
+                    "type": "text", "text": node.text,
+                    "bold": "bold" in marks, "italic": "italic" in marks, "unverified": "unverified" in marks,
+                })
+            elif isinstance(node, FindingRef):
+                key = (node.attrs.run_id, node.attrs.name)
+                shown = self.resolved.findings.get(key)
+                if shown is None:
+                    what = "ambiguous" if key in self.resolved.ambiguous else "missing"
+                    shown = f"[{what} finding: {node.attrs.name}]"
+                out.append({
+                    "type": "finding", "text": shown, "found": self.resolved.findings.get(key) is not None,
+                    "run_id": node.attrs.run_id, "name": node.attrs.name,
+                })
+            else:
+                number = self.numbers.get(node.attrs.key)
+                out.append({
+                    "type": "section_ref", "key": node.attrs.key, "found": number is not None,
+                    "text": f"Section {number}" if number is not None else f"[missing section: {node.attrs.key}]",
+                })
+        return out
+
+    def body(self, body: SectionBody) -> list[Json]:
+        blocks: list[Json] = []
+        in_section = 0
+        for block in body.content:
+            if isinstance(block, Heading):
+                blocks.append({"type": "heading", "level": block.attrs.level, "content": self.inlines(block.content)})
+            elif isinstance(block, Paragraph):
+                blocks.append({"type": "paragraph", "content": self.inlines(block.content)})
+            elif isinstance(block, BulletList | OrderedList):
+                blocks.append({
+                    "type": "list", "ordered": isinstance(block, OrderedList),
+                    "items": [[self.inlines(p.content) for p in item.content] for item in block.content],
+                })
+            elif isinstance(block, FigureRef):
+                blocks.append(self.figure(block, in_section))
+                in_section += 1
+            elif isinstance(block, TableRef):
+                blocks.append(self.table(block))
+            elif isinstance(block, ExternalFigure):
+                blocks.append({"type": "notice", "text": EXTERNAL_FIGURE_PLACEHOLDER})
+            elif isinstance(block, GapNode):
+                blocks.append({
+                    "type": "gap", "missing": with_period(block.attrs.missing), "reason": with_period(block.attrs.reason),
+                })
+        return blocks
+
+    def figure(self, block: FigureRef, index: int) -> Json:
+        figure = self.resolved.figures[self.figures]
+        self.figures += 1
+        number = self.figures_before + self.figures
+        many = len(figure.panels) > 1
+        return {
+            "type": "figure",
+            "number": number,
+            "index": index,
+            "caption": f"Figure {number}{caption_tail(panel_titles(figure.panels), figure.lineage, block.attrs.caption)}",
+            "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
+        }
+
+    def table(self, block: TableRef) -> Json:
+        shown = self.resolved.tables[self.tables]
+        self.tables += 1
+        number = self.tables_before + self.tables
+        titles = [shown.title] if shown.title else []
+        found: Json = {
+            "type": "table",
+            "number": number,
+            "caption": f"Table {number}{caption_tail(titles, shown.lineage, block.attrs.caption)}",
+            "problem": None, "notice": shown.notice, "headers": [], "units": None, "rows": [],
+        }
+        if shown.report is None:
+            found["problem"] = f"Table not available: table {shown.table_id} was not found."
+        elif not shown.report.rows:
+            found["problem"] = "The table has no rows."
+        else:
+            found.update(_report(shown.report))
+        return found
+
+
+def _panel(panel: Panel, index: int, many: bool) -> Json:
+    title = panel.payload.get("title") if panel.payload is not None else None
+    return {
+        "label": f"({letter(index)})" if many else None,
+        "artifact_id": panel.artifact_id,
+        "title": str(title) if title else None,
+        "problem": unavailable(panel),
+    }
+
+
+def _report(report: ReportTable) -> Json:
+    return {
+        "headers": list(report.headers),
+        "units": list(report.units) if report.units is not None else None,
+        "rows": [[{"text": c.text, "emphasis": c.emphasis, "numeric": c.numeric} for c in row] for row in report.rows],
+    }
+
+
+def _comment(comment: Comment) -> Json:
+    return {
+        "id": comment.id,
+        "body": comment.body,
+        "quote": comment.quote,
+        "category": comment.category,
+        "status": comment.status,
+        "author_kind": comment.author_kind,
+        "resolved_by_revision": comment.resolved_by_revision,
+        "created_at": comment.created_at.isoformat(),
+    }
+
+
+def rewrite_view(job: RewriteJob) -> Json:
+    """A rewrite as the page shows it."""
+    return {
+        "id": job.id,
+        "comment_id": job.comment_id,
+        "status": job.status,
+        "active": job.status in ACTIVE_REWRITE,
+        "question": job.question,
+        "reason": job.reason,
+        "suggestion_id": job.suggestion_id,
+        "runs": len(job.run_ids),
+        "started_at": job.started_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
+
+
+async def _suggestion(
+    suggestion: Revision, section: Section, numbers: Mapping[str, int], figures_before: int, tables_before: int,
+    *, user_id: str, reader: RenderReader,
+) -> Json:
+    resolved = await resolve([suggestion.body], user_id=user_id, reader=reader)
+    blocks = _Blocks(resolved, numbers, figures_before=figures_before, tables_before=tables_before)
+    return {
+        "id": suggestion.id,
+        "comment_id": suggestion.comment_id,
+        "author_kind": suggestion.author_kind,
+        "created_at": suggestion.created_at.isoformat(),
+        # Written from an older text than the section's current one, so it can only be rejected.
+        "stale": suggestion.base_version != section.version,
+        "flagged": flagged_numbers(suggestion.body),
+        "blocks": blocks.body(suggestion.body),
+    }
+
+
+async def document_view(
+    document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision], *,
+    user_id: str, reader: RenderReader, comments: Sequence[Comment] = (), suggestions: Sequence[Revision] = (),
+    rewrites: Sequence[RewriteJob] = (),
+) -> Json:
+    """The document as the page shows it; figures carry no pictures, which figure_view draws."""
+    shown = _shown(sections)
+    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
+    blocks = _Blocks(resolved, numbers)
+    # Each section's latest rewrite; rewrites come oldest first.
+    latest = {job.section_id: job for job in rewrites}
+    out: list[Json] = []
+    for section in shown:
+        revision = revisions.get(section.id)
+        flagged = flagged_numbers(revision.body) if revision is not None else 0
+        figures_before, tables_before = blocks.figures, blocks.tables
+        section_blocks = blocks.body(revision.body) if revision is not None else []
+        pending = [
+            await _suggestion(
+                s, section, numbers, figures_before, tables_before, user_id=user_id, reader=reader,
+            )
+            for s in suggestions if s.section_id == section.id
+        ]
+        out.append({
+            "id": section.id,
+            "key": section.key,
+            # The version its figures are asked for at, so a figure is never drawn from a later text.
+            "version": revision.version if revision is not None else None,
+            "number": numbers[section.key],
+            "title": section.title,
+            "written": revision is not None,
+            "blocks": section_blocks,
+            "notice": NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged else None,
+            "flagged": flagged,
+            "comments": [_comment(c) for c in comments if c.section_id == section.id],
+            "suggestions": pending,
+            "rewrite": rewrite_view(latest[section.id]) if section.id in latest else None,
+        })
+    return {
+        "id": document.id,
+        "title": document.title,
+        "updated_at": document.updated_at.isoformat(),
+        "sections": out,
+    }
+
+
+async def _draw(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> bytes | None:
+    return await print_png(payload, width_in=width_in, extent=extent, dpi=VIEW_DPI)
+
+
+async def figure_view(
+    sections: Sequence[Section], revisions: Mapping[str, Revision], section_id: str, index: int, *,
+    user_id: str, reader: RenderReader, cache: FigureCache, version: int | None = None,
+    suggestion: Revision | None = None,
+) -> Json | None:
+    """The ``index``-th figure of the section's current text, its panels drawn as PNG data URLs; None when the
+    section is not shown or has no such figure. StaleFigure when ``version`` is given and the section's current
+    text is another version, since its figures may then be other figures. With ``suggestion``, a pending
+    suggestion on the section, the figure is the suggestion's and ``version`` is not compared."""
+    section = next((s for s in _shown(sections) if s.id == section_id), None)
+    if suggestion is not None:
+        ok = section is not None and suggestion.section_id == section_id and suggestion.state == "suggested"
+        revision = suggestion if ok else None
+    else:
+        revision = revisions.get(section_id) if section is not None else None
+        if version is not None and (revision is None or revision.version != version):
+            raise StaleFigure(section_id)
+    refs = figure_refs(revision.body) if revision is not None else []
+    if not 0 <= index < len(refs):
+        return None
+    chart_ids, table_ids = figure_sources([refs[index]])
+    charts = await reader.charts(user_id, chart_ids)
+    tables = await reader.tables(user_id, table_ids) if table_ids else {}
+    panels, width, extent = plan_figure(refs[index], charts, tables)
+    drawn = await draw_panels(panels, width, extent, _draw, cache.for_user(user_id))
+    many = len(drawn) > 1
+    return {
+        "panels": [
+            {
+                **_panel(panel, position, many),
+                "problem": undrawn(panel),
+                "image": f"data:image/png;base64,{base64.b64encode(panel.png).decode('ascii')}" if panel.png else None,
+            }
+            for position, panel in enumerate(drawn)
+        ],
+    }
+
+
+__all__ = ["FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "document_view", "figure_view"]

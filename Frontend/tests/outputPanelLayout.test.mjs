@@ -32,7 +32,7 @@ test('no output-panel root can be squeezed to nothing', () => {
     + 'squeezed to 0 px and pushed off-screen again')
 })
 
-test('the floor is one number, not five copies of it', () => {
+test('the floor is one number, not a copy per branch', () => {
   // Five branches with five literals is five chances for one of them to drift,
   // and the one that drifts is the branch nobody opens on a narrow screen.
   assert.ok(Number.isFinite(PANEL_MIN_WIDTH) && PANEL_MIN_WIDTH > 0)
@@ -45,8 +45,8 @@ test('the floor is one number, not five copies of it', () => {
   // count is asserted so a NEW branch added later with its own inline root
   // fails here instead of silently reintroducing the collapse on one screen.
   const roots = OUTPUT_PANEL.match(/<div style=\{panelRoot(?:Style|Clipped)\}>/g) || []
-  assert.equal(roots.length, 5,
-    `expected all 5 render branches to use the shared root style, found ${roots.length}`)
+  assert.equal(roots.length, 6,
+    `expected all 6 render branches to use the shared root style, found ${roots.length}`)
 })
 
 test('the floor clears the scrubber it has to contain', () => {

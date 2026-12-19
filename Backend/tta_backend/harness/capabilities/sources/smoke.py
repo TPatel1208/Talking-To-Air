@@ -25,7 +25,8 @@ from tta_backend.harness.trace import FailureCategory
 
 NAME = "sources.smoke.get_extent"
 PRODUCT = "NOAA HMS smoke"
-FULL_PRODUCT = "full product"
+# The region of plumes not clipped to an area: everything the product holds, which covers North America.
+FULL_PRODUCT = "North America (whole HMS product)"
 
 BAD_DATE = (FailureCategory.BAD_INPUT, "{name} needs a date that is not in the future, as YYYY-MM-DD.")
 BAD_AREA = (FailureCategory.BAD_INPUT, "{name} could not read the footprint of the area handle.")
@@ -140,7 +141,11 @@ async def _get_extent(call: Call[GetExtentParams], *, transport: httpx.AsyncBase
         record,
         summary=summary,
         quality={"repaired_records": provenance["repaired_records"], "skipped_records": provenance["skipped_records"]},
-        values={"source_url": provenance["source_url"], "sha256": provenance["sha256"]},
+        # area_name and period_text label the findings a workflow takes from this step.
+        values={
+            "source_url": provenance["source_url"], "sha256": provenance["sha256"], "area_name": label,
+            "period_text": date,
+        },
         disclosures=tuple(disclosures),
     )
 

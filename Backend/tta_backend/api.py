@@ -3,12 +3,14 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import tracemalloc
 import uuid
+import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Annotated, AsyncIterator, Optional, Protocol, cast
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, status
@@ -69,13 +71,36 @@ from tta_backend.services.connector_credential_service import (
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
 from tta_backend.services.artifact_store import artifact_store
 from tta_backend.harness.handles.payloads import PayloadStore
-from tta_backend.documents.model import DOCUMENT_ID_PATTERN, DocumentNotFound, DocumentStore
+from tta_backend.documents.model import (
+    COMMENT_ID_PATTERN,
+    DOCUMENT_ID_PATTERN,
+    MAX_COMMENT_CHARS,
+    MAX_QUOTE_CHARS,
+    REVISION_ID_PATTERN,
+    REWRITE_ID_PATTERN,
+    SECTION_ID_PATTERN,
+    CommentCategory,
+    CommentNotFound,
+    Document,
+    DocumentNotFound,
+    DocumentStore,
+    NotASuggestion,
+    Revision,
+    RevisionNotFound,
+    RewriteBusy,
+    Section,
+    SectionNotFound,
+    SuggestionStale,
+)
+from tta_backend.documents.service import DocumentService
 from tta_backend.documents.render_docx import StoresReader, render_docx
+from tta_backend.documents.view import FigureCache, StaleFigure, document_view, figure_view, rewrite_view
+from tta_backend.harness.supervisor.supervisor import AppAnswer
 from tta_backend.harness.handles.model import is_derived_id
 from tta_backend.services.chart_service import ChartLink, ChartService
 from tta_backend.services.export_service import ExportService, hold_admission, materialize_first_chunk
 from tta_backend.services.harness_chat import HarnessChat, build_harness_chat, transcript_history
-from tta_backend.services import paused_runs
+from tta_backend.services import paused_runs, section_rewrite
 from tta_backend.services.harness_host import McpEarthdataSession
 from tta_backend.services.payload_figures import chart_rows, csv_bytes, figure_png
 from tta_backend.services.result_export import (
@@ -254,6 +279,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await section_rewrite.close_jobs(agent)
         await earthdata_mcp_manager.stop()
         # Same reason the MCP manager is stopped here: a warm still sleeping on
         # capped backoff would otherwise outlive the loop it was created on.
@@ -1621,30 +1647,263 @@ async def list_documents(request: Request) -> list[dict[str, Any]]:
     ]
 
 
+# Figures the document view drew, shared by every user's requests and keyed by user.
+_document_figures = FigureCache()
+
+
+async def _document_parts(
+    store: DocumentStore, user_id: str, document_id: str,
+) -> tuple[Document, list[Section], dict[str, Revision]]:
+    """The document, its sections and their current revisions; 404 for a missing document and another user's alike."""
+    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    try:
+        return (
+            await store.get_document(user_id, document_id),
+            await store.sections(user_id, document_id),
+            await store.current_revisions(user_id, document_id),
+        )
+    except DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found") from None
+
+
+def _document_reader(host: HarnessChat) -> StoresReader:
+    payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
+    return StoresReader(host.stores, host.chart_service, artifact_store, payloads)
+
+
+@app.get("/documents/{document_id}/view")
+@limiter.limit("60/minute")
+async def view_document(document_id: str, request: Request) -> dict[str, Any]:
+    """The document as the app shows it, figures without their pictures."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    document, sections, revisions = await _document_parts(store, user_id, document_id)
+    comments = await store.comments(user_id, document_id)
+    suggestions = await store.suggestions(user_id, document_id)
+    rewrites = await section_rewrite.jobs_for(host).rewrites(user_id, document_id)
+    with user_id_context(user_id):
+        return await document_view(
+            document, sections, revisions, user_id=user_id, reader=_document_reader(host),
+            comments=comments, suggestions=suggestions, rewrites=rewrites,
+        )
+
+
+@app.get("/documents/{document_id}/sections/{section_id}/figures/{index}")
+@limiter.limit("240/minute")
+async def view_document_figure(
+    document_id: str, section_id: str, index: int, request: Request, version: int | None = None,
+    suggestion: str | None = None,
+) -> dict[str, Any]:
+    """One figure of a section's current text, its panels drawn for the screen; 409 when ``version`` is not the
+    section's current version, as after the section was rewritten since the page loaded. With ``suggestion``, a
+    pending suggestion's id, the figure is the suggestion's; 404 once it is accepted or rejected."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    if not SECTION_ID_PATTERN.fullmatch(section_id):
+        raise HTTPException(status_code=404, detail="Figure not found")
+    _, sections, revisions = await _document_parts(store, user_id, document_id)
+    pending = await _suggestion_in(store, user_id, document_id, suggestion) if suggestion is not None else None
+    try:
+        with user_id_context(user_id):
+            found = await figure_view(
+                sections, revisions, section_id, index, user_id=user_id, reader=_document_reader(host),
+                cache=_document_figures, version=version, suggestion=pending,
+            )
+    except StaleFigure:
+        raise HTTPException(status_code=409, detail="This section has changed since the page loaded; refresh to see it.") from None
+    if found is None:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    return found
+
+
 @app.get("/documents/{document_id}/docx")
 @limiter.limit("10/minute")
 async def export_document_docx(document_id: str, request: Request) -> Response:
     """The document as a Word file. A missing document and another user's alike are 404."""
     host, store = _documents_host()
     user_id = request.state.current_user.id
-    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
-        raise HTTPException(status_code=404, detail="Document not found")
-    try:
-        document = await store.get_document(user_id, document_id)
-        sections = await store.sections(user_id, document_id)
-        revisions = await store.current_revisions(user_id, document_id)
-    except DocumentNotFound:
-        raise HTTPException(status_code=404, detail="Document not found") from None
+    document, sections, revisions = await _document_parts(store, user_id, document_id)
     with user_id_context(user_id):
-        payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
-        reader = StoresReader(host.stores, host.chart_service, artifact_store, payloads)
-        data = await render_docx(document, sections, revisions, user_id=user_id, reader=reader)
+        data = await render_docx(document, sections, revisions, user_id=user_id, reader=_document_reader(host))
     filename = _safe_artifact_filename(document.title or document.id)
     return Response(
         content=data,
         media_type=DOCX_MEDIA_TYPE,
         headers={"Content-Disposition": f'attachment; filename="{filename}.docx"', "Cache-Control": "no-store"},
     )
+
+
+
+class CommentRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=MAX_COMMENT_CHARS)
+    quote: str | None = Field(default=None, max_length=MAX_QUOTE_CHARS)
+    category: CommentCategory | None = None
+
+
+def _check_id(pattern: re.Pattern[str], value: str, what: str) -> None:
+    if not pattern.fullmatch(value):
+        raise HTTPException(status_code=404, detail=f"{what} not found")
+
+
+async def _section_in(store: DocumentStore, user_id: str, document_id: str, section_id: str) -> Section:
+    """The section, when it is in the user's document; 404 otherwise."""
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(SECTION_ID_PATTERN, section_id, "Section")
+    try:
+        section = await store.get_section(user_id, section_id)
+    except SectionNotFound:
+        raise HTTPException(status_code=404, detail="Section not found") from None
+    if section.document_id != document_id:
+        raise HTTPException(status_code=404, detail="Section not found")
+    return section
+
+
+async def _suggestion_in(store: DocumentStore, user_id: str, document_id: str, revision_id: str) -> Revision:
+    """The pending suggestion, when it is in the user's document; 404 otherwise."""
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(REVISION_ID_PATTERN, revision_id, "Suggestion")
+    try:
+        found = {s.id: s for s in await store.suggestions(user_id, document_id)}
+    except DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found") from None
+    if revision_id not in found:
+        raise HTTPException(status_code=404, detail="Suggestion not found")
+    return found[revision_id]
+
+
+def _documents_service(host: HarnessChat) -> DocumentService:
+    if host.documents is None:
+        raise HTTPException(status_code=503, detail="Documents are not available")
+    return host.documents
+
+
+@app.post("/documents/{document_id}/sections/{section_id}/comments", status_code=201)
+@limiter.limit("60/minute")
+async def add_section_comment(
+    document_id: str, section_id: str, payload: CommentRequest, request: Request,
+) -> dict[str, Any]:
+    """A comment on a section, about the text quoted when there is a quote."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _section_in(store, user_id, document_id, section_id)
+    try:
+        comment = await _documents_service(host).add_comment(
+            user_id, section_id, body=payload.body, quote=payload.quote, category=payload.category,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"id": comment.id, "status": comment.status}
+
+
+@app.post("/documents/{document_id}/comments/{comment_id}/resolve")
+@limiter.limit("60/minute")
+async def resolve_section_comment(document_id: str, comment_id: str, request: Request) -> dict[str, Any]:
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    _check_id(COMMENT_ID_PATTERN, comment_id, "Comment")
+    try:
+        comment = await store.get_comment(user_id, comment_id)
+        await _section_in(store, user_id, document_id, comment.section_id)
+        resolved = await _documents_service(host).resolve_comment(user_id, comment_id)
+    except CommentNotFound:
+        raise HTTPException(status_code=404, detail="Comment not found") from None
+    return {"id": resolved.id, "status": resolved.status}
+
+
+@app.post("/documents/{document_id}/comments/{comment_id}/rewrite", status_code=202)
+@limiter.limit("10/minute")
+async def rewrite_section_from_comment(document_id: str, comment_id: str, request: Request) -> dict[str, Any]:
+    """Start rewriting the comment's section in the background: the data the comment needs is fetched, then the
+    writer's text is kept as a suggestion beside the current one. The document view shows how it goes. 409 with
+    the reason when it was not started."""
+    host, _ = _documents_host()
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(COMMENT_ID_PATTERN, comment_id, "Comment")
+    with _rewrite_errors():
+        job = await section_rewrite.jobs_for(host).start(request.state.current_user.id, document_id, comment_id)
+    return rewrite_view(job)
+
+
+REWRITE_BUSY = "This section already has a rewrite under way; wait for it, or stop it first."
+
+
+class RewriteAnswerRequest(BaseModel):
+    run_id: str = Field(max_length=200)
+    step: str = Field(max_length=200)
+    value: Any = None
+
+
+@app.post("/documents/{document_id}/rewrites/{rewrite_id}/answer", status_code=202)
+@limiter.limit("30/minute")
+async def answer_section_rewrite(
+    document_id: str, rewrite_id: str, payload: RewriteAnswerRequest, request: Request,
+) -> dict[str, Any]:
+    """Answer the question a rewrite stopped on, and continue it in the background."""
+    host, _ = _documents_host()
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(REWRITE_ID_PATTERN, rewrite_id, "Rewrite")
+    answer = AppAnswer(run_id=payload.run_id, step=payload.step, value=payload.value)
+    with _rewrite_errors():
+        job = await section_rewrite.jobs_for(host).answer(request.state.current_user.id, document_id, rewrite_id, answer)
+    return rewrite_view(job)
+
+
+@app.post("/documents/{document_id}/rewrites/{rewrite_id}/cancel")
+@limiter.limit("30/minute")
+async def cancel_section_rewrite(document_id: str, rewrite_id: str, request: Request) -> dict[str, Any]:
+    """Stop a rewrite under way; runs it started stay in the chat."""
+    host, _ = _documents_host()
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(REWRITE_ID_PATTERN, rewrite_id, "Rewrite")
+    with _rewrite_errors():
+        job = await section_rewrite.jobs_for(host).cancel(request.state.current_user.id, document_id, rewrite_id)
+    return rewrite_view(job)
+
+
+@contextlib.contextmanager
+def _rewrite_errors() -> Iterator[None]:
+    try:
+        yield
+    except section_rewrite.RewriteUnavailable:
+        raise HTTPException(status_code=503, detail="Documents are not available") from None
+    except section_rewrite.CommentGone:
+        raise HTTPException(status_code=404, detail="Not found") from None
+    except RewriteBusy:
+        raise HTTPException(status_code=409, detail=REWRITE_BUSY) from None
+    except section_rewrite.RewriteRefusedNow as refused:
+        raise HTTPException(status_code=409, detail=refused.reason) from None
+
+
+@app.post("/documents/{document_id}/suggestions/{revision_id}/accept")
+@limiter.limit("60/minute")
+async def accept_section_suggestion(document_id: str, revision_id: str, request: Request) -> dict[str, Any]:
+    """Make the suggestion the section's text. 409 when the section has changed since it was written."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _suggestion_in(store, user_id, document_id, revision_id)
+    try:
+        accepted = await _documents_service(host).accept_suggestion(user_id, revision_id)
+    except SuggestionStale:
+        raise HTTPException(
+            status_code=409, detail="The section has changed since this suggestion was written; reject it instead.",
+        ) from None
+    except (NotASuggestion, RevisionNotFound):
+        raise HTTPException(status_code=404, detail="Suggestion not found") from None
+    return {"id": accepted.id, "state": accepted.state, "version": accepted.version}
+
+
+@app.post("/documents/{document_id}/suggestions/{revision_id}/reject")
+@limiter.limit("60/minute")
+async def reject_section_suggestion(document_id: str, revision_id: str, request: Request) -> dict[str, Any]:
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _suggestion_in(store, user_id, document_id, revision_id)
+    try:
+        rejected = await _documents_service(host).reject_suggestion(user_id, revision_id)
+    except (NotASuggestion, RevisionNotFound):
+        raise HTTPException(status_code=404, detail="Suggestion not found") from None
+    return {"id": rejected.id, "state": rejected.state}
 
 
 @app.get("/jobs")

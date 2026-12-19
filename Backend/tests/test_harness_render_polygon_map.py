@@ -4,6 +4,7 @@ from typing import Any
 
 from tests.test_harness_render import RenderCase, points
 from tta_backend.harness.capabilities.render import polygon_map
+from tta_backend.harness.handles.model import Period
 from tta_backend.harness.trace import FailureCategory
 
 
@@ -48,6 +49,17 @@ class PolygonMapTests(RenderCase):
         self.assertEqual(payload["metadata"]["source_handles"], [a.id, b.id])
         self.assertEqual(result.values["features"], 2)
         self.assertEqual(result.values["handles"], 2)
+
+    async def test_an_untitled_map_is_named_for_what_where_and_when(self):
+        smoke = await self.seed(
+            "polygons", collection(plume((-75, 39), (-74, 39), (-74, 40))), product="NOAA HMS smoke",
+            region="North America (whole HMS product)", period=Period(start="2023-06-07", end="2023-06-07"),
+        )
+        payload = self.assert_stored_and_emitted(await invoke_map(self, {"polygons": [smoke.id]}))
+        self.assertEqual(payload["title"], "NOAA HMS smoke over North America (whole HMS product), 2023-06-07")
+        bare = await self.seed("polygons", collection())
+        untitled = await invoke_map(self, {"polygons": [bare.id]})
+        self.assertEqual(self.artifacts.stored[untitled.charts[0]]["title"], "Polygon map")
 
     async def test_no_polygons_is_an_empty_map_with_a_disclosure(self):
         empty = await self.seed("polygons", collection())

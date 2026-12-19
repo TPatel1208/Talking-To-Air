@@ -705,22 +705,25 @@ def draw_figure(payload: Mapping[str, Any], width_in: float = TEXT_WIDTH_IN, ext
     return None if drawer is None else drawer(payload, width_in, extent)
 
 
-def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> bytes | None:
+def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None, dpi: int) -> bytes | None:
     fig = draw_figure(payload, width_in, extent)
     if fig is None:
         return None
     output = io.BytesIO()
-    fig.savefig(output, format="png", dpi=PRINT_DPI, facecolor="white")
+    fig.savefig(output, format="png", dpi=dpi, facecolor="white")
     return output.getvalue()
 
 
-async def print_png(payload: Mapping[str, Any], *, width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None) -> bytes | None:
-    """The payload as a PNG at PRINT_DPI, ``round(width_in * PRINT_DPI)`` pixels wide; None for one it cannot draw.
+async def print_png(
+    payload: Mapping[str, Any], *, width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None, dpi: int = PRINT_DPI,
+) -> bytes | None:
+    """The payload as a PNG at ``dpi`` (PRINT_DPI unless given), about ``width_in * dpi`` pixels wide; None for one
+    it cannot draw.
 
     ``extent`` replaces a map's own, so panels of one figure share it. The
     drawing runs on a worker thread.
     """
-    return await asyncio.to_thread(_render, payload, width_in, extent)
+    return await asyncio.to_thread(_render, payload, width_in, extent, dpi)
 
 
 __all__ = [

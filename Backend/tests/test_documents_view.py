@@ -1,0 +1,345 @@
+"""The document view: sections as JSON with the Word export's captions and wordings, and figures drawn on request."""
+from __future__ import annotations
+
+import base64
+import dataclasses
+import io
+import tempfile
+import unittest
+from typing import Any
+from unittest import mock
+
+import pandas as pd
+from PIL import Image
+
+from tests.test_documents_render_print import (
+    NEW_JERSEY,
+    NOW,
+    USER,
+    Charts,
+    Tables,
+    captions,
+    exceedance_frame,
+    map_table,
+    section,
+    small_png,
+)
+from tta_backend.documents import view
+from tta_backend.documents.model import Comment, Document, Revision, Section
+from tta_backend.documents.nodes import (
+    ExternalFigure,
+    ExternalFigureAttrs,
+    FigureAttrs,
+    FigureRef,
+    FindingAttrs,
+    FindingRef,
+    GapAttrs,
+    GapNode,
+    MarkNode,
+    Paragraph,
+    SectionAttrs,
+    SectionBody,
+    SectionRef,
+    TableAttrs,
+    TableRef,
+    Text,
+)
+from tta_backend.documents.render_docx import StoresReader, render_docx
+from tta_backend.harness.handles.model import Descriptor, HandleRecord, Period
+from tta_backend.harness.handles.payloads import PayloadStore
+from tta_backend.harness.handles.resolver import HandleResolver
+from tta_backend.harness.results import Finding, Mode, Result
+from tta_backend.harness.storage import memory_stores
+from tta_backend.harness.trace import new_run_id
+
+DOCUMENT = Document(id="doc_" + "0" * 32, user_id=USER, title="Ozone, July 2026", created_at=NOW, updated_at=NOW)
+
+
+def other_section() -> Section:
+    return Section(id="sec_" + "2" * 32, document_id=DOCUMENT.id, key="later", position=1, title="Later", status="draft")
+
+
+class ViewTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.stores = memory_stores()
+        self.payloads = PayloadStore(folder.name)
+        self.resolver = HandleResolver(self.stores.handles, self.payloads, self._no_retrieval)
+        self.run_id = new_run_id()
+        self.exceedances = await self.table_handle(exceedance_frame(250))
+        self.summary = await self.table_handle(pd.DataFrame([{"site_id": "34-001-0001"}]))
+        await self.stores.results.put(USER, Result(
+            status="done", mode=Mode.exploratory(), trace_id=self.run_id,
+            disclosures=("Values after 2026-07-01 are preliminary and may change.",),
+            findings=(Finding(name="monitors_found", value=12, unit="monitors", source_handle=self.summary.id),),
+        ))
+        self.tables: dict[str, dict[str, Any]] = {
+            "tbl_000000000001": map_table(self.summary, self.run_id),
+            "tbl_000000000003": {
+                "title": "Days above the ozone NAAQS",
+                "columns": list(exceedance_frame(1).columns),
+                "rows": exceedance_frame(200).to_dict("records"),
+                "metadata": {"row_count": 250, "unit": "ppm", "source_handles": [self.exceedances.id],
+                             "run_id": self.run_id,
+                             "sources": [{"handle": self.exceedances.id, "product": "EPA AQS", "quantity": "Ozone MDA8",
+                                          "period": {"start": "2026-07-15", "end": "2026-07-17"}}]},
+            },
+        }
+        for index, day in enumerate(("2026-07-15", "2026-07-16"), start=4):
+            daily = map_table(self.summary, self.run_id, day=day)
+            daily["title"] = f"{daily['title']}, July {day[-2:]}, 2026"
+            self.tables[f"tbl_00000000000{index}"] = daily
+        self.cache = view.FigureCache()
+
+    @staticmethod
+    async def _no_retrieval(user_id: str, record: HandleRecord) -> Any:
+        raise AssertionError("no retrieval is opened")
+
+    async def table_handle(self, frame: pd.DataFrame) -> HandleRecord:
+        return await self.resolver.mint(
+            user_id=USER, conversation_id="conv-1", kind="table", data=frame,
+            descriptor=Descriptor(summary="Exceedance days", quantity="Ozone MDA8", unit="ppm", product="EPA AQS",
+                                  region=NEW_JERSEY, period=Period(start="2026-07-15", end="2026-07-17")),
+            operation="sources.monitors.exceedance_days", parameters={"pollutant": "o3"}, created_at=NOW,
+        )
+
+    def reader(self) -> StoresReader:
+        return StoresReader(self.stores, Charts({}), Tables(self.tables), self.payloads)  # type: ignore[arg-type]
+
+    def revision(self, *blocks: Any) -> tuple[list[Section], dict[str, Revision]]:
+        sec = section()
+        rev = Revision(id="rev_" + "1" * 32, section_id=sec.id, version=1, base_version=0,
+                       body=SectionBody(content=blocks), state="committed", author_kind="writer",
+                       run_ids=(self.run_id,), user_id=USER, created_at=NOW)
+        return [sec, other_section()], {sec.id: rev}
+
+    async def view_of(self, *blocks: Any) -> dict[str, Any]:
+        sections, revisions = self.revision(*blocks)
+        return await view.document_view(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+
+    async def figure(
+        self, *blocks: Any, index: int = 0, section_id: str | None = None, version: int | None = None,
+    ) -> dict[str, Any] | None:
+        sections, revisions = self.revision(*blocks)
+        return await view.figure_view(
+            sections, revisions, section_id or sections[0].id, index, user_id=USER, reader=self.reader(), cache=self.cache,
+            version=version,
+        )
+
+    async def test_sections_carry_their_blocks_numbers_and_wordings(self):
+        shown = await self.view_of(
+            Paragraph(content=(
+                Text(text="We found "),
+                FindingRef(attrs=FindingAttrs(run_id=self.run_id, name="monitors_found")),
+                Text(text=" and typed 7 more", marks=(MarkNode(type="unverified"),)),
+                Text(text=", see "),
+                SectionRef(attrs=SectionAttrs(key="later")),
+                FindingRef(attrs=FindingAttrs(run_id=self.run_id, name="no_such_finding")),
+            )),
+            GapNode(attrs=GapAttrs(missing="Satellite NO2", reason="No granules covered the area")),
+            ExternalFigure(attrs=ExternalFigureAttrs(asset="photo.png", source="State agency")),
+        )
+
+        self.assertEqual((shown["id"], shown["title"]), (DOCUMENT.id, "Ozone, July 2026"))
+        first, later = shown["sections"]
+        self.assertEqual((first["number"], first["title"], first["written"], first["flagged"]), (1, "Evidence", True, 1))
+        self.assertEqual((first["version"], later["version"]), (1, None))
+        self.assertIn("Highlighted numbers", first["notice"])
+        self.assertEqual((later["number"], later["written"], later["blocks"]), (2, False, []))
+        self.assertEqual(later["notice"], "This section has not been written.")
+        paragraph, gap, external = first["blocks"]
+        found, typed, missing = paragraph["content"][1], paragraph["content"][2], paragraph["content"][5]
+        self.assertEqual(found, {"type": "finding", "text": "12 monitors", "found": True,
+                                 "run_id": self.run_id, "name": "monitors_found"})
+        self.assertEqual((typed["text"], typed["unverified"], typed["bold"]), (" and typed 7 more", True, False))
+        self.assertEqual(paragraph["content"][4], {"type": "section_ref", "key": "later", "found": True, "text": "Section 2"})
+        self.assertEqual((missing["text"], missing["found"]), ("[missing finding: no_such_finding]", False))
+        self.assertEqual(gap, {"type": "gap", "missing": "Satellite NO2.", "reason": "No granules covered the area."})
+        self.assertEqual(external, {"type": "notice", "text": "External figures are not available yet."})
+
+    async def test_figures_and_tables_have_the_word_exports_captions_and_no_pictures(self):
+        blocks = (
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",), caption="Colours are AQI categories.")),
+            TableRef(attrs=TableAttrs(table="tbl_000000000003")),
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005"))),
+        )
+        shown = await self.view_of(*blocks)
+        sections, revisions = self.revision(*blocks)
+        with mock.patch("tta_backend.documents.render_docx.print_png", self._png):
+            exported = captions(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        single, table, panels = shown["sections"][0]["blocks"]
+        self.assertEqual([single["caption"], panels["caption"]], [exported[0], exported[2]])
+        self.assertEqual(table["caption"], exported[1])
+        self.assertEqual((single["number"], single["index"], panels["number"], panels["index"]), (1, 0, 2, 1))
+        self.assertEqual(single["panels"], [{"label": None, "artifact_id": "tbl_000000000001",
+                                             "title": "Ozone 8-hour by AQI category, New Jersey", "problem": None}])
+        self.assertEqual([p["label"] for p in panels["panels"]], ["(a)", "(b)"])
+        self.assertNotIn("image", single["panels"][0])
+        self.assertTrue(panels["caption"].startswith("Figure 2. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16."))
+        self.assertEqual(table["number"], 1)
+        self.assertEqual(len(table["rows"]), 250)
+        self.assertIsNone(table["problem"])
+        self.assertTrue(any(cell["emphasis"] for row in table["rows"] for cell in row))
+        self.assertEqual(table["headers"][0], "Date")
+
+    async def test_a_missing_table_or_chart_is_a_visible_problem(self):
+        shown = await self.view_of(
+            FigureRef(attrs=FigureAttrs(charts=("chart_gone",))), TableRef(attrs=TableAttrs(table="tbl_00000000000f")),
+        )
+        figure, table = shown["sections"][0]["blocks"]
+        self.assertEqual(figure["panels"][0]["problem"], "Figure not available: chart_gone was not found.")
+        self.assertEqual(table["problem"], "Table not available: table tbl_00000000000f was not found.")
+
+    async def test_a_figure_is_drawn_at_screen_size_once_and_then_cached(self):
+        drawn: list[dict[str, Any]] = []
+        real = view.print_png
+
+        async def counting(payload: Any, **kwargs: Any) -> bytes | None:
+            drawn.append(kwargs)
+            return await real(payload, **kwargs)
+
+        block = FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",)))
+        with mock.patch("tta_backend.documents.view.print_png", counting):
+            first = await self.figure(block)
+            again = await self.figure(block)
+
+        assert first is not None
+        [panel] = first["panels"]
+        self.assertIsNone(panel["problem"])
+        self.assertTrue(panel["image"].startswith("data:image/png;base64,"))
+        with Image.open(io.BytesIO(base64.b64decode(panel["image"].split(",", 1)[1]))) as image:
+            self.assertEqual(image.width, round(6.5 * view.VIEW_DPI))
+        self.assertEqual(again, first)
+        self.assertEqual(len(drawn), 1)
+        self.assertEqual(drawn[0]["dpi"], view.VIEW_DPI)
+
+    async def test_panels_of_a_figure_come_together_with_their_labels(self):
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            found = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005", "chart_gone"))))
+        assert found is not None
+        self.assertEqual([p["label"] for p in found["panels"]], ["(a)", "(b)", "(c)"])
+        self.assertEqual([p["image"] is not None for p in found["panels"]], [True, True, False])
+        self.assertEqual(found["panels"][2]["problem"], "Figure not available: chart_gone was not found.")
+
+    async def test_a_figure_that_failed_to_draw_says_so_and_is_tried_again_next_time(self):
+        async def failing(payload: Any, **kwargs: Any) -> bytes | None:
+            raise RuntimeError("no basemap")
+
+        block = FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",)))
+        with mock.patch("tta_backend.documents.view.print_png", failing):
+            found = await self.figure(block)
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            again = await self.figure(block)
+        assert found is not None and again is not None
+        self.assertEqual((found["panels"][0]["image"], found["panels"][0]["problem"]),
+                         (None, "Figure not drawn: the monitor_map chart could not be drawn."))
+        self.assertIsNotNone(again["panels"][0]["image"])
+
+    async def test_a_figure_too_large_to_cache_is_still_shown(self):
+        self.cache = view.FigureCache(max_bytes=1)
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            found = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+        assert found is not None
+        self.assertIsNotNone(found["panels"][0]["image"])
+
+    async def test_a_figure_asked_for_from_an_older_version_of_its_section_is_stale(self):
+        block = FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",)))
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            self.assertIsNotNone(await self.figure(block, version=1))
+            with self.assertRaises(view.StaleFigure):
+                await self.figure(block, version=2)
+            with self.assertRaises(view.StaleFigure):
+                await self.figure(block, version=1, section_id=other_section().id)
+
+    async def test_no_figure_past_the_sections_figures_or_in_an_unwritten_or_unknown_section(self):
+        block = FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",)))
+        self.assertIsNone(await self.figure(block, index=1))
+        self.assertIsNone(await self.figure(block, index=-1))
+        self.assertIsNone(await self.figure(block, section_id=other_section().id))
+        self.assertIsNone(await self.figure(block, section_id="sec_" + "9" * 32))
+
+    def suggestion(self, section_id: str, *blocks: Any, base_version: int = 0, state: str = "suggested") -> Revision:
+        return Revision(id="rev_" + "5" * 32, section_id=section_id, version=None, base_version=base_version,
+                        body=SectionBody(content=blocks), state=state, author_kind="writer",  # type: ignore[arg-type]
+                        run_ids=(self.run_id,), user_id=USER, created_at=NOW, comment_id="cmt_" + "1" * 32)
+
+    async def test_sections_carry_their_comments_and_suggestions_numbered_after_what_comes_before(self):
+        sections, revisions = self.revision(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+        later = sections[1]
+        comment = Comment(
+            id="cmt_" + "1" * 32, section_id=later.id, revision_id=None, quote="the peak", author_kind="user",
+            user_id=USER, category="wording", body="Say it plainly.", status="open", resolved_by_revision=None,
+            created_at=NOW,
+        )
+        fresh = self.suggestion(
+            later.id, Paragraph(content=(Text(text="Plainly."),)),
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004",))), TableRef(attrs=TableAttrs(table="tbl_000000000003")),
+        )
+        stale = dataclasses.replace(fresh, id="rev_" + "6" * 32, base_version=3, comment_id=None)
+        shown = await view.document_view(
+            DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(), comments=[comment],
+            suggestions=[fresh, stale],
+        )
+        first, second = shown["sections"]
+        self.assertEqual((first["comments"], first["suggestions"]), ([], []))
+        self.assertEqual(second["comments"], [{
+            "id": comment.id, "body": "Say it plainly.", "quote": "the peak", "category": "wording", "status": "open",
+            "author_kind": "user", "resolved_by_revision": None, "created_at": NOW.isoformat(),
+        }])
+        made, old = second["suggestions"]
+        self.assertEqual((made["id"], made["comment_id"], made["stale"], made["flagged"]), (fresh.id, comment.id, False, 0))
+        self.assertTrue(old["stale"])
+        paragraph, figure, table = made["blocks"]
+        self.assertEqual(paragraph["content"][0]["text"], "Plainly.")
+        # The first section has figure 1, so the suggestion's figure is 2; no table comes before it.
+        self.assertEqual((figure["number"], figure["index"], table["number"]), (2, 0, 1))
+        self.assertTrue(figure["caption"].startswith("Figure 2. "))
+
+    async def test_a_suggestions_figure_is_drawn_from_the_suggestion(self):
+        sections, revisions = self.revision(Paragraph(content=(Text(text="No figure."),)))
+        pending = self.suggestion(sections[0].id, FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))), base_version=1)
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            found = await view.figure_view(
+                sections, revisions, sections[0].id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
+                version=99, suggestion=pending,
+            )
+            assert found is not None
+            self.assertIsNotNone(found["panels"][0]["image"])
+            for other in (dataclasses.replace(pending, section_id=sections[1].id), dataclasses.replace(pending, state="rejected")):
+                self.assertIsNone(await view.figure_view(
+                    sections, revisions, sections[0].id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
+                    suggestion=other,
+                ))
+
+    @staticmethod
+    async def _png(payload: Any, **kwargs: Any) -> bytes:
+        return small_png()
+
+
+class FigureCacheTests(unittest.TestCase):
+    def test_the_least_recently_used_figures_go_first_past_the_budget(self):
+        cache = view.FigureCache(max_bytes=10)
+        cache.put(("a",), b"12345")
+        cache.put(("b",), b"12345")
+        cache.get(("a",))
+        cache.put(("c",), b"12345")
+        self.assertEqual([cache.get((k,))[0] for k in "abc"], [True, False, True])
+
+    def test_a_figure_larger_than_the_budget_is_not_kept_and_none_is_remembered(self):
+        cache = view.FigureCache(max_bytes=4)
+        cache.put(("big",), b"12345")
+        cache.put(("failed",), None)
+        self.assertEqual(cache.get(("big",)), (False, None))
+        self.assertEqual(cache.get(("failed",)), (True, None))
+
+    def test_users_figures_are_kept_apart(self):
+        cache = view.FigureCache()
+        cache.for_user("user-a")[("tbl_1", 6.5, None)] = b"png"
+        self.assertIn(("tbl_1", 6.5, None), cache.for_user("user-a"))
+        self.assertNotIn(("tbl_1", 6.5, None), cache.for_user("user-b"))
+
+
+if __name__ == "__main__":
+    unittest.main()

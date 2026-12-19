@@ -1,7 +1,8 @@
 """What a document is written from: the conversation's finished runs, and the mark of a document run.
 
 A document run's first trace entry is an ``agent`` entry of step
-``DOCUMENT_STEP`` holding the user's request. Evidence is the conversation's
+``DOCUMENT_STEP`` holding the user's request; a section rewrite's is one of
+step ``REWRITE_STEP`` holding the comment. Evidence is the conversation's
 top-level runs with a saved result that ended done, incomplete,
 insufficient_evidence or failed, other than document runs and runs whose
 result holds no finding, chart or gap (a turn's lookups).
@@ -14,10 +15,11 @@ from typing import Any
 
 from tta_backend.harness.results import Result
 from tta_backend.harness.run_context import RunContext
-from tta_backend.harness.trace import TraceEntry
+from tta_backend.harness.trace import RunNotFound, TraceEntry
 from tta_backend.harness.writing.port import DeskArtifact
 
 DOCUMENT_STEP = "document.request"
+REWRITE_STEP = "document.rewrite"
 EVIDENCE_STATUSES = frozenset({"done", "incomplete", "insufficient_evidence", "failed"})
 # Statuses a section's writer is given a run in; the others make the section a gap.
 WRITABLE_STATUSES = frozenset({"done", "incomplete"})
@@ -44,7 +46,7 @@ class Evidence:
 
 def is_document_entries(entries: Sequence[TraceEntry]) -> bool:
     """Whether a run with these entries, in order, is a document run."""
-    return bool(entries) and entries[0].kind == "agent" and entries[0].step == DOCUMENT_STEP
+    return bool(entries) and entries[0].kind == "agent" and entries[0].step in (DOCUMENT_STEP, REWRITE_STEP)
 
 
 async def is_document_run(context: RunContext, run_id: str) -> bool:
@@ -69,6 +71,23 @@ async def eligible_runs(context: RunContext) -> tuple[Evidence, ...]:
             continue
         found.append(Evidence(run_id=run.id, mode_label=run.mode.label(), status=run.status, result=result))
     return tuple(found[-MAX_EVIDENCE_RUNS:])
+
+
+async def evidence_for(context: RunContext, run_ids: Sequence[str]) -> tuple[Evidence, ...]:
+    """The context user's runs ``run_ids`` with a saved result, in that order; others are left out."""
+    traces, user_id = context.storage.traces, context.identity.user_id
+    saved = await context.storage.results.for_runs(user_id, list(run_ids))
+    found: list[Evidence] = []
+    for run_id in dict.fromkeys(run_ids):
+        result = saved.get(run_id)
+        if result is None:
+            continue
+        try:
+            run = await traces.get_run(user_id, run_id)
+        except RunNotFound:
+            continue
+        found.append(Evidence(run_id=run.id, mode_label=run.mode.label(), status=run.status, result=result))
+    return tuple(found)
 
 
 def _cut(text: str, limit: int) -> str:

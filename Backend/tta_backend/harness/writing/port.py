@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from tta_backend.harness.writing.draft import Draft
 
@@ -29,6 +29,25 @@ class Proposed:
     failures: tuple[str, ...] = ()
     # Stretches of typed numbers the host stored marked unverified instead of refusing.
     flagged: int = 0
+    # The stored revision's id when it was accepted.
+    revision_id: str | None = None
+
+
+@dataclass(frozen=True)
+class DeskBrief:
+    """A written section as a rewrite reads it."""
+
+    document_id: str
+    document_title: str
+    key: str
+    title: str
+    other_titles: tuple[str, ...]
+    # The version a suggestion is based on.
+    version: int
+    # The runs the current text was written from.
+    run_ids: tuple[str, ...]
+    # The current text in the draft's block shape; empty for a section never written.
+    current: tuple[dict[str, Any], ...]
 
 
 @dataclass(frozen=True)
@@ -80,6 +99,18 @@ class DocumentDesk(Protocol):
         self, section_id: str, *, missing: str, reason: str, run_id: str, run_ids: Sequence[str],
     ) -> Proposed:
         """Store a body of one gap, written by code in the writer's place."""
+        ...
+
+    async def brief(self, section_id: str) -> DeskBrief | None:
+        """The section as a rewrite reads it; None for a missing section or another user's."""
+        ...
+
+    async def suggest(
+        self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
+        comment_id: str, flag_numbers: bool = False,
+    ) -> Proposed:
+        """Check the draft as a writer revision of the leasing run and keep it as a suggestion answering
+        ``comment_id``, or refuse it; the section's text does not change."""
         ...
 
     async def title(self, document_id: str) -> str | None:
