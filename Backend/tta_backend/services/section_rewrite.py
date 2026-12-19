@@ -7,7 +7,8 @@ without touching the chat's own history. The rewrite continues those runs as
 their download jobs finish, for up to ``wait_limit`` from its start, and stops
 to ask the person when one waits on a question. Then the writer drafts the
 section from the section's results and the fetched ones, kept as a suggestion
-answering the comment.
+answering the comment. A rewrite started without fetching goes straight to the
+writer, from the section's own results.
 
 Each step is saved on the rewrite, which the document view shows. A running
 rewrite touches its row every ``heartbeat_seconds``; one left untouched for
@@ -26,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 from tta_backend.documents.model import (
+    Comment,
     CommentNotFound,
     DocumentStore,
     NotASuggestion,
@@ -125,7 +127,12 @@ class _Wait:
     pass
 
 
-_Phase = _Gather | _Answer | _Wait
+@dataclass(frozen=True)
+class _Write:
+    pass
+
+
+_Phase = _Gather | _Answer | _Wait | _Write
 
 
 def _utcnow() -> datetime.datetime:
@@ -213,11 +220,13 @@ class RewriteJobs:
                 continue
         return None
 
-    async def start(self, user_id: str, document_id: str, comment_id: str) -> RewriteJob:
-        """Start rewriting the comment's section in the background. Raises RewriteUnavailable, CommentGone,
-        RewriteBusy when the section has a rewrite under way, or RewriteRefusedNow."""
+    async def start(self, user_id: str, document_id: str, comment_id: str, *, fetch: bool = True) -> RewriteJob:
+        """Start rewriting the comment's section in the background; without ``fetch`` no data is fetched and
+        the rewrite is ``writing`` from the start. Raises RewriteUnavailable, CommentGone, RewriteBusy when the
+        section has a rewrite under way, or RewriteRefusedNow."""
         store = self._store()
-        self._supervisor()
+        if fetch:
+            self._supervisor()
         try:
             comment = await store.get_comment(user_id, comment_id)
             section = await store.get_section(user_id, comment.section_id)
@@ -232,7 +241,9 @@ class RewriteJobs:
         conversation = await self._conversation(store, user_id, job)
         if conversation is None:
             return await store.update_rewrite(user_id, job.id, "failed", reason=NO_CONVERSATION)
-        self._spawn(job, conversation, _Gather())
+        if not fetch:
+            job = await store.update_rewrite(user_id, job.id, "writing")
+        self._spawn(job, conversation, _Gather() if fetch else _Write())
         return job
 
     async def answer(self, user_id: str, document_id: str, rewrite_id: str, answer: AppAnswer) -> RewriteJob:
@@ -295,7 +306,7 @@ class RewriteJobs:
 
     async def _drive(self, job: RewriteJob, conversation: str, phase: _Phase) -> None:
         store = self._store()
-        supervisor = self._supervisor()
+        supervisor = None if isinstance(phase, _Write) else self._supervisor()
         user_id = job.user_id
         context, ports = self._chat.quiet_context(conversation, user_id)
         heartbeat = asyncio.create_task(self._beat(store, job))
@@ -322,12 +333,15 @@ class RewriteJobs:
                 del self._tasks[job.id]
 
     async def _steps(
-        self, store: DocumentStore, supervisor: _RewriteSupervisor, context: RunContext, build_env: EnvFactory,
+        self, store: DocumentStore, supervisor: _RewriteSupervisor | None, context: RunContext, build_env: EnvFactory,
         earthdata: EarthdataSession, job: RewriteJob, phase: _Phase,
     ) -> None:
         user_id = job.user_id
         run_ids = list(job.run_ids)
         comment = await store.get_comment(user_id, job.comment_id)
+        if supervisor is None:
+            await self._write(store, context, build_env, job, comment, run_ids, [])
+            return
         notes: list[str] = []
         # The wait counts from the start, and again from each answer the person gives.
         deadline = job.started_at + self._wait_limit
@@ -356,8 +370,15 @@ class RewriteJobs:
         settled = await self._settle(store, supervisor, context, build_env, earthdata, job, run_ids, deadline)
         if settled is None:
             return
-        unavailable = [*notes, *settled]
         await store.update_rewrite(user_id, job.id, "writing")
+        await self._write(store, context, build_env, job, comment, run_ids, [*notes, *settled])
+
+    async def _write(
+        self, store: DocumentStore, context: RunContext, build_env: EnvFactory, job: RewriteJob, comment: Comment,
+        run_ids: Sequence[str], unavailable: Sequence[str],
+    ) -> None:
+        """Have the writer draft the suggestion and keep it on the rewrite."""
+        user_id = job.user_id
         ask = RewriteAsk(
             section_id=job.section_id, comment_id=comment.id, comment=comment.body, quote=comment.quote,
             category=comment.category, run_ids=tuple(run_ids), unavailable=tuple(unavailable),

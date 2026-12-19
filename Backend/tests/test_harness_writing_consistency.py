@@ -1,0 +1,276 @@
+"""The consistency reviewer: its prompt, a scripted model's answer recorded as a step, and the checks on what it returns."""
+from __future__ import annotations
+
+import datetime
+import tempfile
+import unittest
+from typing import Any
+
+from langchain_core.messages import SystemMessage
+
+from tests.test_harness_writing_run import human
+from tta_backend.harness.models import NO_BACKOFF, ModelChoice, NamedModel
+from tta_backend.harness.results import Mode
+from tta_backend.harness.testing import ScriptedChatModel, ScriptedModels, env_factory, make_run_context, tool_call
+from tta_backend.harness.trace import Run, new_run_id
+from tta_backend.harness.writing.consistency import (
+    CHANGED_NOTE,
+    HELD_NOTE,
+    MAX_CONFLICTS,
+    PERSONS_NOTE,
+    REVIEW_STEP,
+    SYSTEM,
+    UNSURE_NOTE,
+    Conflict,
+    Conflicts,
+    Decision,
+    Found,
+    ReviewedSection,
+    checked,
+    decide,
+    find_conflicts,
+    fingerprint,
+    kept,
+    locate,
+    normalised,
+    review_prompt,
+)
+
+USER = "user-a"
+START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+
+
+def sections(*, intro_changed: bool = True, results_changed: bool = True, persons: frozenset[int] = frozenset()) -> list[ReviewedSection]:
+    return [
+        ReviewedSection(
+            key="intro", title="Introduction", changed=intro_changed,
+            blocks=("Smoke reached New Jersey on June 7.", "The  episode lasted\nthree days."),
+        ),
+        ReviewedSection(
+            key="results", title="Results", changed=results_changed,
+            blocks=("Smoke reached New Jersey on June 6.", "PM2.5 exceeded the standard."),
+            persons=persons,
+        ),
+    ]
+
+
+def conflict_args(**overrides: Any) -> dict[str, Any]:
+    """A conflict as the model sends it, unchecked."""
+    values = {
+        "section": "intro", "quote": "on June 7", "other_section": "results", "other_quote": "on June 6",
+        "reason": "The two sections give different arrival dates.", "fix": "section",
+    }
+    return {**values, **overrides}
+
+
+def conflict(**overrides: Any) -> Conflict:
+    return Conflict(**conflict_args(**overrides))
+
+
+def answer(*conflicts: Conflict) -> Conflicts:
+    return Conflicts(conflicts=conflicts)
+
+
+class PromptTests(unittest.TestCase):
+    def test_the_prompt_gives_the_title_each_sections_key_title_flag_and_numbered_blocks(self):
+        prompt = review_prompt("Smoke report", [
+            *sections(results_changed=False), ReviewedSection(key="empty", title="Empty", changed=True, blocks=()),
+        ])
+        self.assertEqual(prompt.system, SYSTEM)
+        self.assertTrue(prompt.human.startswith("Document: Smoke report\n"))
+        self.assertIn(
+            'Section key: "intro"\nTitle: Introduction\nChanged since the last review: yes\n'
+            "[1] Smoke reached New Jersey on June 7.\n[2] The  episode lasted\nthree days.",
+            prompt.human,
+        )
+        self.assertIn('Section key: "results"\nTitle: Results\nChanged since the last review: no\n[1] Smoke', prompt.human)
+        self.assertIn('Section key: "empty"\nTitle: Empty\nChanged since the last review: yes\n(no text)', prompt.human)
+
+    def test_the_rules_say_what_to_look_for_and_what_to_leave(self):
+        for wording in (
+            "cannot both be true", "dates, event names, sites, pollutants, whether something exceeded a standard",
+            "counts, method wording", "conclusion that no longer matches a finding",
+            "Do not judge whether the science is right", "Do not report wording or style", "word for word",
+            "Prefer the side not changed since the last review, unless the findings show the changed side is wrong",
+            '"unsure" when you cannot tell', f"at most {MAX_CONFLICTS}", "calling Conflicts once",
+        ):
+            self.assertIn(wording, SYSTEM)
+
+
+class AnswerTests(unittest.TestCase):
+    def test_more_conflicts_than_allowed_keep_the_first_ones(self):
+        many = [conflict_args(reason=f"Reason {n}.") for n in range(MAX_CONFLICTS + 3)]
+        parsed = Conflicts.model_validate({"conflicts": many})
+        self.assertEqual([c.reason for c in parsed.conflicts], [f"Reason {n}." for n in range(MAX_CONFLICTS)])
+
+    def test_an_unknown_fix_or_an_empty_quote_does_not_fit(self):
+        with self.assertRaises(ValueError):
+            Conflicts.model_validate({"conflicts": [conflict_args(fix="both")]})
+        with self.assertRaises(ValueError):
+            Conflicts.model_validate({"conflicts": [conflict_args(quote="")]})
+
+    def test_no_conflicts_is_an_empty_list(self):
+        self.assertEqual(Conflicts.model_validate({"conflicts": []}).conflicts, ())
+
+
+class FindConflictsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.model = ScriptedChatModel()
+        self.context = make_run_context()
+        self.build = env_factory(tmp.name, models=ScriptedModels({"agent_step": ModelChoice(NamedModel(self.model, "fake:reviewer"))}))
+        self.run_id = new_run_id()
+        await self.context.storage.traces.start_run(Run(
+            id=self.run_id, user_id=USER, conversation_id="conv-1", mode=Mode.exploratory(), started=START,
+        ))
+        self.env = await self.build(self.context, self.run_id)
+
+    async def entries(self) -> list[Any]:
+        return await self.context.storage.traces.entries(USER, self.run_id)
+
+    async def test_the_answer_is_parsed_and_the_call_recorded_as_a_review_step(self):
+        self.model.script = [tool_call("Conflicts", {"conflicts": [conflict_args()]}, usage=(120, 30))]
+        found = await find_conflicts(self.env, "Smoke report", sections(results_changed=False), backoff=NO_BACKOFF)
+
+        assert found is not None
+        self.assertEqual(found.conflicts, (conflict(),))
+        [sent] = self.model.received
+        self.assertEqual(next(m.text for m in sent if isinstance(m, SystemMessage)), SYSTEM)
+        self.assertIn("[1] Smoke reached New Jersey on June 6.", human(sent))
+        [entry] = await self.entries()
+        self.assertEqual((entry.kind, entry.step, entry.status), ("agent", REVIEW_STEP, "done"))
+        self.assertEqual(entry.params, {"sections": ["intro", "results"], "changed": ["intro"]})
+        self.assertEqual(entry.result["conflicts"], 1)
+        self.assertEqual((entry.result["input_tokens"], entry.result["output_tokens"]), (120, 30))
+
+    async def test_no_model_answering_gives_none_and_a_failed_step(self):
+        self.model.script = [RuntimeError("provider down")] * 6
+        self.assertIsNone(await find_conflicts(self.env, "Smoke report", sections(), backoff=NO_BACKOFF))
+        [entry] = await self.entries()
+        self.assertEqual((entry.step, entry.status), (REVIEW_STEP, "failed"))
+
+    async def test_an_answer_that_never_fits_gives_none(self):
+        bad = tool_call("Conflicts", {"conflicts": [conflict_args(fix="both")]})
+        self.model.script = [bad, bad, bad, bad]
+        self.assertIsNone(await find_conflicts(self.env, "Smoke report", sections(), backoff=NO_BACKOFF))
+        [entry] = await self.entries()
+        self.assertEqual(entry.status, "failed")
+
+
+class CheckTests(unittest.TestCase):
+    def test_whitespace_runs_are_one_space(self):
+        self.assertEqual(normalised("  The \n episode\tlasted  "), "The episode lasted")
+
+    def test_a_quote_is_found_in_one_block_whitespace_normalised(self):
+        blocks = sections()[0].blocks
+        self.assertEqual(locate(blocks, "on June 7"), 0)
+        self.assertEqual(locate(blocks, "episode lasted three days"), 1)
+        self.assertIsNone(locate(blocks, "June 7. The episode"))
+        self.assertIsNone(locate(blocks, "June 8"))
+        self.assertIsNone(locate(blocks, "   "))
+
+    def test_a_good_conflict_is_kept_with_its_blocks_and_normalised_quotes(self):
+        [found] = checked(answer(conflict(quote="The episode  lasted three days", other_quote="exceeded the standard")), sections())
+        self.assertEqual((found.section, found.quote, found.block), ("intro", "The episode lasted three days", 1))
+        self.assertEqual((found.other_section, found.other_quote, found.other_block), ("results", "exceeded the standard", 1))
+        self.assertEqual(found.fingerprint, fingerprint("intro", "The episode lasted three days", "results", "exceeded the standard"))
+
+    def test_bad_keys_the_same_key_and_quotes_not_found_are_dropped(self):
+        dropped = [
+            conflict(section="methods"),
+            conflict(other_section="methods"),
+            conflict(other_section="intro", other_quote="on June 7"),
+            conflict(quote="on June 8"),
+            conflict(other_quote="on June 8"),
+            conflict(quote="June 7. The episode"),
+        ]
+        self.assertEqual(checked(answer(*dropped), sections()), [])
+
+    def test_a_repeat_within_one_answer_is_dropped_either_way_round(self):
+        first = conflict()
+        swapped = conflict(
+            section="results", quote="on  June 6", other_section="intro", other_quote="on June 7", fix="other_section",
+        )
+        found = checked(answer(first, swapped, conflict(quote="New Jersey on June 7")), sections())
+        self.assertEqual([f.quote for f in found], ["on June 7", "New Jersey on June 7"])
+
+    def test_the_fingerprint_is_the_same_whichever_side_is_first(self):
+        one = fingerprint("intro", "on June 7", "results", "on  June\n6")
+        self.assertEqual(one, fingerprint("results", "on June 6", "intro", "on June 7"))
+        self.assertNotEqual(one, fingerprint("intro", "on June 7", "results", "on June 5"))
+        self.assertEqual(len(one), 64)
+
+    def test_conflicts_raised_before_are_skipped_and_at_most_five_kept_in_order(self):
+        found = [
+            Found(section="intro", quote=f"q{n}", block=0, other_section="results", other_quote="o", other_block=0,
+                  reason="r", fix="section", fingerprint=f"f{n}")
+            for n in range(8)
+        ]
+        self.assertEqual([f.fingerprint for f in kept(found, {"f0", "f2"})], ["f1", "f3", "f4", "f5", "f6"])
+        self.assertEqual([f.fingerprint for f in kept(found, set(), limit=2)], ["f0", "f1"])
+
+
+class DecideTests(unittest.TestCase):
+    def found(self, fix: str = "section", **kwargs: Any) -> Found:
+        [one] = checked(answer(conflict(fix=fix, **kwargs)), sections())
+        return one
+
+    def test_unsure_comments_on_both_without_a_fix(self):
+        self.assertEqual(
+            decide(self.found("unsure"), sections()),
+            Decision(targets=("intro", "results"), fix=False, note=UNSURE_NOTE),
+        )
+
+    def test_a_target_changed_since_the_last_review_when_the_other_was_not_gets_no_fix(self):
+        self.assertEqual(
+            decide(self.found("section"), sections(results_changed=False)),
+            Decision(targets=("intro",), fix=False, note=CHANGED_NOTE),
+        )
+        self.assertEqual(
+            decide(self.found("other_section"), sections(intro_changed=False)),
+            Decision(targets=("results",), fix=False, note=CHANGED_NOTE),
+        )
+
+    def test_both_changed_or_neither_drafts_a_fix_on_the_target(self):
+        self.assertEqual(decide(self.found("section"), sections()), Decision(targets=("intro",), fix=True))
+        neither = sections(intro_changed=False, results_changed=False)
+        self.assertEqual(decide(self.found("other_section"), neither), Decision(targets=("results",), fix=True))
+
+    def test_an_unchanged_target_beside_a_changed_side_drafts_a_fix(self):
+        self.assertEqual(
+            decide(self.found("other_section"), sections(results_changed=False)),
+            Decision(targets=("results",), fix=True),
+        )
+
+    def test_a_quote_in_a_block_a_person_wrote_gets_no_fix(self):
+        persons = sections(persons=frozenset({0}))
+        self.assertEqual(
+            decide(self.found("other_section"), persons),
+            Decision(targets=("results",), fix=False, note=PERSONS_NOTE),
+        )
+        # The person's block is another one than the quote's.
+        other_block = sections(persons=frozenset({1}))
+        self.assertEqual(decide(self.found("other_section"), other_block), Decision(targets=("results",), fix=True))
+        # A person's block on the side not changed does not stop a fix on the target.
+        self.assertEqual(decide(self.found("section"), persons), Decision(targets=("intro",), fix=True))
+
+    def test_a_target_locked_or_leased_gets_no_fix(self):
+        self.assertEqual(
+            decide(self.found("section"), sections(), held={"intro"}),
+            Decision(targets=("intro",), fix=False, note=HELD_NOTE),
+        )
+        self.assertEqual(decide(self.found("section"), sections(), held={"results"}), Decision(targets=("intro",), fix=True))
+
+    def test_sections_may_be_given_by_key(self):
+        by_key = {s.key: s for s in sections(results_changed=False)}
+        self.assertEqual(decide(self.found("section"), by_key).note, CHANGED_NOTE)
+
+    def test_the_found_conflict_reads_from_either_side(self):
+        found = self.found()
+        self.assertEqual((found.quote_of("results"), found.block_of("results"), found.other_of("results")),
+                         ("on June 6", 0, "intro"))
+
+
+if __name__ == "__main__":
+    unittest.main()

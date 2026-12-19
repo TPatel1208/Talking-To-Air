@@ -18,10 +18,10 @@ from tests.test_documents_checks import FakeReader, para, text  # noqa: E402
 from tta_backend.documents.nodes import SectionBody  # noqa: E402
 from tta_backend.documents.service import DocumentService  # noqa: E402
 from tta_backend.documents.store import InMemoryDocumentStore  # noqa: E402
-from tta_backend.documents.model import RewriteBusy  # noqa: E402
-from tta_backend.documents.view import rewrite_view  # noqa: E402
+from tta_backend.documents.model import ReviewBusy, RewriteBusy  # noqa: E402
+from tta_backend.documents.view import review_view, rewrite_view  # noqa: E402
 from tta_backend.harness.supervisor.supervisor import AppAnswer  # noqa: E402
-from tta_backend.services import section_rewrite  # noqa: E402
+from tta_backend.services import consistency_review, section_rewrite  # noqa: E402
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -276,6 +276,58 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(jobs.cancel.await_args.args, ("user-a", document.id, job.id))
 
+    async def test_a_review_starts_in_the_background_and_the_view_shows_the_latest(self):
+        document = await self.written("user-a", "Mine")
+        view = (await self.get(f"/documents/{document.id}/view", self.mine)).json()
+        self.assertIsNone(view["review"])
+        job = await self.store.start_review("user-a", document.id)
+        jobs = mock.Mock(start=mock.AsyncMock(return_value=job))
+        with mock.patch.object(consistency_review, "jobs_for", return_value=jobs):
+            response = await self.post(f"/documents/{document.id}/review", self.mine)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json(), review_view(job))
+        self.assertEqual(jobs.start.await_args.args, ("user-a", document.id))
+        shown = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["review"]
+        self.assertEqual((shown["id"], shown["status"], shown["active"], shown["conflicts"]), (job.id, "reviewing", True, []))
+        self.assertEqual(set(shown), {"id", "status", "active", "reason", "started_at", "updated_at", "conflicts"})
+
+    async def test_a_review_that_is_not_taken_says_why(self):
+        document = await self.written("user-a", "Mine")
+        path = f"/documents/{document.id}/review"
+        for raised, expected in (
+            (ReviewBusy(document.id), (409, self.api.REVIEW_BUSY)),
+            (consistency_review.ReviewGone(), (404, "Not found")),
+            (consistency_review.ReviewUnavailable(), (503, "Documents are not available")),
+        ):
+            jobs = mock.Mock(start=mock.AsyncMock(side_effect=raised))
+            with self.subTest(raised=raised), mock.patch.object(consistency_review, "jobs_for", return_value=jobs):
+                response = await self.post(path, self.mine)
+                self.assertEqual((response.status_code, response.json()["detail"]), expected)
+        self.assertEqual((await self.post("/documents/nope/review", self.mine)).status_code, 404)
+
+    async def test_a_cancel_reaches_the_review_and_an_ended_one_is_refused(self):
+        document = await self.written("user-a", "Mine")
+        job = await self.store.start_review("user-a", document.id)
+        jobs = mock.Mock(cancel=mock.AsyncMock(return_value=job))
+        with mock.patch.object(consistency_review, "jobs_for", return_value=jobs):
+            cancelled = await self.post(f"/documents/{document.id}/reviews/{job.id}/cancel", self.mine)
+            bad = await self.post(f"/documents/{document.id}/reviews/rvw_nope/cancel", self.mine)
+        self.assertEqual((cancelled.status_code, bad.status_code), (200, 404))
+        self.assertEqual(cancelled.json(), review_view(job))
+        self.assertEqual(jobs.cancel.await_args.args, ("user-a", document.id, job.id))
+        ended = mock.Mock(cancel=mock.AsyncMock(side_effect=consistency_review.ReviewRefusedNow(consistency_review.ENDED)))
+        with mock.patch.object(consistency_review, "jobs_for", return_value=ended):
+            response = await self.post(f"/documents/{document.id}/reviews/{job.id}/cancel", self.mine)
+        self.assertEqual((response.status_code, response.json()["detail"]), (409, consistency_review.ENDED))
+
+    async def test_another_users_review_is_not_found(self):
+        document = await self.written("user-a", "Mine")
+        job = await self.store.start_review("user-a", document.id)
+        start = await self.post(f"/documents/{document.id}/review", self.theirs)
+        cancel = await self.post(f"/documents/{document.id}/reviews/{job.id}/cancel", self.theirs)
+        self.assertEqual((start.status_code, cancel.status_code), (404, 404))
+        self.assertEqual((await self.store.get_review("user-a", job.id)).status, "reviewing")
+
     async def put(self, path: str, headers: dict[str, str] | None = None, json_body: dict | None = None):
         transport = self.httpx.ASGITransport(app=self.api.app)
         async with self.httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -353,6 +405,8 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
             f"/documents/{document.id}/comments/{'cmt_' + '0' * 32}/rewrite",
             f"/documents/{document.id}/rewrites/{'rwr_' + '0' * 32}/answer",
             f"/documents/{document.id}/rewrites/{'rwr_' + '0' * 32}/cancel",
+            f"/documents/{document.id}/review",
+            f"/documents/{document.id}/reviews/{'rvw_' + '0' * 32}/cancel",
             f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/accept",
             f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/reject",
         ):

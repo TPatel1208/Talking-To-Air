@@ -8,7 +8,8 @@ gaps and notices. Wordings and captions are the Word export's (``resolve``).
 
 Each section also carries its comments and its pending suggestions, a
 suggestion's blocks shown as the section's would be, its figures and tables
-numbered from where the section's own start.
+numbered from where the section's own start. The document carries its latest
+consistency review (``review_view``).
 
 ``edit_view`` gives one section's stored text for the editor, with what each
 part a person cannot type shows: findings, section references, figures,
@@ -27,7 +28,16 @@ from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequenc
 from typing import Any
 
 from tta_backend.documents.checks import flagged_numbers
-from tta_backend.documents.model import ACTIVE_REWRITE, Comment, Document, Revision, RewriteJob, Section
+from tta_backend.documents.model import (
+    ACTIVE_REVIEW,
+    ACTIVE_REWRITE,
+    Comment,
+    Document,
+    ReviewJob,
+    Revision,
+    RewriteJob,
+    Section,
+)
 from tta_backend.documents.nodes import (
     BulletList,
     ExternalFigure,
@@ -291,6 +301,31 @@ def rewrite_view(job: RewriteJob) -> Json:
     }
 
 
+def review_view(job: ReviewJob) -> Json:
+    """A consistency review as the page shows it."""
+    return {
+        "id": job.id,
+        "status": job.status,
+        "active": job.status in ACTIVE_REVIEW,
+        "reason": job.reason,
+        "started_at": job.started_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+        "conflicts": [
+            {
+                "section_id": c.section_id,
+                "other_section_id": c.other_section_id,
+                "quote": c.quote,
+                "other_quote": c.other_quote,
+                "reason": c.reason,
+                "comment_id": c.comment_id,
+                "rewrite_id": c.rewrite_id,
+                "note": c.note,
+            }
+            for c in job.conflicts
+        ],
+    }
+
+
 async def _suggestion(
     suggestion: Revision, section: Section, numbers: Mapping[str, int], figures_before: int, tables_before: int,
     *, user_id: str, reader: RenderReader,
@@ -312,9 +347,10 @@ async def _suggestion(
 async def document_view(
     document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision], *,
     user_id: str, reader: RenderReader, comments: Sequence[Comment] = (), suggestions: Sequence[Revision] = (),
-    rewrites: Sequence[RewriteJob] = (),
+    rewrites: Sequence[RewriteJob] = (), review: ReviewJob | None = None,
 ) -> Json:
-    """The document as the page shows it; figures carry no pictures, which figure_view draws."""
+    """The document as the page shows it; figures carry no pictures, which figure_view draws. ``review`` is the
+    document's latest consistency review, if any."""
     shown = _shown(sections)
     numbers = {s.key: index for index, s in enumerate(shown, start=1)}
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
@@ -354,6 +390,7 @@ async def document_view(
         "title": document.title,
         "updated_at": document.updated_at.isoformat(),
         "sections": out,
+        "review": review_view(review) if review is not None else None,
     }
 
 
@@ -451,4 +488,6 @@ async def figure_view(
     }
 
 
-__all__ = ["FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "document_view", "figure_view"]
+__all__ = [
+    "FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "document_view", "figure_view", "review_view",
+]
