@@ -87,12 +87,14 @@ test('when the panels cannot all fit, the app scrolls rather than hiding one', (
     'the app root does not allow horizontal scrolling')
 })
 
-test('the side panels absorb nothing, which is why the output panel needs the floor', () => {
-  // The reasoning the fix rests on, pinned so it fails if someone makes a side
-  // panel flexible: all three are fixed-width and flexShrink: 0, so the output
-  // panel is the ONLY child that can absorb a narrow viewport, and without a
-  // floor it absorbs all of it.
+test('the side panels absorb nothing, and the chat and pane each keep a floor', () => {
+  // The sidebar and right panel are fixed and flexShrink: 0, so the chat is
+  // the only column that flexes; it and the artifact pane both declare a
+  // floor, so neither can be squeezed to 0 px on a narrow viewport.
   assert.match(SIDEBAR, /flexShrink:\s*0/)
   assert.match(RIGHT_PANEL, /flexShrink:\s*0/)
-  assert.match(APP, /width: '380px', flexShrink: 0/)
+  assert.match(APP, /flex: 1, minWidth: `\$\{CHAT_MIN_WIDTH\}px`/,
+    'the chat column lost its floor')
+  assert.match(APP, /minWidth: `\$\{PANE_MIN_WIDTH\}px`/,
+    'the artifact pane container lost its floor')
 })
