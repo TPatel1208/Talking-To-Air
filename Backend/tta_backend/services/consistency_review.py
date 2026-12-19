@@ -2,10 +2,11 @@
 
 A review reads every written section as the page prints it, and one reviewer
 call, recorded as a run in the conversation the document's runs belong to,
-finds statements in two sections that cannot both be true. Code checks what it
-returns, skips what an earlier review of the document already raised, and
-keeps at most MAX_KEPT. Conflicts on a section that changed while the review
-ran are left out, and the review's reason says how many.
+finds statements that cannot both be true, in two sections or within one. Code
+checks what it returns, skips what an earlier review of the document already
+raised, and keeps at most MAX_KEPT. Conflicts on a section that changed while
+the review ran are left out too, and the review's reason says how many were
+left out and why.
 
 Each conflict left becomes a reviewer comment on the section that should
 change, or on both when the reviewer could not tell. A section's conflicts
@@ -25,7 +26,7 @@ import dataclasses
 import datetime
 import logging
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from tta_backend.documents.model import (
@@ -52,15 +53,15 @@ from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.trace import Run, RunNotFound, new_run_id
 from tta_backend.harness.workflows.runner import EnvFactory
 from tta_backend.harness.writing.consistency import (
-    Conflicts,
+    MAX_KEPT,
     Decision,
     Found,
     OpenConflict,
+    LeftOut,
+    Reviewed,
     ReviewedSection,
-    checked,
     decide,
     find_conflicts,
-    kept,
 )
 from tta_backend.harness.writing.run import MODE, _ended, _finish, _guarded
 from tta_backend.services import section_rewrite
@@ -76,12 +77,15 @@ REVIEW_STAGE = "document.review"
 _BODY_QUOTE_CHARS = 300
 
 NO_CONVERSATION = "No chat holds the results this document was written from any more, so it cannot be reviewed."
-TOO_FEW = "Fewer than two sections are written, so there was nothing to compare."
+TOO_FEW = "No section is written yet, so there was nothing to review."
 REVIEWER_FAILED = "The reviewer could not be reached, so nothing was checked. The document is unchanged."
 GONE = "The app stopped before this review finished; start it again. Any comments it left stay."
 FAILED = "The review stopped on an internal error. Any comments it left stay."
 ENDED = "This review has already ended."
 MOVED = "{count} disagreement{s} left out because a section changed during the review; review again to check."
+UNMATCHED = "{count} disagreement{s} left out because the reviewer's quotes could not be matched to the text."
+ALREADY_RAISED = "{count} disagreement{s} already raised by an earlier review."
+OVER_LIMIT = "{count} disagreement{s} left for the next review, which raises at most {limit} at a time."
 NO_RESULTS_NOTE = "This section has no results to write from, so no fix was drafted."
 FIX_BUSY_NOTE = "This section already has a rewrite under way, so no fix was drafted."
 FIX_REFUSED_NOTE = "No fix was drafted: {reason}"
@@ -117,13 +121,36 @@ def _sentence(text: str) -> str:
     return text if text.endswith((".", "!", "?")) else f"{text}."
 
 
+def _were(count: int) -> dict[str, object]:
+    return {"count": count, "s": " was" if count == 1 else "s were"}
+
+
+def left_out_reason(left_out: Mapping[int, LeftOut], moved: int) -> str | None:
+    """What a review says about the disagreements it did not raise; None when it raised all it was given."""
+    unmatched = sum(1 for why in left_out.values() if why in ("unknown_section", "quote_not_found", "same_statement"))
+    already = sum(1 for why in left_out.values() if why == "raised_before")
+    over = sum(1 for why in left_out.values() if why == "over_limit")
+    parts = [
+        UNMATCHED.format(**_were(unmatched)) if unmatched else None,
+        ALREADY_RAISED.format(**_were(already)) if already else None,
+        OVER_LIMIT.format(**_were(over), limit=MAX_KEPT) if over else None,
+        MOVED.format(**_were(moved)) if moved else None,
+    ]
+    return " ".join(p for p in parts if p) or None
+
+
 def _said(found: Found, target: str, titles: Mapping[str, str], quote_chars: int = _BODY_QUOTE_CHARS) -> str:
     """What the two sides say and why both cannot be true, from ``target``'s side."""
-    other = found.other_of(target)
-    return (
-        f'This section says "{_cut(found.quote_of(target), quote_chars)}", but the "{titles[other]}" section '
-        f'says "{_cut(found.quote_of(other), quote_chars)}". {_sentence(found.reason)}'
-    )
+    this, that, other = found.sides(target)
+    where = "it also says" if found.within else f'the "{titles[other]}" section says'
+    return f'This section says "{_cut(this, quote_chars)}", but {where} "{_cut(that, quote_chars)}". {_sentence(found.reason)}'
+
+
+def _agree(found: Found, target: str, titles: Mapping[str, str]) -> str:
+    """The closing line of a comment whose fix is drafted."""
+    if found.within:
+        return f' Make "{_cut(found.sides(target)[0], _BODY_QUOTE_CHARS)}" agree with the rest of the section.'
+    return f' Make this section agree with the "{titles[found.other_of(target)]}" section.'
 
 
 def comment_body(found: Sequence[Found], target: str, titles: Mapping[str, str], note: str | None) -> str:
@@ -132,9 +159,9 @@ def comment_body(found: Sequence[Found], target: str, titles: Mapping[str, str],
     if len(found) == 1:
         body = _said(found[0], target, titles)
         if note is None:
-            body += f' Make this section agree with the "{titles[found[0].other_of(target)]}" section.'
+            body += _agree(found[0], target, titles)
     else:
-        head = "This section disagrees with other sections. Make it agree with them:"
+        head = "Statements in this section disagree with others. Make them agree:"
         # Each conflict gets an equal share, so none is cut off the end and left without a fix.
         room = (MAX_COMMENT_CHARS - len(head)) // len(found) - 1
         quote_chars = min(_BODY_QUOTE_CHARS, max(40, room // 4))
@@ -221,6 +248,8 @@ class ReviewJobs:
             raise ReviewGone() from None
         await self._sweep(store)
         job = await store.start_review(user_id, document_id)
+        if not await store.current_revisions(user_id, document_id):
+            return await store.update_review(user_id, job.id, "done", reason=TOO_FEW)
         conversation = await self._conversation(store, user_id, document_id)
         if conversation is None:
             return await store.update_review(user_id, job.id, "failed", reason=NO_CONVERSATION)
@@ -298,7 +327,7 @@ class ReviewJobs:
         revisions = await store.current_revisions(user_id, document_id)
         printed = await printed_sections(sections, revisions, user_id=user_id, reader=self._render_reader())
         versions = {p.section_id: p.version for p in printed}
-        if len(printed) < 2:
+        if not printed:
             await store.update_review(user_id, job.id, "done", versions=versions, reason=TOO_FEW)
             return
         earlier = [r for r in await store.reviews(user_id, document_id) if r.id != job.id]
@@ -313,18 +342,17 @@ class ReviewJobs:
             id=run_id, user_id=user_id, conversation_id=context.identity.conversation_id, mode=MODE,
             started=context.clock.now(),
         ))
-        answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed, still_open)
+        answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed, still_open, raised)
         if answer is None:
             await store.update_review(user_id, job.id, "failed", reason=REVIEWER_FAILED)
             return
 
-        found = kept(checked(answer, reviewed), raised)
+        found = list(answer.kept)
         now_sections = {s.id: s for s in await store.sections(user_id, document_id)}
         moved = {i for i, v in versions.items() if i not in now_sections or now_sections[i].version != v}
         by_key = {p.key: p for p in printed}
         left = [f for f in found if not {by_key[f.section].section_id, by_key[f.other_section].section_id} & moved]
-        dropped = len(found) - len(left)
-        reason = MOVED.format(count=dropped, s=" was" if dropped == 1 else "s were") if dropped else None
+        reason = left_out_reason(answer.left_out, len(found) - len(left))
 
         now_revisions = await store.current_revisions(user_id, document_id)
         held = {p.key for p in printed if p.section_id in now_sections and _held(now_sections[p.section_id])}
@@ -335,7 +363,7 @@ class ReviewJobs:
 
         for item in planned:
             body = comment_body(item.found, item.key, titles, item.note)
-            quote = _cut(item.found[0].quote_of(item.key), MAX_QUOTE_CHARS) if len(item.found) == 1 else None
+            quote = _cut(item.found[0].sides(item.key)[0], MAX_QUOTE_CHARS) if len(item.found) == 1 else None
             try:
                 comment = await store.add_comment(
                     user_id, by_key[item.key].section_id, body=body, quote=quote, category="inconsistent",
@@ -355,17 +383,19 @@ class ReviewJobs:
 
     async def _ask(
         self, context: RunContext, build_env: EnvFactory, run_id: str, title: str, document_id: str,
-        reviewed: Sequence[ReviewedSection], still_open: Sequence[OpenConflict],
-    ) -> Conflicts | None:
+        reviewed: Sequence[ReviewedSection], still_open: Sequence[OpenConflict], raised: Collection[str],
+    ) -> Reviewed | None:
         """The reviewer's answer, its call recorded in the run ``run_id``; None when no model gave one."""
-        answered: list[Conflicts] = []
+        answered: list[Reviewed] = []
 
         async def body() -> Result:
             env = await build_env(context, run_id)
             context.events.progress(
                 f"Reviewing document: {title}", stage=REVIEW_STAGE, detail={"document_id": document_id}, run_id=run_id,
             )
-            answer = await find_conflicts(env, title, reviewed, open_conflicts=still_open, backoff=self._backoff)
+            answer = await find_conflicts(
+                env, title, reviewed, open_conflicts=still_open, raised=raised, backoff=self._backoff,
+            )
             if answer is None:
                 return await _finish(context, _ended(run_id, "failed", REVIEWER_FAILED))
             answered.append(answer)
@@ -449,10 +479,10 @@ def _plan(
         if decision.fix and decision.targets[0] in without_results:
             decision = Decision(targets=decision.targets, fix=False, note=NO_RESULTS_NOTE)
         for target in decision.targets:
-            other = one.other_of(target)
+            this, that, other = one.sides(target)
             records.append(ReviewConflict(
-                section_id=by_key[target].section_id, quote=_cut(one.quote_of(target), MAX_QUOTE_CHARS),
-                other_section_id=by_key[other].section_id, other_quote=_cut(one.quote_of(other), MAX_QUOTE_CHARS),
+                section_id=by_key[target].section_id, quote=_cut(this, MAX_QUOTE_CHARS),
+                other_section_id=by_key[other].section_id, other_quote=_cut(that, MAX_QUOTE_CHARS),
                 reason=one.reason, fingerprint=one.fingerprint, note=decision.note,
             ))
             if decision.fix:

@@ -91,6 +91,24 @@ describe('reviewing a document', () => {
     expect(screen.getByText('Reviewer')).toBeInTheDocument()
   })
 
+  it('shows a disagreement within one section, and why others were left out', async () => {
+    state.review = {
+      id: 'rvw_1', status: 'done', reason: '1 disagreement was left out because the reviewer\'s quotes could not be matched to the text.',
+      conflicts: [{ ...conflict, other_section_id: 's1', other_quote: 'on July 17' }],
+    }
+    render(<DocumentViewer documentId="doc_1" title="Smoke report" />)
+    const banner = (await screen.findByText(/Review found 1 disagreement/)).closest('[role="status"]')
+    expect(banner).toHaveTextContent('1 Introduction says “on June 7” but also “on July 17”.')
+    expect(banner).toHaveTextContent('could not be matched to the text')
+  })
+
+  it('says when nothing new was raised', async () => {
+    state.review = { id: 'rvw_1', status: 'done', reason: '1 disagreement was already raised by an earlier review.', conflicts: [] }
+    render(<DocumentViewer documentId="doc_1" title="Smoke report" />)
+    expect(await screen.findByText('Review finished: no new disagreements raised.')).toBeInTheDocument()
+    expect(screen.getByText('1 disagreement was already raised by an earlier review.')).toBeInTheDocument()
+  })
+
   it('says why a review failed', async () => {
     state.review = { id: 'rvw_1', status: 'failed', reason: 'The reviewer could not be reached, so nothing was checked.', conflicts: [] }
     render(<DocumentViewer documentId="doc_1" title="Smoke report" />)

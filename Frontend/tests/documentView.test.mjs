@@ -243,6 +243,7 @@ test('the review summary says how it went', () => {
   const summary = (status, extra = {}) => reviewSummary(normalizeReview({ id: 'rvw_1', status, ...extra }))
   assert.match(summary('reviewing'), /^Reviewing the sections/)
   assert.equal(summary('done'), 'Review finished: no statements disagree.')
+  assert.equal(summary('done', { reason: '1 disagreement was already raised by an earlier review.' }), 'Review finished: no new disagreements raised.')
   assert.equal(summary('done', { conflicts: [conflictRaw()] }), "Review found 1 disagreement; the reviewer's comments are on the sections below.")
   assert.equal(summary('failed', { reason: 'The reviewer could not be reached.' }), 'The reviewer could not be reached.')
   assert.equal(summary('cancelled'), 'Review stopped. Any comments it left stay.')

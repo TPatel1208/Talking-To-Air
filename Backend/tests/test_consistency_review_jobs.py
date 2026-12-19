@@ -305,6 +305,43 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         await self.review(answer())
         self.assertNotIn("Already raised", self.prompts[2])
 
+    async def test_two_statements_in_one_section_become_one_comment_there_with_a_fix(self):
+        await self.write(self.intro.id, body("Smoke reached New Jersey on June 7. Smoke first arrived on July 17."))
+        done = await self.review(answer(conflict(
+            quote="on June 7", other_section="intro", other_quote="on July 17", fix="other_section",
+            reason="The section gives two arrival dates.",
+        )))
+        [comment] = await self.comments()
+        self.assertEqual((comment.section_id, comment.quote), (self.intro.id, "on July 17"))
+        self.assertEqual(comment.body, (
+            'This section says "on July 17", but it also says "on June 7". The section gives two arrival dates. '
+            'Make "on July 17" agree with the rest of the section.'
+        ))
+        [raised] = done.conflicts
+        self.assertEqual(
+            (raised.section_id, raised.quote, raised.other_section_id, raised.other_quote),
+            (self.intro.id, "on July 17", self.intro.id, "on June 7"),
+        )
+        self.assertEqual(len(self.rewrites.started), 1)
+
+    async def test_the_review_says_why_disagreements_it_was_given_were_left_out(self):
+        await self.review(answer(conflict(fix="unsure")))
+        done = await self.review(answer(
+            conflict(fix="unsure"), conflict(quote="on June 8"), conflict(section="methods"),
+        ))
+        self.assertEqual((done.status, done.conflicts), ("done", ()))
+        self.assertEqual(done.reason, (
+            "2 disagreements were left out because the reviewer's quotes could not be matched to the text. "
+            "1 disagreement was already raised by an earlier review."
+        ))
+
+    async def test_a_review_given_more_than_five_says_the_rest_wait(self):
+        quotes = ["Smoke", "reached", "New Jersey", "June 7", "on June 7", "Smoke reached", "Jersey on"]
+        done = await self.review(answer(*(conflict(quote=q) for q in quotes)))
+        self.assertEqual(
+            done.reason, "2 disagreements were left for the next review, which raises at most 5 at a time.",
+        )
+
     async def test_bad_conflicts_are_dropped(self):
         done = await self.review(answer(
             conflict(section="methods"), conflict(other_section="intro", other_quote="June 7"),
@@ -318,7 +355,7 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         [comment] = await self.comments()
         self.assertIsNone(comment.quote)
         self.assertTrue(comment.body.startswith(
-            "This section disagrees with other sections. Make it agree with them:\n- This section says \"Smoke\""
+            "Statements in this section disagree with others. Make them agree:\n- This section says \"Smoke\""
         ))
         self.assertEqual(comment.body.count("\n- "), 5)
         [rewrite] = await self.store.rewrites(USER, self.document.id)
@@ -335,7 +372,7 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         ]
         text = consistency_review.comment_body(found, "intro", {"intro": "Introduction", "results": "Results"}, None)
         self.assertLessEqual(len(text), MAX_COMMENT_CHARS)
-        self.assertTrue(text.startswith("This section disagrees with other sections. Make it agree with them:\n"))
+        self.assertTrue(text.startswith("Statements in this section disagree with others. Make them agree:\n"))
         self.assertEqual(text.count("\n- "), 5)
         for i in range(5):
             self.assertIn(f'This section says "{i} q', text)
@@ -401,14 +438,24 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
             "1 disagreement was left out because a section changed during the review; review again to check.",
         )
 
-    async def test_fewer_than_two_written_sections_are_not_reviewed(self):
+    async def test_a_document_with_nothing_written_is_not_reviewed(self):
         document = await self.service.create_document(USER, "Short")
-        only = await self.service.add_section(USER, document.id, key="only", title="Only")
-        await self.write(only.id, body("Just this."))
+        await self.service.add_section(USER, document.id, key="only", title="Only")
         job = await self.jobs.start(USER, document.id)
         done = await self.settled(job.id)
         self.assertEqual((done.status, done.reason, done.run_id), ("done", consistency_review.TOO_FEW, None))
         self.assertEqual(self.prompts, [])
+
+    async def test_one_written_section_is_reviewed_for_statements_that_disagree_within_it(self):
+        document = await self.service.create_document(USER, "Short")
+        only = await self.service.add_section(USER, document.id, key="only", title="Only")
+        await self.write(only.id, body("Smoke arrived on June 7. It was July 17 when smoke arrived."))
+        self.answers.append(answer(conflict(section="only", quote="June 7", other_section="only", other_quote="July 17")))
+        job = await self.jobs.start(USER, document.id)
+        done = await self.settled(job.id)
+        self.assertEqual(done.status, "done")
+        [comment] = await self.store.comments(USER, document.id)
+        self.assertEqual(comment.section_id, only.id)
 
     # Failures and stops
 

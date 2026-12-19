@@ -607,7 +607,9 @@ function ReviewBanner({ view, onChanged, onDismiss }) {
         <ul style={{ margin: '8px 0 0', paddingLeft: '18px' }}>
           {found.map((c, i) => (
             <li key={i} style={{ marginTop: i ? '6px' : 0 }}>
-              <SectionLink section={sections[c.sectionId]} /> says “{c.quote}”; <SectionLink section={sections[c.otherSectionId]} /> says “{c.otherQuote}”.
+              {c.sectionId === c.otherSectionId
+                ? <><SectionLink section={sections[c.sectionId]} /> says “{c.quote}” but also “{c.otherQuote}”.</>
+                : <><SectionLink section={sections[c.sectionId]} /> says “{c.quote}”; <SectionLink section={sections[c.otherSectionId]} /> says “{c.otherQuote}”.</>}
               {c.reason && <span style={{ color: '#57606a' }}> {c.reason}</span>}
             </li>
           ))}

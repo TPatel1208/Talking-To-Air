@@ -1,9 +1,11 @@
-"""The consistency reviewer: one no-tool model call that finds statements in two sections that cannot both be true.
+"""The consistency reviewer: one no-tool model call that finds statements that cannot both be true, in two sections
+or within one.
 
 The reviewer reads each section's text as the page prints it, split into
 blocks, and returns conflicts, each quoting both sides word for word. It
 returns data only: code checks every conflict against the text it was shown
-(``checked``), skips those already raised (``kept``), and decides which side
+and skips those already raised (``sort_out``), recording why any was left out,
+and decides which side
 gets a comment and whether a fix is drafted (``decide``). Nothing here reads or
 changes a document.
 """
@@ -34,9 +36,14 @@ MAX_REASON_CHARS = 500
 # Most still-open conflicts the reviewer is told not to raise again.
 MAX_OPEN = 20
 
+# Why a conflict of the answer was left out: a key naming no section read, a quote not word for word in one
+# block, both quotes the same statement, a repeat within the answer, raised by an earlier review, or past the cap.
+LeftOut = Literal["unknown_section", "quote_not_found", "same_statement", "repeat", "raised_before", "over_limit"]
+
 Fix = Literal["section", "other_section", "unsure"]
 
 UNSURE_NOTE = "Not sure which section is right, so no fix was drafted."
+WITHIN_UNSURE_NOTE = "Not sure which statement is right, so no fix was drafted."
 CHANGED_NOTE = "This section changed since the last review, so no fix was drafted."
 PERSONS_NOTE = "A person wrote this paragraph, so no fix was drafted."
 HELD_NOTE = "This section is being edited or written right now, so no fix was drafted."
@@ -72,13 +79,15 @@ class Conflicts(_Model):
 REVIEWER_TOOL = Conflicts.__name__
 
 SYSTEM = (
-    "You review a report for statements in two different sections that cannot both be true.\n"
+    "You review a report for statements that cannot both be true: in two different sections, or within one "
+    "section.\n"
     "- Look for: dates, event names, sites, pollutants, whether something exceeded a standard, counts, method "
     "wording, and a conclusion that no longer matches a finding.\n"
     "- Do not judge whether the science is right. Do not report wording or style.\n"
     "- Quote each side word for word from one numbered block of its section, without the block number; keep the "
     "quote short, but long enough to show the disagreement.\n"
-    "- section and other_section are the sections' keys; reason is one sentence on why both cannot be true.\n"
+    "- section and other_section are the sections' keys; reason is one sentence on why both cannot be true. When "
+    "both statements are in one section, give its key as both, quoting each statement.\n"
     "- fix names the side that should change: \"section\" or \"other_section\". Prefer the side not changed since "
     "the last review, unless the findings show the changed side is wrong. Give \"unsure\" when you cannot tell.\n"
     "- Do not report a disagreement listed under \"Already raised\", even quoted differently; report it only if "
@@ -140,12 +149,23 @@ def review_prompt(
     return Prompt(system=SYSTEM, human="\n".join(lines))
 
 
+@dataclass(frozen=True)
+class Reviewed:
+    """The reviewer's answer and what code kept of it."""
+
+    answer: Conflicts
+    kept: tuple[Found, ...]
+    # Why each conflict left out was, by its index in the answer.
+    left_out: Mapping[int, LeftOut]
+
+
 async def find_conflicts(
     env: RunEnv, document_title: str, sections: Sequence[ReviewedSection], *,
-    open_conflicts: Sequence[OpenConflict] = (), backoff: Backoff = DEFAULT_BACKOFF,
-) -> Conflicts | None:
-    """The reviewer's answer, or None when no model gave one; ``open_conflicts`` are not to be raised again. The
-    call is an ``agent`` entry of step ``REVIEW_STEP``."""
+    open_conflicts: Sequence[OpenConflict] = (), raised: Collection[str] = (), backoff: Backoff = DEFAULT_BACKOFF,
+) -> Reviewed | None:
+    """The reviewer's answer sorted by ``sort_out``, or None when no model gave one; ``open_conflicts`` are not to
+    be raised again. The call is an ``agent`` entry of step ``REVIEW_STEP`` whose result holds every conflict the
+    reviewer gave and what became of it."""
     params = {
         "sections": [s.key for s in sections], "changed": [s.key for s in sections if s.changed],
         "open": min(len(open_conflicts), MAX_OPEN),
@@ -162,15 +182,27 @@ async def find_conflicts(
                 category, wording = MODEL_FAILED if asked.outcome == "model_failed" else MODEL_ANSWER_INVALID
                 raise StepFailure(category, wording.format(name="the reviewer"), result=usage)
             answer = Conflicts.model_validate(asked.answer)
-            scope.result = {"conflicts": len(answer.conflicts), **usage}
+            kept_found, left_out = sort_out(answer, sections, raised)
+            scope.result = {
+                "conflicts": len(answer.conflicts), "kept": len(kept_found),
+                "answer": [
+                    {**_recordable(c), "outcome": left_out.get(i, "kept")} for i, c in enumerate(answer.conflicts)
+                ],
+                **usage,
+            }
     except StepFailure:
         return None
-    return answer
+    return Reviewed(answer=answer, kept=tuple(kept_found), left_out=left_out)
 
 
 def normalised(text: str) -> str:
     """``text`` with each run of whitespace one space and none at either end."""
     return " ".join(text.split())
+
+
+def _recordable(conflict: Conflict) -> dict[str, str]:
+    """A conflict as the trace keeps it, without the NUL a trace cannot store."""
+    return {name: value.replace("\x00", "") for name, value in conflict.model_dump().items()}
 
 
 def _storable(text: str) -> str:
@@ -220,30 +252,68 @@ class Found:
     def other_of(self, key: str) -> str:
         return self.other_section if key == self.section else self.section
 
+    @property
+    def within(self) -> bool:
+        """Whether both statements are in one section."""
+        return self.section == self.other_section
 
-def checked(answer: Conflicts, sections: Sequence[ReviewedSection]) -> list[Found]:
-    """The answer's conflicts whose two keys name different sections read, and whose quotes each lie inside one
-    block of their section, in the reviewer's order; a repeat of one already kept is dropped."""
+    def sides(self, key: str) -> tuple[str, str, str]:
+        """From ``key``'s side: its quote, the other quote and the other section's key. Within one section, the
+        statement the reviewer would change comes first."""
+        if self.within:
+            if self.fix == "other_section":
+                return self.other_quote, self.quote, self.section
+            return self.quote, self.other_quote, self.section
+        return self.quote_of(key), self.quote_of(self.other_of(key)), self.other_of(key)
+
+
+def sort_out(
+    answer: Conflicts, sections: Sequence[ReviewedSection], raised: Collection[str] = (), *,
+    limit: int | None = MAX_KEPT,
+) -> tuple[list[Found], dict[int, LeftOut]]:
+    """The answer's conflicts kept, in the reviewer's order, and why each other one was left out, by its index.
+    Kept: both keys name sections read, each quote lies inside one block of its section, two quotes in one
+    section are different statements, not a repeat within the answer, not ``raised`` by an earlier review, and
+    among the first ``limit`` (None: no limit)."""
     by_key = {s.key: s for s in sections}
     found: list[Found] = []
+    left_out: dict[int, LeftOut] = {}
     seen: set[str] = set()
-    for conflict in answer.conflicts:
+    for index, conflict in enumerate(answer.conflicts):
         one, other = by_key.get(conflict.section), by_key.get(conflict.other_section)
-        if one is None or other is None or one.key == other.key:
+        if one is None or other is None:
+            left_out[index] = "unknown_section"
             continue
         block, other_block = locate(one.blocks, conflict.quote), locate(other.blocks, conflict.other_quote)
         if block is None or other_block is None:
+            left_out[index] = "quote_not_found"
+            continue
+        quote, other_quote = normalised(conflict.quote), normalised(conflict.other_quote)
+        if one.key == other.key and (quote in other_quote or other_quote in quote):
+            left_out[index] = "same_statement"
             continue
         mark = fingerprint(one.key, conflict.quote, other.key, conflict.other_quote)
         if mark in seen:
+            left_out[index] = "repeat"
             continue
         seen.add(mark)
+        if mark in raised:
+            left_out[index] = "raised_before"
+            continue
+        if limit is not None and len(found) >= limit:
+            left_out[index] = "over_limit"
+            continue
         found.append(Found(
-            section=one.key, quote=normalised(conflict.quote), block=block,
-            other_section=other.key, other_quote=normalised(conflict.other_quote), other_block=other_block,
+            section=one.key, quote=quote, block=block,
+            other_section=other.key, other_quote=other_quote, other_block=other_block,
             reason=_storable(conflict.reason), fix=conflict.fix, fingerprint=mark,
         ))
-    return found
+    return found, left_out
+
+
+def checked(answer: Conflicts, sections: Sequence[ReviewedSection]) -> list[Found]:
+    """The answer's conflicts that ``sort_out`` would keep, before earlier reviews and the cap are counted."""
+    return sort_out(answer, sections, limit=None)[0]
 
 
 def kept(found: Sequence[Found], raised: Collection[str], *, limit: int = MAX_KEPT) -> list[Found]:
@@ -267,8 +337,20 @@ def decide(
 ) -> Decision:
     """Comment on the side the reviewer named and draft a fix, unless it was unsure (both sides, no fix), the
     side named changed since the last review and the other did not, the quote is in a block a person wrote, or
-    the side is in ``held``: keys of sections a person has locked or a run has leased."""
+    the side is in ``held``: keys of sections a person has locked or a run has leased. Two statements in one
+    section get one comment there, with no fix when it was unsure."""
     by_key = sections if isinstance(sections, Mapping) else {s.key: s for s in sections}
+    if found.within:
+        # Both statements are in one section, so whether it changed says nothing about which is right.
+        target = found.section
+        if found.fix == "unsure":
+            return Decision(targets=(target,), fix=False, note=WITHIN_UNSURE_NOTE)
+        block = found.other_block if found.fix == "other_section" else found.block
+        if block in by_key[target].persons:
+            return Decision(targets=(target,), fix=False, note=PERSONS_NOTE)
+        if target in held:
+            return Decision(targets=(target,), fix=False, note=HELD_NOTE)
+        return Decision(targets=(target,), fix=True)
     if found.fix == "unsure":
         return Decision(targets=(found.section, found.other_section), fix=False, note=UNSURE_NOTE)
     target = found.section if found.fix == "section" else found.other_section
@@ -283,7 +365,8 @@ def decide(
 
 
 __all__ = [
-    "CHANGED_NOTE", "HELD_NOTE", "MAX_CONFLICTS", "MAX_KEPT", "PERSONS_NOTE", "REVIEW_STEP", "UNSURE_NOTE",
-    "Conflict", "Conflicts", "Decision", "Found", "ReviewedSection", "checked", "decide", "find_conflicts",
-    "fingerprint", "kept", "locate", "normalised", "review_prompt",
+    "CHANGED_NOTE", "HELD_NOTE", "MAX_CONFLICTS", "MAX_KEPT", "MAX_OPEN", "PERSONS_NOTE", "REVIEW_STEP", "UNSURE_NOTE",
+    "WITHIN_UNSURE_NOTE", "Conflict", "Conflicts", "Decision", "Found", "LeftOut", "OpenConflict", "Reviewed",
+    "ReviewedSection", "checked", "decide", "find_conflicts", "fingerprint", "kept", "locate", "normalised",
+    "review_prompt", "sort_out",
 ]

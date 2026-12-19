@@ -215,7 +215,8 @@ export function reviewSummary(review) {
   if (review.status === 'cancelled') return 'Review stopped. Any comments it left stay.'
   if (review.status === 'failed') return review.reason || 'The review failed.'
   const count = reviewDisagreements(review).length
-  if (count === 0) return 'Review finished: no statements disagree.'
+  // With nothing raised, a reason says what the reviewer pointed to that was left out.
+  if (count === 0) return review.reason ? 'Review finished: no new disagreements raised.' : 'Review finished: no statements disagree.'
   return `Review found ${count === 1 ? '1 disagreement' : `${count} disagreements`}; the reviewer's comments are on the sections below.`
 }
 

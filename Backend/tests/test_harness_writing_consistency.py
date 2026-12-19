@@ -22,6 +22,7 @@ from tta_backend.harness.writing.consistency import (
     REVIEW_STEP,
     SYSTEM,
     UNSURE_NOTE,
+    WITHIN_UNSURE_NOTE,
     Conflict,
     Conflicts,
     Decision,
@@ -36,6 +37,7 @@ from tta_backend.harness.writing.consistency import (
     locate,
     normalised,
     review_prompt,
+    sort_out,
 )
 
 USER = "user-a"
@@ -106,6 +108,7 @@ class PromptTests(unittest.TestCase):
             "Prefer the side not changed since the last review, unless the findings show the changed side is wrong",
             '"unsure" when you cannot tell', f"at most {MAX_CONFLICTS}", "calling Conflicts once",
             'Do not report a disagreement listed under "Already raised", even quoted differently',
+            "in two different sections, or within one section", "give its key as both, quoting each statement",
         ):
             self.assertIn(wording, SYSTEM)
 
@@ -147,15 +150,38 @@ class FindConflictsTests(unittest.IsolatedAsyncioTestCase):
         found = await find_conflicts(self.env, "Smoke report", sections(results_changed=False), backoff=NO_BACKOFF)
 
         assert found is not None
-        self.assertEqual(found.conflicts, (conflict(),))
+        self.assertEqual(found.answer.conflicts, (conflict(),))
+        self.assertEqual([f.quote for f in found.kept], ["on June 7"])
         [sent] = self.model.received
         self.assertEqual(next(m.text for m in sent if isinstance(m, SystemMessage)), SYSTEM)
         self.assertIn("[1] Smoke reached New Jersey on June 6.", human(sent))
         [entry] = await self.entries()
         self.assertEqual((entry.kind, entry.step, entry.status), ("agent", REVIEW_STEP, "done"))
         self.assertEqual(entry.params, {"sections": ["intro", "results"], "changed": ["intro"], "open": 0})
-        self.assertEqual(entry.result["conflicts"], 1)
+        self.assertEqual((entry.result["conflicts"], entry.result["kept"]), (1, 1))
+        self.assertEqual(entry.result["answer"], [{**conflict_args(), "outcome": "kept"}])
         self.assertEqual((entry.result["input_tokens"], entry.result["output_tokens"]), (120, 30))
+
+    async def test_every_conflict_given_is_recorded_with_why_any_was_left_out(self):
+        raised = fingerprint("intro", "on June 7", "results", "on June 6")
+        given = [
+            conflict_args(), conflict_args(quote="on June 8"), conflict_args(section="methods"),
+            conflict_args(quote="Smoke reached", reason="Odd\x00 one."),
+        ]
+        self.model.script = [tool_call("Conflicts", {"conflicts": given})]
+        found = await find_conflicts(self.env, "Smoke report", sections(), raised={raised}, backoff=NO_BACKOFF)
+
+        assert found is not None
+        self.assertEqual([f.quote for f in found.kept], ["Smoke reached"])
+        self.assertEqual(found.left_out, {0: "raised_before", 1: "quote_not_found", 2: "unknown_section"})
+        [entry] = await self.entries()
+        self.assertEqual((entry.result["conflicts"], entry.result["kept"]), (4, 1))
+        self.assertEqual(
+            [(c["quote"], c["outcome"]) for c in entry.result["answer"]],
+            [("on June 7", "raised_before"), ("on June 8", "quote_not_found"), ("on June 7", "unknown_section"),
+             ("Smoke reached", "kept")],
+        )
+        self.assertEqual(entry.result["answer"][3]["reason"], "Odd one.")
 
     async def test_no_model_answering_gives_none_and_a_failed_step(self):
         self.model.script = [RuntimeError("provider down")] * 6
@@ -193,7 +219,7 @@ class CheckTests(unittest.TestCase):
         [found] = checked(answer(conflict(reason="Different\x00 dates.")), sections())
         self.assertEqual(found.reason, "Different dates.")
 
-    def test_bad_keys_the_same_key_and_quotes_not_found_are_dropped(self):
+    def test_bad_keys_the_same_statement_twice_and_quotes_not_found_are_dropped(self):
         dropped = [
             conflict(section="methods"),
             conflict(other_section="methods"),
@@ -217,6 +243,24 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(one, fingerprint("results", "on June 6", "intro", "on June 7"))
         self.assertNotEqual(one, fingerprint("intro", "on June 7", "results", "on June 5"))
         self.assertEqual(len(one), 64)
+
+    def test_two_statements_in_one_section_are_kept(self):
+        [found] = checked(answer(conflict(other_section="intro", other_quote="lasted three days")), sections())
+        self.assertTrue(found.within)
+        self.assertEqual((found.section, found.block, found.other_section, found.other_block), ("intro", 0, "intro", 1))
+        # The same statement, or one inside the other, is not two.
+        self.assertEqual(checked(answer(conflict(other_section="intro", other_quote="June 7")), sections()), [])
+
+    def test_sorting_out_says_why_each_one_left_out_was(self):
+        given = answer(
+            conflict(section="methods"), conflict(quote="on June 8"), conflict(other_section="intro", other_quote="on June 7"),
+            conflict(), conflict(), conflict(quote="Smoke reached"), conflict(quote="New Jersey"),
+        )
+        found, left_out = sort_out(given, sections(), {fingerprint("intro", "Smoke reached", "results", "on June 6")}, limit=1)
+        self.assertEqual([f.quote for f in found], ["on June 7"])
+        self.assertEqual(left_out, {
+            0: "unknown_section", 1: "quote_not_found", 2: "same_statement", 4: "repeat", 5: "raised_before", 6: "over_limit",
+        })
 
     def test_conflicts_raised_before_are_skipped_and_at_most_five_kept_in_order(self):
         found = [
@@ -271,6 +315,28 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(decide(self.found("other_section"), other_block), Decision(targets=("results",), fix=True))
         # A person's block on the side not changed does not stop a fix on the target.
         self.assertEqual(decide(self.found("section"), persons), Decision(targets=("intro",), fix=True))
+
+    def test_two_statements_in_one_section_get_one_comment_there_whether_or_not_it_changed(self):
+        within = self.found(other_section="intro", other_quote="lasted three days")
+        for changed in (True, False):
+            self.assertEqual(decide(within, sections(intro_changed=changed)), Decision(targets=("intro",), fix=True))
+        unsure = self.found("unsure", other_section="intro", other_quote="lasted three days")
+        self.assertEqual(decide(unsure, sections()), Decision(targets=("intro",), fix=False, note=WITHIN_UNSURE_NOTE))
+        self.assertEqual(
+            decide(within, sections(), held={"intro"}), Decision(targets=("intro",), fix=False, note=HELD_NOTE),
+        )
+
+    def test_within_one_section_a_person_s_block_stops_a_fix_only_on_the_statement_to_change(self):
+        intro = ReviewedSection(
+            key="intro", title="Introduction", changed=True,
+            blocks=("Smoke reached New Jersey on June 7.", "The  episode lasted\nthree days."), persons=frozenset({1}),
+        )
+        others = [intro, sections()[1]]
+        first = self.found("section", other_section="intro", other_quote="lasted three days")
+        second = self.found("other_section", other_section="intro", other_quote="lasted three days")
+        self.assertEqual(decide(first, others), Decision(targets=("intro",), fix=True))
+        self.assertEqual(decide(second, others), Decision(targets=("intro",), fix=False, note=PERSONS_NOTE))
+        self.assertEqual(second.sides("intro"), ("lasted three days", "on June 7", "intro"))
 
     def test_a_target_locked_or_leased_gets_no_fix(self):
         self.assertEqual(
