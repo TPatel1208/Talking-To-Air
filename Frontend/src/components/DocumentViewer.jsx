@@ -1,12 +1,24 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import QuestionPicker from './QuestionPicker'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
 import { fetchDocumentDocx } from '../utils/documentDownload.js'
 import {
+  COMMENT_CATEGORIES,
   FIGURE_LOAD_MARGIN,
+  REWRITE_POLL_MS,
+  addComment,
+  answerRewrite,
+  cancelRewrite,
+  categoryLabel,
+  decideSuggestion,
   fetchDocumentFigure,
   fetchDocumentView,
   findingSource,
+  resolveComment,
+  rewriteFromComment,
+  rewriteRunning,
+  rewriteStatusText,
   updatedLabel,
 } from '../utils/documentView.js'
 import { saveBlob } from '../utils/saveBlob.js'
@@ -81,7 +93,7 @@ function FigurePanels({ figure, panels }) {
 }
 
 // A figure's pictures are fetched once, when it comes within about a screen of the visible pane; Retry asks again.
-function FigureBlock({ documentId, sectionId, version, figure, scrollRoot }) {
+function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrollRoot }) {
   const ref = useRef(null)
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState({ attempt: -1, panels: null, error: null })
@@ -94,13 +106,13 @@ function FigureBlock({ documentId, sectionId, version, figure, scrollRoot }) {
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return
       observer.disconnect()
-      fetchDocumentFigure({ apiBase: API_BASE, documentId, sectionId, index: figure.index, version, fetcher: apiFetch })
+      fetchDocumentFigure({ apiBase: API_BASE, documentId, sectionId, index: figure.index, version, suggestion, fetcher: apiFetch })
         .then(found => { if (alive) setState({ attempt, panels: found.panels, error: null }) })
         .catch(error => { if (alive) setState({ attempt, panels: null, error: error.message || 'Drawing the figure failed' }) })
     }, { root: scrollRoot?.current || null, rootMargin: FIGURE_LOAD_MARGIN })
     observer.observe(element)
     return () => { alive = false; observer.disconnect() }
-  }, [documentId, sectionId, version, figure.index, drawable, scrollRoot, attempt])
+  }, [documentId, sectionId, version, suggestion, figure.index, drawable, scrollRoot, attempt])
 
   const settled = state.attempt === attempt
   const error = settled ? state.error : null
@@ -159,7 +171,7 @@ function TableBlock({ table }) {
   )
 }
 
-function Block({ block, documentId, sectionId, version, scrollRoot }) {
+function Block({ block, documentId, sectionId, version, suggestion = null, scrollRoot }) {
   switch (block.type) {
     case 'heading': {
       const Tag = `h${Math.min(block.level + 2, 6)}`
@@ -178,7 +190,7 @@ function Block({ block, documentId, sectionId, version, scrollRoot }) {
       )
     }
     case 'figure':
-      return <FigureBlock documentId={documentId} sectionId={sectionId} version={version} figure={block} scrollRoot={scrollRoot} />
+      return <FigureBlock documentId={documentId} sectionId={sectionId} version={version} suggestion={suggestion} figure={block} scrollRoot={scrollRoot} />
     case 'table':
       return <TableBlock table={block} />
     case 'gap':
@@ -194,18 +206,317 @@ function Block({ block, documentId, sectionId, version, scrollRoot }) {
   }
 }
 
-function DocumentBody({ view, scrollRoot }) {
+const reviewStyle = {
+  margin: '12px 0 0', padding: '10px 12px', borderRadius: '8px', fontSize: '13px', lineHeight: 1.5,
+  background: '#F6F8FA', border: '1px solid #D0D7DE',
+}
+const suggestionStyle = { ...reviewStyle, background: '#F0FAF8', border: '1px solid #8CCFC3' }
+const quoteStyle = { borderLeft: '3px solid #8CCFC3', padding: '0 8px', margin: '4px 0', color: '#57606a', fontStyle: 'italic' }
+const chipStyle = {
+  display: 'inline-block', fontSize: '11px', padding: '0 6px', borderRadius: '9px', marginRight: '6px',
+  background: '#E7ECF0', color: '#404040',
+}
+const rowStyle = { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '6px' }
+const alertStyle = { fontSize: '12px', color: 'var(--error)' }
+const STARTED = 'Rewrite started. It gets any data the comment needs first, so it can take a few minutes; you can leave this page.'
+const MAX_QUOTE = 1000
+
+// The text selected inside `element`, as a comment's quote; '' when the selection is elsewhere or empty.
+function selectedIn(element) {
+  const selection = window.getSelection?.()
+  if (!element || !selection || selection.isCollapsed || selection.rangeCount === 0) return ''
+  if (!element.contains(selection.anchorNode) || !element.contains(selection.focusNode)) return ''
+  return selection.toString().replace(/\s+/g, ' ').trim().slice(0, MAX_QUOTE)
+}
+
+async function startRewrite(documentId, commentId) {
+  await rewriteFromComment({ apiBase: API_BASE, documentId, commentId, fetcher: apiFetch })
+  return { text: STARTED, error: false }
+}
+
+function CommentForm({ documentId, sectionId, quote, rewriting, onChanged, onCancel }) {
+  const [body, setBody] = useState('')
+  const [category, setCategory] = useState('')
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+
+  async function save(rewrite) {
+    setBusy(rewrite ? 'rewrite' : 'save')
+    setError(null)
+    let made
+    try {
+      made = await addComment({
+        apiBase: API_BASE, documentId, sectionId, body: body.trim(), quote, category: category || null, fetcher: apiFetch,
+      })
+    } catch (failure) {
+      setBusy(null)
+      setError(failure.message || 'Saving the comment failed')
+      return
+    }
+    if (!rewrite) return onChanged(sectionId, null)
+    try {
+      onChanged(sectionId, await startRewrite(documentId, made.id))
+    } catch (failure) {
+      // The comment is kept; say why the rewrite did not start.
+      onChanged(sectionId, { text: failure.message || 'Rewriting the section failed', error: true })
+    }
+  }
+
+  return (
+    <div style={reviewStyle}>
+      {quote && <div style={quoteStyle}>“{quote}”</div>}
+      <textarea
+        value={body} onChange={e => setBody(e.target.value)} rows={3} maxLength={2000} autoFocus disabled={!!busy}
+        placeholder="What should change in this section?"
+        style={{ width: '100%', boxSizing: 'border-box', font: 'inherit', padding: '6px 8px', borderRadius: '6px', border: '1px solid #D0D7DE', resize: 'vertical' }}
+      />
+      <div style={rowStyle}>
+        <select value={category} onChange={e => setCategory(e.target.value)} disabled={!!busy} style={{ ...smallButtonStyle, fontWeight: 400 }}>
+          <option value="">No category</option>
+          {COMMENT_CATEGORIES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <span style={{ flex: 1 }} />
+        <button type="button" onClick={onCancel} disabled={!!busy} style={smallButtonStyle}>Cancel</button>
+        <button type="button" onClick={() => save(false)} disabled={!!busy || !body.trim()} style={smallButtonStyle}>Save comment</button>
+        <button
+          type="button" onClick={() => save(true)} disabled={!!busy || !body.trim() || rewriting} style={primaryButtonStyle}
+          title={rewriting ? 'This section already has a rewrite under way' : undefined}
+        >
+          {busy === 'rewrite' ? 'Starting…' : 'Save and rewrite'}
+        </button>
+      </div>
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+    </div>
+  )
+}
+
+function CommentItem({ documentId, sectionId, comment, rewriting, onChanged }) {
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+
+  async function act(kind) {
+    setBusy(kind)
+    setError(null)
+    try {
+      if (kind === 'rewrite') {
+        onChanged(sectionId, await startRewrite(documentId, comment.id))
+      } else {
+        await resolveComment({ apiBase: API_BASE, documentId, commentId: comment.id, fetcher: apiFetch })
+        onChanged(sectionId, null)
+      }
+    } catch (failure) {
+      setError(failure.message || 'That failed')
+    }
+    setBusy(null)
+  }
+
+  const resolved = comment.status === 'resolved'
+  return (
+    <div style={{ padding: '6px 0', borderTop: '1px solid #E1E4E8', opacity: resolved ? 0.7 : 1 }}>
+      {comment.category && <span style={chipStyle}>{categoryLabel(comment.category)}</span>}
+      {resolved && <span style={chipStyle}>Resolved</span>}
+      {comment.quote && <div style={quoteStyle}>“{comment.quote}”</div>}
+      <div style={{ whiteSpace: 'pre-wrap' }}>{comment.body}</div>
+      {!resolved && (
+        <div style={rowStyle}>
+          <span style={{ flex: 1 }} />
+          <button type="button" onClick={() => act('resolve')} disabled={!!busy} style={smallButtonStyle}>Resolve</button>
+          <button
+            type="button" onClick={() => act('rewrite')} disabled={!!busy || rewriting} style={primaryButtonStyle}
+            title={rewriting ? 'This section already has a rewrite under way' : undefined}
+          >
+            {busy === 'rewrite' ? 'Starting…' : 'Rewrite section'}
+          </button>
+        </div>
+      )}
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+    </div>
+  )
+}
+
+// A rewrite under way: what it is doing, the question it stopped on, and Stop. An ended one says why it made no
+// suggestion, or what it could not fetch while its suggestion waits.
+function RewritePanel({ documentId, section, rewrite, comment, onChanged }) {
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+
+  async function act(kind, answer) {
+    setBusy(kind)
+    setError(null)
+    try {
+      if (kind === 'answer') {
+        await answerRewrite({ apiBase: API_BASE, documentId, rewriteId: rewrite.id, answer, fetcher: apiFetch })
+      } else {
+        await cancelRewrite({ apiBase: API_BASE, documentId, rewriteId: rewrite.id, fetcher: apiFetch })
+      }
+      onChanged(section.id, kind === 'cancel' ? { text: 'Rewrite stopped. Runs it started stay in the chat.', error: false } : null)
+    } catch (failure) {
+      setError(failure.message || 'That failed')
+    }
+    setBusy(null)
+  }
+
+  const pending = rewrite.suggestionId && section.suggestions.some(s => s.id === rewrite.suggestionId)
+  if (!rewrite.active) {
+    if (rewrite.status === 'failed' && rewrite.reason && comment?.status === 'open') {
+      return <div role="alert" style={{ ...reviewStyle, color: 'var(--error)' }}>The last rewrite made no suggestion: {rewrite.reason}</div>
+    }
+    if (rewrite.status === 'done' && rewrite.reason && pending) {
+      return <div style={{ ...noticeStyle, background: '#FFF2CC', borderColor: '#E0C46C' }}>Not all the data could be fetched: {rewrite.reason}</div>
+    }
+    return null
+  }
+  return (
+    <div role="status" style={suggestionStyle}>
+      <div style={{ ...rowStyle, marginTop: 0 }}>
+        <strong style={{ color: '#0f766e' }}>Rewriting</strong>
+        <span style={{ flex: 1, minWidth: 0, color: '#57606a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {comment ? `for “${comment.body}”` : ''}
+        </span>
+        <button type="button" onClick={() => act('cancel')} disabled={!!busy} style={smallButtonStyle}>Stop</button>
+      </div>
+      <div style={{ marginTop: '4px' }}>{rewriteStatusText(rewrite)}</div>
+      {rewrite.status === 'asking' && rewrite.reason && <div role="alert" style={alertStyle}>{rewrite.reason}</div>}
+      {rewrite.question && (
+        <div style={{ marginTop: '8px' }}>
+          {busy === 'answer'
+            ? <div style={{ color: '#57606a' }}>Sending…</div>
+            : <QuestionPicker key={`${rewrite.question.runId}:${rewrite.question.step}`} question={rewrite.question} onAnswer={request => act('answer', request.answer)} />}
+        </div>
+      )}
+      {rewrite.status === 'asking' && !rewrite.question && (
+        <div style={{ marginTop: '6px' }}>This question can only be answered in the chat; stop the rewrite, answer it there, then rewrite again.</div>
+      )}
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+    </div>
+  )
+}
+
+function SuggestionPanel({ documentId, section, suggestion, comment, scrollRoot, onChanged }) {
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+
+  async function decide(accept) {
+    setBusy(accept ? 'accept' : 'reject')
+    setError(null)
+    try {
+      await decideSuggestion({ apiBase: API_BASE, documentId, suggestionId: suggestion.id, accept, fetcher: apiFetch })
+      onChanged(section.id, accept ? { text: 'The suggestion is now the section’s text.', error: false } : null)
+    } catch (failure) {
+      setBusy(null)
+      setError(failure.message || 'That failed')
+    }
+  }
+
+  return (
+    <div style={suggestionStyle}>
+      <div style={{ ...rowStyle, marginTop: 0 }}>
+        <strong style={{ color: '#0f766e' }}>Suggested rewrite</strong>
+        <span style={{ flex: 1, minWidth: 0, color: '#57606a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {comment ? `for “${comment.body}”` : ''}
+        </span>
+        <button type="button" onClick={() => decide(false)} disabled={!!busy} style={smallButtonStyle}>Reject</button>
+        {!suggestion.stale && (
+          <button type="button" onClick={() => decide(true)} disabled={!!busy} style={primaryButtonStyle}>Accept</button>
+        )}
+      </div>
+      {suggestion.stale && <div style={noticeStyle}>The section changed after this was written, so it can only be rejected.</div>}
+      {suggestion.flagged > 0 && (
+        <div style={noticeStyle}>Highlighted numbers were typed by the writer, not drawn from a finding; check them before accepting.</div>
+      )}
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+      <div style={{ background: '#fff', borderRadius: '6px', padding: '8px 12px', marginTop: '8px', fontSize: '14px', lineHeight: 1.6 }}>
+        {suggestion.blocks.map((block, i) => (
+          <Block key={i} block={block} documentId={documentId} sectionId={section.id} suggestion={suggestion.id} scrollRoot={scrollRoot} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function SectionReview({ documentId, section, textRef, scrollRoot, note, onChanged }) {
+  const [quote, setQuote] = useState(null)
+  const [showResolved, setShowResolved] = useState(false)
+  const open = section.comments.filter(c => c.status === 'open')
+  const resolved = section.comments.filter(c => c.status === 'resolved')
+  const byId = Object.fromEntries(section.comments.map(c => [c.id, c]))
+  const rewrite = section.rewrite
+  const rewriting = !!rewrite?.active
+  // The form closes once its comment is saved; the page stays mounted across the reload that follows.
+  const saved = (sectionId, note) => {
+    setQuote(null)
+    onChanged(sectionId, note)
+  }
+  return (
+    <div>
+      {section.suggestions.map(suggestion => (
+        <SuggestionPanel
+          key={suggestion.id} documentId={documentId} section={section} suggestion={suggestion}
+          comment={suggestion.commentId ? byId[suggestion.commentId] : null} scrollRoot={scrollRoot} onChanged={onChanged}
+        />
+      ))}
+      {rewrite && (
+        <RewritePanel
+          documentId={documentId} section={section} rewrite={rewrite}
+          comment={rewrite.commentId ? byId[rewrite.commentId] : null} onChanged={onChanged}
+        />
+      )}
+      {note && !(rewrite && note.text === STARTED) && <div role={note.error ? 'alert' : 'status'} style={{ ...reviewStyle, color: note.error ? 'var(--error)' : '#0f766e' }}>{note.text}</div>}
+      {(open.length > 0 || (showResolved && resolved.length > 0)) && (
+        <div style={reviewStyle}>
+          <strong style={{ fontSize: '12px' }}>Comments</strong>
+          {open.map(c => <CommentItem key={c.id} documentId={documentId} sectionId={section.id} comment={c} rewriting={rewriting} onChanged={onChanged} />)}
+          {showResolved && resolved.map(c => <CommentItem key={c.id} documentId={documentId} sectionId={section.id} comment={c} rewriting={rewriting} onChanged={onChanged} />)}
+        </div>
+      )}
+      {quote !== null
+        ? <CommentForm documentId={documentId} sectionId={section.id} quote={quote} rewriting={rewriting} onChanged={saved} onCancel={() => setQuote(null)} />
+        : (
+          <div style={{ ...rowStyle, justifyContent: 'flex-end' }}>
+            {resolved.length > 0 && (
+              <button type="button" onClick={() => setShowResolved(v => !v)} style={{ ...smallButtonStyle, border: 'none', background: 'none' }}>
+                {showResolved ? 'Hide resolved' : `${resolved.length} resolved`}
+              </button>
+            )}
+            <button
+              type="button" style={smallButtonStyle} title="Select text in the section first to comment on that part"
+              // Read on mouse down, before the click can move the selection.
+              onMouseDown={() => setQuote(selectedIn(textRef.current))}
+              onClick={() => setQuote(q => q ?? selectedIn(textRef.current))}
+            >Comment</button>
+          </div>
+        )}
+    </div>
+  )
+}
+
+function DocumentSection({ documentId, section, scrollRoot, note, onChanged }) {
+  const textRef = useRef(null)
+  return (
+    <section style={{ marginBottom: '22px' }}>
+      <div ref={textRef}>
+        <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
+        {section.blocks.map((block, i) => (
+          // Keyed by version too, so a rewritten section's figures start afresh.
+          <Block key={`${section.version}:${i}`} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
+        ))}
+        {section.notice && <div style={noticeStyle}>{section.notice}</div>}
+      </div>
+      <SectionReview
+        documentId={documentId} section={section} textRef={textRef} scrollRoot={scrollRoot} note={note} onChanged={onChanged}
+      />
+    </section>
+  )
+}
+
+function DocumentBody({ view, scrollRoot, notes, onChanged }) {
   return (
     <article style={paperStyle}>
       <h1 style={{ fontSize: '24px', margin: '0 0 22px', lineHeight: 1.25 }}>{view.title}</h1>
       {view.sections.map(section => (
-        <section key={section.id} style={{ marginBottom: '22px' }}>
-          <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
-          {section.blocks.map((block, i) => (
-            <Block key={i} block={block} documentId={view.id} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
-          ))}
-          {section.notice && <div style={noticeStyle}>{section.notice}</div>}
-        </section>
+        <DocumentSection
+          key={section.id} documentId={view.id} section={section} scrollRoot={scrollRoot} note={notes[section.id]} onChanged={onChanged}
+        />
       ))}
     </article>
   )
@@ -233,10 +544,18 @@ function DownloadButton({ documentId, title }) {
   )
 }
 
-/* A document read-only in the centre pane: a bar with Refresh and Download Word over the scrolling page. */
+/* A document in the centre pane: a bar with Refresh and Download Word over the scrolling page, where each section
+   takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
+   when a run has a question), and shows suggested rewrites to accept or reject. */
 export default function DocumentViewer({ documentId, title }) {
   const scrollRoot = useRef(null)
   const [nonce, setNonce] = useState(0)
+  // A line per section saying how its last comment or rewrite went, kept across reloads.
+  const [notes, setNotes] = useState({})
+  const changed = useCallback((sectionId, note) => {
+    setNotes(prev => ({ ...prev, [sectionId]: note }))
+    setNonce(n => n + 1)
+  }, [])
   const [loaded, setLoaded] = useState({ key: null, view: null, error: null })
   const key = `${documentId}:${nonce}`
   const loading = loaded.key !== key
@@ -250,6 +569,15 @@ export default function DocumentViewer({ documentId, title }) {
   }, [documentId, key])
 
   const view = loaded.view?.id === documentId ? loaded.view : null
+  const running = !loading && rewriteRunning(view)
+
+  // While a rewrite works on its own, the page reloads every so often to show how it is going.
+  useEffect(() => {
+    if (!running) return undefined
+    const timer = setTimeout(() => setNonce(n => n + 1), REWRITE_POLL_MS)
+    return () => clearTimeout(timer)
+  }, [running, key])
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       <div style={{
@@ -264,7 +592,7 @@ export default function DocumentViewer({ documentId, title }) {
       </div>
       <div ref={scrollRoot} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '22px', background: 'var(--bg-secondary)' }}>
         {loaded.error && !loading && <div role="alert" style={{ ...noticeStyle, maxWidth: '780px', margin: '0 auto 12px' }}>{loaded.error}</div>}
-        {view && <DocumentBody key={loaded.key} view={view} scrollRoot={scrollRoot} />}
+        {view && <DocumentBody view={view} scrollRoot={scrollRoot} notes={notes} onChanged={changed} />}
       </div>
     </div>
   )

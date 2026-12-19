@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  addComment,
+  answerRewrite,
+  cancelRewrite,
+  categoryLabel,
+  decideSuggestion,
   documentFigureUrl,
   documentViewUrl,
   fetchDocumentFigure,
@@ -9,6 +14,10 @@ import {
   findingSource,
   normalizeDocumentView,
   normalizeFigure,
+  resolveComment,
+  rewriteFromComment,
+  rewriteRunning,
+  rewriteStatusText,
   updatedLabel,
 } from '../src/utils/documentView.js'
 
@@ -106,4 +115,89 @@ test('the updated label is empty for a bad date', () => {
   assert.equal(updatedLabel('', 'en-GB'), '')
   assert.equal(updatedLabel('not a date', 'en-GB'), '')
   assert.match(updatedLabel('2026-12-18T14:05:00Z', 'en-GB'), /^Updated 18 Dec 2026/)
+})
+
+
+test('a figure of a suggestion is asked for by the suggestion, not the version', () => {
+  assert.equal(documentFigureUrl('/api', 'd', 's', 0, 3, 'rev 1'), '/api/documents/d/sections/s/figures/0?suggestion=rev%201')
+})
+
+test('a section keeps its comments and suggestions and drops what is malformed', () => {
+  const [section] = normalizeDocumentView({
+    id: 'd', sections: [{
+      id: 's1',
+      comments: [
+        { id: 'c1', body: 'Too thin.', quote: 'peak', category: 'missing-evidence', status: 'open', created_at: 'x' },
+        { id: 'c2', body: 'Done.', quote: '', category: 'rude', status: 'resolved' },
+        { body: 'no id' },
+      ],
+      suggestions: [
+        { id: 'r1', comment_id: 'c1', stale: true, flagged: 2, blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'New.' }] }, { type: 'mystery' }] },
+        null,
+      ],
+    }],
+  }).sections
+  assert.deepEqual(section.comments, [
+    { id: 'c1', body: 'Too thin.', quote: 'peak', category: 'missing-evidence', status: 'open', createdAt: 'x' },
+    { id: 'c2', body: 'Done.', quote: null, category: null, status: 'resolved', createdAt: '' },
+  ])
+  assert.equal(section.suggestions.length, 1)
+  const [suggestion] = section.suggestions
+  assert.deepEqual([suggestion.id, suggestion.commentId, suggestion.stale, suggestion.flagged], ['r1', 'c1', true, 2])
+  assert.equal(suggestion.blocks.length, 1)
+  assert.equal(categoryLabel('wording'), 'Wording')
+  assert.equal(categoryLabel('rude'), '')
+  assert.deepEqual(normalizeDocumentView({ sections: [{ id: 's' }] }).sections[0].comments, [])
+})
+
+test('comments, rewrites and decisions post to their routes', async () => {
+  const sent = []
+  const fetcher = async (url, options) => {
+    sent.push([url, options?.method, options?.body ? JSON.parse(options.body) : undefined])
+    if (url.endsWith('/rewrite') || url.endsWith('/answer') || url.endsWith('/cancel')) return reply({ id: 'rwr_1', comment_id: 'c1', status: 'fetching', runs: 0 })
+    if (url.endsWith('/accept')) return reply({ detail: 'The section has changed' }, { ok: false, status: 409 })
+    return reply({ id: 'c1', status: 'open' })
+  }
+  const base = { apiBase: '/api', documentId: 'd', fetcher }
+  assert.equal((await addComment({ ...base, sectionId: 's', body: 'Fix it', quote: 'peak', category: 'wording' })).id, 'c1')
+  await addComment({ ...base, sectionId: 's', body: 'Plain' })
+  await resolveComment({ ...base, commentId: 'c1' })
+  assert.deepEqual(await rewriteFromComment({ ...base, commentId: 'c1' }), {
+    id: 'rwr_1', commentId: 'c1', status: 'fetching', active: true, question: null, reason: null, suggestionId: null, runs: 0,
+  })
+  await answerRewrite({ ...base, rewriteId: 'rwr_1', answer: { run_id: 'run_1', step: 'pick', value: 'All' } })
+  await cancelRewrite({ ...base, rewriteId: 'rwr_1' })
+  await decideSuggestion({ ...base, suggestionId: 'r1', accept: false })
+  await assert.rejects(decideSuggestion({ ...base, suggestionId: 'r1', accept: true }), /The section has changed/)
+  assert.deepEqual(sent, [
+    ['/api/documents/d/sections/s/comments', 'POST', { body: 'Fix it', quote: 'peak', category: 'wording' }],
+    ['/api/documents/d/sections/s/comments', 'POST', { body: 'Plain' }],
+    ['/api/documents/d/comments/c1/resolve', 'POST', undefined],
+    ['/api/documents/d/comments/c1/rewrite', 'POST', undefined],
+    ['/api/documents/d/rewrites/rwr_1/answer', 'POST', { run_id: 'run_1', step: 'pick', value: 'All' }],
+    ['/api/documents/d/rewrites/rwr_1/cancel', 'POST', undefined],
+    ['/api/documents/d/suggestions/r1/reject', 'POST', undefined],
+    ['/api/documents/d/suggestions/r1/accept', 'POST', undefined],
+  ])
+})
+
+test('a section keeps its latest rewrite; the page reloads itself only while one works without the person', () => {
+  const question = { run_id: 'run_1', step: 'pick', kind: 'pick_one', question: 'Which monitors?', options: ['All', 'Urban'] }
+  const view = normalizeDocumentView({
+    id: 'd', sections: [
+      { id: 's1', rewrite: { id: 'rwr_1', comment_id: 'c1', status: 'asking', question, runs: 1 } },
+      { id: 's2', rewrite: { id: 'rwr_2', status: 'done', reason: 'Still downloading.', suggestion_id: 'rev_1', question } },
+      { id: 's3', rewrite: { id: 'rwr_3', status: 'lost' } },
+    ],
+  })
+  const [asking, done, unknown] = view.sections.map(s => s.rewrite)
+  assert.deepEqual(asking.question, { runId: 'run_1', step: 'pick', kind: 'pick_one', text: 'Which monitors?', options: ['All', 'Urban'], items: [] })
+  assert.equal(asking.active, true)
+  assert.deepEqual([done.active, done.question, done.reason, done.suggestionId], [false, null, 'Still downloading.', 'rev_1'])
+  assert.equal(unknown, null)
+  assert.equal(rewriteRunning(view), false)
+  view.sections[0].rewrite = { ...asking, status: 'waiting' }
+  assert.equal(rewriteRunning(view), true)
+  assert.match(rewriteStatusText(view.sections[0].rewrite), /^Waiting on downloads for 1 run…/)
+  assert.equal(rewriteStatusText(done), '')
 })

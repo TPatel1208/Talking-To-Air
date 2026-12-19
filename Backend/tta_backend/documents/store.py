@@ -15,19 +15,35 @@ from typing import Any, get_args
 from psycopg.types.json import Jsonb
 
 from tta_backend.documents.model import (
+    ACTIVE_REWRITE,
+    MAX_COMMENT_CHARS,
+    MAX_QUOTE_CHARS,
     AuthorKind,
+    Comment,
+    CommentAuthor,
+    CommentCategory,
+    CommentNotFound,
     Document,
     DocumentNotFound,
     DuplicateSectionKey,
+    NotASuggestion,
     Revision,
     RevisionNotFound,
+    RewriteBusy,
+    RewriteClosed,
+    RewriteJob,
+    RewriteNotFound,
+    RewriteStatus,
     Section,
     SectionLeased,
     SectionLocked,
     SectionNotFound,
     SectionStatus,
+    SuggestionStale,
+    new_comment_id,
     new_document_id,
     new_revision_id,
+    new_rewrite_id,
     new_section_id,
 )
 from tta_backend.documents.nodes import SECTION_KEY_PATTERN, GapNode, SectionBody
@@ -49,6 +65,8 @@ def _now() -> datetime.datetime:
 
 
 _AUTHOR_KINDS = frozenset(get_args(AuthorKind))
+_COMMENT_AUTHORS = frozenset(get_args(CommentAuthor))
+_CATEGORIES = frozenset(get_args(CommentCategory))
 _MODES = frozenset(get_args(ModeKind))
 _KEY = re.compile(SECTION_KEY_PATTERN)
 
@@ -94,6 +112,47 @@ def _check_author(author_kind: str) -> None:
         raise ValueError(f"unknown author_kind: {author_kind!r}")
 
 
+def _comment_parts(
+    body: str, quote: str | None, category: str | None, author_kind: str,
+) -> tuple[str, str | None]:
+    """The comment's body and quote, trimmed, with an empty quote as None; ValueError for any part that does not fit."""
+    if author_kind not in _COMMENT_AUTHORS:
+        raise ValueError(f"unknown comment author_kind: {author_kind!r}")
+    if category is not None and category not in _CATEGORIES:
+        raise ValueError(f"unknown comment category: {category!r}")
+    body = body.strip()
+    if not body:
+        raise ValueError("a comment needs some text")
+    if len(body) > MAX_COMMENT_CHARS:
+        raise ValueError(f"a comment holds at most {MAX_COMMENT_CHARS} characters")
+    quote = (quote or "").strip() or None
+    if quote is not None and len(quote) > MAX_QUOTE_CHARS:
+        raise ValueError(f"a quote holds at most {MAX_QUOTE_CHARS} characters")
+    _check_text(body, quote)
+    return body, quote
+
+
+_REWRITE_STATUSES = frozenset(get_args(RewriteStatus))
+# A process works on these; a person answers a rewrite that is asking.
+_STALE_WHEN_QUIET = ("fetching", "waiting", "writing")
+_MAX_REWRITE_REASON_CHARS = 4000
+
+
+def _check_rewrite(
+    status: str, run_ids: Sequence[str] | None, question: dict[str, Any] | None, reason: str | None,
+) -> None:
+    if status not in _REWRITE_STATUSES:
+        raise ValueError(f"unknown rewrite status: {status!r}")
+    if reason is not None and len(reason) > _MAX_REWRITE_REASON_CHARS:
+        raise ValueError(f"a rewrite's reason holds at most {_MAX_REWRITE_REASON_CHARS} characters")
+    _check_text(reason, *(run_ids or ()))
+    _check_json(question)
+
+
+def _copied(job: RewriteJob) -> RewriteJob:
+    return dataclasses.replace(job, question=json.loads(json.dumps(job.question)) if job.question is not None else None)
+
+
 def _status_for(body: SectionBody, current: SectionStatus) -> SectionStatus:
     """``gap`` for a body that is only gaps, else ``draft``; an empty body is a draft; excluded stays excluded."""
     if current == "excluded":
@@ -116,6 +175,9 @@ class InMemoryDocumentStore:
         # Revisions in the order they were added; bodies as JSON text so reads never alias.
         self._revisions: dict[str, Revision] = {}
         self._bodies: dict[str, str] = {}
+        # Comments and rewrites in the order they were added.
+        self._comments: dict[str, Comment] = {}
+        self._rewrites: dict[str, RewriteJob] = {}
 
     def _document(self, user_id: str, document_id: str) -> Document:
         document = self._documents.get(document_id)
@@ -219,34 +281,178 @@ class InMemoryDocumentStore:
 
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
-        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+        author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
+        comment_id: str | None = None,
     ) -> Revision:
         _check_author(author_kind)
         body_json = body.to_json()
         _check_json(body_json)
         _check_text(*run_ids)
         section = self._section(user_id, section_id)
+        if comment_id is not None:
+            comment = self._comments.get(comment_id)
+            if comment is None or comment.section_id != section_id:
+                raise CommentNotFound(comment_id)
         if section.locked_by_user is not None and author_kind != "user":
             raise SectionLocked(section_id)
-        committed = section.version == base_version
+        committed = section.version == base_version and not suggest
         revision = Revision(
             id=new_revision_id(), section_id=section_id,
             version=base_version + 1 if committed else None, base_version=base_version,
             body=body, state="committed" if committed else "suggested", author_kind=author_kind,
-            run_ids=tuple(run_ids), user_id=user_id, created_at=_now(),
+            run_ids=tuple(run_ids), user_id=user_id, created_at=_now(), comment_id=comment_id,
         )
         self._revisions[revision.id] = revision
         self._bodies[revision.id] = json.dumps(body_json)
         if committed:
-            if section.current_revision is not None:
-                previous = self._revisions[section.current_revision]
-                self._revisions[previous.id] = dataclasses.replace(previous, state="superseded")
-            self._sections[section_id] = dataclasses.replace(
-                section, current_revision=revision.id, version=base_version + 1, status=_status_for(body, section.status),
-            )
-            document = self._documents[section.document_id]
-            self._documents[document.id] = dataclasses.replace(document, updated_at=revision.created_at)
+            self._commit(section, revision, revision.created_at)
         return self._revision(revision.id)
+
+    def _commit(self, section: Section, revision: Revision, at: datetime.datetime) -> None:
+        """Make ``revision`` the section's current text at the version after the section's, the document updated ``at``."""
+        if section.current_revision is not None:
+            previous = self._revisions[section.current_revision]
+            self._revisions[previous.id] = dataclasses.replace(previous, state="superseded")
+        version = section.version + 1
+        self._revisions[revision.id] = dataclasses.replace(revision, state="committed", version=version)
+        self._sections[section.id] = dataclasses.replace(
+            section, current_revision=revision.id, version=version, status=_status_for(revision.body, section.status),
+        )
+        document = self._documents[section.document_id]
+        self._documents[document.id] = dataclasses.replace(document, updated_at=at)
+
+    def _suggestion(self, user_id: str, revision_id: str) -> tuple[Revision, Section]:
+        revision = self._revisions.get(revision_id)
+        if revision is None:
+            raise RevisionNotFound(revision_id)
+        try:
+            section = self._section(user_id, revision.section_id)
+        except SectionNotFound:
+            raise RevisionNotFound(revision_id) from None
+        if revision.state != "suggested":
+            raise NotASuggestion(revision_id, revision.state)
+        return self._revision(revision_id), section
+
+    async def suggestions(self, user_id: str, document_id: str) -> list[Revision]:
+        self._document(user_id, document_id)
+        sections = {s.id for s in self._in_document(document_id)}
+        return [
+            self._revision(r.id) for r in self._revisions.values()
+            if r.section_id in sections and r.state == "suggested"
+        ]
+
+    async def accept_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        revision, section = self._suggestion(user_id, revision_id)
+        if section.version != revision.base_version:
+            raise SuggestionStale(revision_id)
+        self._commit(section, revision, _now())
+        comment = self._comments.get(revision.comment_id) if revision.comment_id is not None else None
+        if comment is not None and comment.status == "open":
+            self._comments[comment.id] = dataclasses.replace(
+                comment, status="resolved", resolved_by_revision=revision_id,
+            )
+        return self._revision(revision_id)
+
+    async def reject_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        revision, _ = self._suggestion(user_id, revision_id)
+        self._revisions[revision_id] = dataclasses.replace(self._revisions[revision_id], state="rejected")
+        return self._revision(revision_id)
+
+    async def add_comment(
+        self, user_id: str, section_id: str, *, body: str, quote: str | None = None,
+        category: CommentCategory | None = None, author_kind: CommentAuthor = "user",
+    ) -> Comment:
+        body, quote = _comment_parts(body, quote, category, author_kind)
+        section = self._section(user_id, section_id)
+        comment = Comment(
+            id=new_comment_id(), section_id=section_id, revision_id=section.current_revision, quote=quote,
+            author_kind=author_kind, user_id=user_id, category=category, body=body, status="open",
+            resolved_by_revision=None, created_at=_now(),
+        )
+        self._comments[comment.id] = comment
+        return comment
+
+    async def get_comment(self, user_id: str, comment_id: str) -> Comment:
+        comment = self._comments.get(comment_id)
+        if comment is None:
+            raise CommentNotFound(comment_id)
+        try:
+            self._section(user_id, comment.section_id)
+        except SectionNotFound:
+            raise CommentNotFound(comment_id) from None
+        return comment
+
+    async def comments(self, user_id: str, document_id: str) -> list[Comment]:
+        self._document(user_id, document_id)
+        sections = {s.id for s in self._in_document(document_id)}
+        return [c for c in self._comments.values() if c.section_id in sections]
+
+    async def resolve_comment(self, user_id: str, comment_id: str) -> Comment:
+        comment = await self.get_comment(user_id, comment_id)
+        if comment.status == "open":
+            comment = dataclasses.replace(comment, status="resolved")
+            self._comments[comment_id] = comment
+        return comment
+
+    def _rewrite(self, user_id: str, rewrite_id: str) -> RewriteJob:
+        job = self._rewrites.get(rewrite_id)
+        if job is None or job.user_id != user_id:
+            raise RewriteNotFound(rewrite_id)
+        try:
+            self._section(user_id, job.section_id)
+        except SectionNotFound:
+            raise RewriteNotFound(rewrite_id) from None
+        return _copied(job)
+
+    async def start_rewrite(self, user_id: str, comment_id: str) -> RewriteJob:
+        comment = await self.get_comment(user_id, comment_id)
+        if any(j.section_id == comment.section_id and j.status in ACTIVE_REWRITE for j in self._rewrites.values()):
+            raise RewriteBusy(comment.section_id)
+        now = _now()
+        job = RewriteJob(
+            id=new_rewrite_id(), comment_id=comment_id, section_id=comment.section_id, user_id=user_id,
+            status="fetching", started_at=now, updated_at=now,
+        )
+        self._rewrites[job.id] = job
+        return _copied(job)
+
+    async def get_rewrite(self, user_id: str, rewrite_id: str) -> RewriteJob:
+        return self._rewrite(user_id, rewrite_id)
+
+    async def rewrites(self, user_id: str, document_id: str) -> list[RewriteJob]:
+        self._document(user_id, document_id)
+        sections = {s.id for s in self._in_document(document_id)}
+        return [_copied(j) for j in self._rewrites.values() if j.section_id in sections]
+
+    async def update_rewrite(
+        self, user_id: str, rewrite_id: str, status: RewriteStatus, *, run_ids: Sequence[str] | None = None,
+        question: dict[str, Any] | None = None, reason: str | None = None, suggestion_id: str | None = None,
+        expect: RewriteStatus | None = None,
+    ) -> RewriteJob:
+        _check_rewrite(status, run_ids, question, reason)
+        job = self._rewrite(user_id, rewrite_id)
+        if job.status not in ACTIVE_REWRITE or (expect is not None and job.status != expect):
+            raise RewriteClosed(rewrite_id, job.status)
+        updated = dataclasses.replace(
+            job, status=status, run_ids=job.run_ids if run_ids is None else tuple(run_ids),
+            question=json.loads(json.dumps(question)) if question is not None else None, reason=reason,
+            suggestion_id=suggestion_id, updated_at=_now(),
+        )
+        self._rewrites[rewrite_id] = updated
+        return _copied(updated)
+
+    async def touch_rewrite(self, user_id: str, rewrite_id: str) -> None:
+        job = self._rewrite(user_id, rewrite_id)
+        if job.status in ACTIVE_REWRITE:
+            self._rewrites[rewrite_id] = dataclasses.replace(job, updated_at=_now())
+
+    async def stop_stale_rewrites(self, reason: str, *, before: datetime.datetime) -> int:
+        stopped = [j for j in self._rewrites.values() if j.status in _STALE_WHEN_QUIET and j.updated_at < before]
+        for job in stopped:
+            self._rewrites[job.id] = dataclasses.replace(
+                job, status="failed", question=None, reason=reason, updated_at=_now(),
+            )
+        return len(stopped)
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         _check_text(run_id)
@@ -327,6 +533,49 @@ _TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS section_revisions_by_section ON section_revisions (section_id, seq)",
+    # Added after the table was first created, so older databases gain it here.
+    "ALTER TABLE section_revisions ADD COLUMN IF NOT EXISTS comment_id TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS section_comments (
+        id TEXT PRIMARY KEY,
+        seq BIGSERIAL,
+        section_id TEXT NOT NULL REFERENCES document_sections (id) ON DELETE CASCADE,
+        revision_id TEXT,
+        quote TEXT,
+        author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'reviewer')),
+        user_id TEXT NOT NULL,
+        category TEXT CHECK (category IN
+            ('wrong-number', 'wrong-method', 'missing-evidence', 'wording', 'other')),
+        body TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+        resolved_by_revision TEXT,
+        created_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS section_comments_by_section ON section_comments (section_id, seq)",
+    """
+    CREATE TABLE IF NOT EXISTS section_rewrites (
+        id TEXT PRIMARY KEY,
+        seq BIGSERIAL,
+        comment_id TEXT NOT NULL REFERENCES section_comments (id) ON DELETE CASCADE,
+        section_id TEXT NOT NULL REFERENCES document_sections (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN
+            ('fetching', 'waiting', 'asking', 'writing', 'done', 'failed', 'cancelled')),
+        run_ids TEXT[] NOT NULL DEFAULT '{}',
+        question JSONB,
+        reason TEXT,
+        suggestion_id TEXT,
+        started_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS section_rewrites_by_section ON section_rewrites (section_id, seq)",
+    # At most one rewrite under way per section, whatever reaches the table.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS section_rewrites_one_active ON section_rewrites (section_id)
+    WHERE status IN ('fetching', 'waiting', 'asking', 'writing')
+    """,
 )
 
 
@@ -343,7 +592,11 @@ _SECTION_COLUMNS = (
 )
 _REVISION_COLUMNS = (
     "r.id, r.section_id, r.version, r.base_version, r.body, r.state, r.author_kind, r.run_ids, "
-    "r.user_id, r.created_at"
+    "r.user_id, r.created_at, r.comment_id"
+)
+_COMMENT_COLUMNS = (
+    "c.id, c.section_id, c.revision_id, c.quote, c.author_kind, c.user_id, c.category, c.body, c.status, "
+    "c.resolved_by_revision, c.created_at"
 )
 
 
@@ -366,8 +619,75 @@ def _revision_from_row(row: Sequence[Any]) -> Revision:
     return Revision(
         id=row[0], section_id=row[1], version=row[2], base_version=row[3],
         body=SectionBody.model_validate(row[4]), state=row[5], author_kind=row[6],
-        run_ids=tuple(row[7]), user_id=row[8], created_at=row[9],
+        run_ids=tuple(row[7]), user_id=row[8], created_at=row[9], comment_id=row[10],
     )
+
+
+_REWRITE_COLUMNS = (
+    "w.id, w.comment_id, w.section_id, w.user_id, w.status, w.run_ids, w.question, w.reason, w.suggestion_id, "
+    "w.started_at, w.updated_at"
+)
+
+
+def _rewrite_from_row(row: Sequence[Any]) -> RewriteJob:
+    return RewriteJob(
+        id=row[0], comment_id=row[1], section_id=row[2], user_id=row[3], status=row[4], run_ids=tuple(row[5]),
+        question=row[6], reason=row[7], suggestion_id=row[8], started_at=row[9], updated_at=row[10],
+    )
+
+
+def _comment_from_row(row: Sequence[Any]) -> Comment:
+    return Comment(
+        id=row[0], section_id=row[1], revision_id=row[2], quote=row[3], author_kind=row[4], user_id=row[5],
+        category=row[6], body=row[7], status=row[8], resolved_by_revision=row[9], created_at=row[10],
+    )
+
+
+async def _lock_document_of_section(conn: Any, user_id: str, section_id: str) -> str | None:
+    """Lock the user's document holding the section; its id, or None when there is none.
+    Locks are taken document first, then section, the order add_section uses too."""
+    cur = await conn.execute(
+        """
+        SELECT d.id FROM documents d JOIN document_sections s ON s.document_id = d.id
+        WHERE s.id = %s AND d.user_id = %s
+        FOR UPDATE OF d
+        """,
+        (section_id, user_id),
+    )
+    row = await cur.fetchone()
+    return None if row is None else str(row[0])
+
+
+async def _lock_section(conn: Any, section_id: str) -> Sequence[Any] | None:
+    """Lock the section; its version, current revision, document id, person holding it and status.
+    Compare-and-commit is atomic: a concurrent writer waits here and then sees the new version."""
+    cur = await conn.execute(
+        """
+        SELECT version, current_revision, document_id, locked_by_user, status
+        FROM document_sections WHERE id = %s FOR UPDATE
+        """,
+        (section_id,),
+    )
+    row: Sequence[Any] | None = await cur.fetchone()
+    return row
+
+
+async def _commit(
+    conn: Any, revision_id: str, section_id: str, document_id: str, previous: str | None, version: int,
+    status: SectionStatus, at: datetime.datetime,
+) -> None:
+    """Make the revision the section's current text at ``version``, the one it replaces superseded, the document
+    updated ``at``."""
+    if previous is not None:
+        await conn.execute("UPDATE section_revisions SET state = 'superseded' WHERE id = %s", (previous,))
+    await conn.execute(
+        "UPDATE section_revisions SET state = 'committed', version = %s WHERE id = %s", (version, revision_id),
+    )
+    await conn.execute(
+        "UPDATE document_sections SET current_revision = %s, version = %s, status = %s WHERE id = %s",
+        (revision_id, version, status, section_id),
+    )
+    await conn.execute("UPDATE documents SET updated_at = %s WHERE id = %s", (at, document_id))
 
 
 class PostgresDocumentStore:
@@ -542,69 +862,345 @@ class PostgresDocumentStore:
 
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
-        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+        author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
+        comment_id: str | None = None,
     ) -> Revision:
         _check_author(author_kind)
         body_json = body.to_json()
         _check_json(body_json)
         _check_text(*run_ids)
         async with self._connect() as conn:
-            # Locks are taken document first, then section, the order add_section uses too.
-            cur = await conn.execute(
-                """
-                SELECT d.id FROM documents d JOIN document_sections s ON s.document_id = d.id
-                WHERE s.id = %s AND d.user_id = %s
-                FOR UPDATE OF d
-                """,
-                (section_id, user_id),
-            )
-            if await cur.fetchone() is None:
+            if await _lock_document_of_section(conn, user_id, section_id) is None:
                 raise SectionNotFound(section_id)
-            # Compare-and-commit is atomic: a concurrent proposal waits here and then sees the new version.
-            cur = await conn.execute(
-                """
-                SELECT version, current_revision, document_id, locked_by_user, status
-                FROM document_sections WHERE id = %s FOR UPDATE
-                """,
-                (section_id,),
-            )
-            locked = await cur.fetchone()
+            locked = await _lock_section(conn, section_id)
             if locked is None:
                 raise SectionNotFound(section_id)
             version, previous, document_id, locked_by_user, status = locked
+            if comment_id is not None:
+                cur = await conn.execute(
+                    "SELECT 1 FROM section_comments WHERE id = %s AND section_id = %s", (comment_id, section_id),
+                )
+                if await cur.fetchone() is None:
+                    raise CommentNotFound(comment_id)
             if locked_by_user is not None and author_kind != "user":
                 raise SectionLocked(section_id)
-            committed = version == base_version
+            committed = version == base_version and not suggest
             revision = Revision(
                 id=new_revision_id(), section_id=section_id,
                 version=base_version + 1 if committed else None, base_version=base_version,
                 body=body, state="committed" if committed else "suggested", author_kind=author_kind,
-                run_ids=tuple(run_ids), user_id=user_id, created_at=_now(),
+                run_ids=tuple(run_ids), user_id=user_id, created_at=_now(), comment_id=comment_id,
             )
             await conn.execute(
                 """
                 INSERT INTO section_revisions
-                    (id, section_id, version, base_version, body, state, author_kind, run_ids, user_id, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::text[], %s, %s)
+                    (id, section_id, version, base_version, body, state, author_kind, run_ids, user_id, created_at,
+                     comment_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::text[], %s, %s, %s)
                 """,
                 (
                     revision.id, section_id, revision.version, base_version, Jsonb(body_json), revision.state,
-                    author_kind, list(run_ids), user_id, revision.created_at,
+                    author_kind, list(run_ids), user_id, revision.created_at, comment_id,
                 ),
             )
             if committed:
-                if previous is not None:
-                    await conn.execute(
-                        "UPDATE section_revisions SET state = 'superseded' WHERE id = %s", (previous,),
-                    )
-                await conn.execute(
-                    "UPDATE document_sections SET current_revision = %s, version = %s, status = %s WHERE id = %s",
-                    (revision.id, base_version + 1, _status_for(body, status), section_id),
-                )
-                await conn.execute(
-                    "UPDATE documents SET updated_at = %s WHERE id = %s", (revision.created_at, document_id),
-                )
+                await _commit(conn, revision.id, section_id, document_id, previous, base_version + 1,
+                              _status_for(body, status), revision.created_at)
         return revision
+
+    async def _suggestion(self, conn: Any, user_id: str, revision_id: str) -> tuple[Revision, tuple[Any, ...]]:
+        """The pending suggestion and its section's locked row (version, current revision, document, lock, status),
+        with the document and section locked in add_revision's order."""
+        cur = await conn.execute(
+            """
+            SELECT d.id FROM documents d
+            JOIN document_sections s ON s.document_id = d.id
+            JOIN section_revisions r ON r.section_id = s.id
+            WHERE r.id = %s AND d.user_id = %s
+            FOR UPDATE OF d
+            """,
+            (revision_id, user_id),
+        )
+        if await cur.fetchone() is None:
+            raise RevisionNotFound(revision_id)
+        cur = await conn.execute(
+            f"SELECT {_REVISION_COLUMNS} FROM section_revisions r WHERE r.id = %s", (revision_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise RevisionNotFound(revision_id)
+        revision = _revision_from_row(row)
+        locked = await _lock_section(conn, revision.section_id)
+        if locked is None:
+            raise RevisionNotFound(revision_id)
+        if revision.state != "suggested":
+            raise NotASuggestion(revision_id, revision.state)
+        return revision, tuple(locked)
+
+    async def suggestions(self, user_id: str, document_id: str) -> list[Revision]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                f"""
+                SELECT {_REVISION_COLUMNS} FROM section_revisions r
+                JOIN document_sections s ON s.id = r.section_id
+                WHERE s.document_id = %s AND r.state = 'suggested'
+                ORDER BY r.seq
+                """,
+                (document_id,),
+            )
+            rows = await cur.fetchall()
+        return [_revision_from_row(row) for row in rows]
+
+    async def accept_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        async with self._connect() as conn:
+            revision, (version, previous, document_id, _, status) = await self._suggestion(conn, user_id, revision_id)
+            if version != revision.base_version:
+                raise SuggestionStale(revision_id)
+            await _commit(conn, revision_id, revision.section_id, document_id, previous, version + 1,
+                          _status_for(revision.body, status), _now())
+            if revision.comment_id is not None:
+                await conn.execute(
+                    """
+                    UPDATE section_comments SET status = 'resolved', resolved_by_revision = %s
+                    WHERE id = %s AND status = 'open'
+                    """,
+                    (revision_id, revision.comment_id),
+                )
+        return dataclasses.replace(revision, state="committed", version=version + 1)
+
+    async def reject_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        async with self._connect() as conn:
+            revision, _ = await self._suggestion(conn, user_id, revision_id)
+            await conn.execute("UPDATE section_revisions SET state = 'rejected' WHERE id = %s", (revision_id,))
+        return dataclasses.replace(revision, state="rejected")
+
+    async def add_comment(
+        self, user_id: str, section_id: str, *, body: str, quote: str | None = None,
+        category: CommentCategory | None = None, author_kind: CommentAuthor = "user",
+    ) -> Comment:
+        body, quote = _comment_parts(body, quote, category, author_kind)
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.current_revision FROM document_sections s JOIN documents d ON d.id = s.document_id
+                WHERE s.id = %s AND d.user_id = %s
+                """,
+                (section_id, user_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise SectionNotFound(section_id)
+            comment = Comment(
+                id=new_comment_id(), section_id=section_id, revision_id=row[0], quote=quote,
+                author_kind=author_kind, user_id=user_id, category=category, body=body, status="open",
+                resolved_by_revision=None, created_at=_now(),
+            )
+            await conn.execute(
+                """
+                INSERT INTO section_comments
+                    (id, section_id, revision_id, quote, author_kind, user_id, category, body, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open', %s)
+                """,
+                (
+                    comment.id, section_id, comment.revision_id, quote, author_kind, user_id, category, body,
+                    comment.created_at,
+                ),
+            )
+        return comment
+
+    async def get_comment(self, user_id: str, comment_id: str) -> Comment:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_COMMENT_COLUMNS} FROM section_comments c
+                JOIN document_sections s ON s.id = c.section_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE c.id = %s AND d.user_id = %s
+                """,
+                (comment_id, user_id),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise CommentNotFound(comment_id)
+        return _comment_from_row(row)
+
+    async def comments(self, user_id: str, document_id: str) -> list[Comment]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                f"""
+                SELECT {_COMMENT_COLUMNS} FROM section_comments c
+                JOIN document_sections s ON s.id = c.section_id
+                WHERE s.document_id = %s ORDER BY c.seq
+                """,
+                (document_id,),
+            )
+            rows = await cur.fetchall()
+        return [_comment_from_row(row) for row in rows]
+
+    async def resolve_comment(self, user_id: str, comment_id: str) -> Comment:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                UPDATE section_comments c SET status = 'resolved'
+                FROM document_sections s, documents d
+                WHERE c.id = %s AND s.id = c.section_id AND d.id = s.document_id AND d.user_id = %s
+                RETURNING {_COMMENT_COLUMNS}
+                """,
+                (comment_id, user_id),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise CommentNotFound(comment_id)
+        return _comment_from_row(row)
+
+    async def start_rewrite(self, user_id: str, comment_id: str) -> RewriteJob:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT c.section_id FROM section_comments c
+                JOIN document_sections s ON s.id = c.section_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE c.id = %s AND d.user_id = %s
+                """,
+                (comment_id, user_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise CommentNotFound(comment_id)
+            section_id = str(row[0])
+            # Locked as add_revision locks, so two starts on one section are decided in turn.
+            if await _lock_document_of_section(conn, user_id, section_id) is None or await _lock_section(conn, section_id) is None:
+                raise CommentNotFound(comment_id)
+            cur = await conn.execute(
+                "SELECT 1 FROM section_rewrites WHERE section_id = %s AND status = ANY(%s)",
+                (section_id, list(ACTIVE_REWRITE)),
+            )
+            if await cur.fetchone() is not None:
+                raise RewriteBusy(section_id)
+            now = _now()
+            job = RewriteJob(
+                id=new_rewrite_id(), comment_id=comment_id, section_id=section_id, user_id=user_id,
+                status="fetching", started_at=now, updated_at=now,
+            )
+            await conn.execute(
+                """
+                INSERT INTO section_rewrites (id, comment_id, section_id, user_id, status, started_at, updated_at)
+                VALUES (%s, %s, %s, %s, 'fetching', %s, %s)
+                """,
+                (job.id, comment_id, section_id, user_id, now, now),
+            )
+        return job
+
+    async def get_rewrite(self, user_id: str, rewrite_id: str) -> RewriteJob:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_REWRITE_COLUMNS} FROM section_rewrites w
+                JOIN document_sections s ON s.id = w.section_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE w.id = %s AND w.user_id = %s AND d.user_id = %s
+                """,
+                (rewrite_id, user_id, user_id),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise RewriteNotFound(rewrite_id)
+        return _rewrite_from_row(row)
+
+    async def rewrites(self, user_id: str, document_id: str) -> list[RewriteJob]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                f"""
+                SELECT {_REWRITE_COLUMNS} FROM section_rewrites w
+                JOIN document_sections s ON s.id = w.section_id
+                WHERE s.document_id = %s ORDER BY w.seq
+                """,
+                (document_id,),
+            )
+            rows = await cur.fetchall()
+        return [_rewrite_from_row(row) for row in rows]
+
+    async def update_rewrite(
+        self, user_id: str, rewrite_id: str, status: RewriteStatus, *, run_ids: Sequence[str] | None = None,
+        question: dict[str, Any] | None = None, reason: str | None = None, suggestion_id: str | None = None,
+        expect: RewriteStatus | None = None,
+    ) -> RewriteJob:
+        _check_rewrite(status, run_ids, question, reason)
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_REWRITE_COLUMNS} FROM section_rewrites w
+                JOIN document_sections s ON s.id = w.section_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE w.id = %s AND w.user_id = %s AND d.user_id = %s
+                FOR UPDATE OF w
+                """,
+                (rewrite_id, user_id, user_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise RewriteNotFound(rewrite_id)
+            job = _rewrite_from_row(row)
+            if job.status not in ACTIVE_REWRITE or (expect is not None and job.status != expect):
+                raise RewriteClosed(rewrite_id, job.status)
+            updated = dataclasses.replace(
+                job, status=status, run_ids=job.run_ids if run_ids is None else tuple(run_ids),
+                question=json.loads(json.dumps(question)) if question is not None else None, reason=reason,
+                suggestion_id=suggestion_id, updated_at=_now(),
+            )
+            await conn.execute(
+                """
+                UPDATE section_rewrites SET status = %s, run_ids = %s::text[], question = %s, reason = %s,
+                    suggestion_id = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (
+                    status, list(updated.run_ids), Jsonb(updated.question) if updated.question is not None else None,
+                    reason, suggestion_id, updated.updated_at, rewrite_id,
+                ),
+            )
+        return updated
+
+    async def touch_rewrite(self, user_id: str, rewrite_id: str) -> None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE section_rewrites w
+                SET updated_at = CASE WHEN w.status = ANY(%s) THEN %s ELSE w.updated_at END
+                FROM document_sections s JOIN documents d ON d.id = s.document_id
+                WHERE w.id = %s AND w.user_id = %s AND s.id = w.section_id AND d.user_id = %s
+                RETURNING w.status
+                """,
+                (list(ACTIVE_REWRITE), _now(), rewrite_id, user_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise RewriteNotFound(rewrite_id)
+
+    async def stop_stale_rewrites(self, reason: str, *, before: datetime.datetime) -> int:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE section_rewrites SET status = 'failed', question = NULL, reason = %s, updated_at = %s
+                WHERE status = ANY(%s) AND updated_at < %s
+                """,
+                (reason, _now(), list(_STALE_WHEN_QUIET), before),
+            )
+            return cur.rowcount
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         _check_text(run_id)

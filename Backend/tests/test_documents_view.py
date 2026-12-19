@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import io
 import tempfile
 import unittest
@@ -24,7 +25,7 @@ from tests.test_documents_render_print import (
     small_png,
 )
 from tta_backend.documents import view
-from tta_backend.documents.model import Document, Revision, Section
+from tta_backend.documents.model import Comment, Document, Revision, Section
 from tta_backend.documents.nodes import (
     ExternalFigure,
     ExternalFigureAttrs,
@@ -258,6 +259,59 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.figure(block, index=-1))
         self.assertIsNone(await self.figure(block, section_id=other_section().id))
         self.assertIsNone(await self.figure(block, section_id="sec_" + "9" * 32))
+
+    def suggestion(self, section_id: str, *blocks: Any, base_version: int = 0, state: str = "suggested") -> Revision:
+        return Revision(id="rev_" + "5" * 32, section_id=section_id, version=None, base_version=base_version,
+                        body=SectionBody(content=blocks), state=state, author_kind="writer",  # type: ignore[arg-type]
+                        run_ids=(self.run_id,), user_id=USER, created_at=NOW, comment_id="cmt_" + "1" * 32)
+
+    async def test_sections_carry_their_comments_and_suggestions_numbered_after_what_comes_before(self):
+        sections, revisions = self.revision(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+        later = sections[1]
+        comment = Comment(
+            id="cmt_" + "1" * 32, section_id=later.id, revision_id=None, quote="the peak", author_kind="user",
+            user_id=USER, category="wording", body="Say it plainly.", status="open", resolved_by_revision=None,
+            created_at=NOW,
+        )
+        fresh = self.suggestion(
+            later.id, Paragraph(content=(Text(text="Plainly."),)),
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004",))), TableRef(attrs=TableAttrs(table="tbl_000000000003")),
+        )
+        stale = dataclasses.replace(fresh, id="rev_" + "6" * 32, base_version=3, comment_id=None)
+        shown = await view.document_view(
+            DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(), comments=[comment],
+            suggestions=[fresh, stale],
+        )
+        first, second = shown["sections"]
+        self.assertEqual((first["comments"], first["suggestions"]), ([], []))
+        self.assertEqual(second["comments"], [{
+            "id": comment.id, "body": "Say it plainly.", "quote": "the peak", "category": "wording", "status": "open",
+            "author_kind": "user", "resolved_by_revision": None, "created_at": NOW.isoformat(),
+        }])
+        made, old = second["suggestions"]
+        self.assertEqual((made["id"], made["comment_id"], made["stale"], made["flagged"]), (fresh.id, comment.id, False, 0))
+        self.assertTrue(old["stale"])
+        paragraph, figure, table = made["blocks"]
+        self.assertEqual(paragraph["content"][0]["text"], "Plainly.")
+        # The first section has figure 1, so the suggestion's figure is 2; no table comes before it.
+        self.assertEqual((figure["number"], figure["index"], table["number"]), (2, 0, 1))
+        self.assertTrue(figure["caption"].startswith("Figure 2. "))
+
+    async def test_a_suggestions_figure_is_drawn_from_the_suggestion(self):
+        sections, revisions = self.revision(Paragraph(content=(Text(text="No figure."),)))
+        pending = self.suggestion(sections[0].id, FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))), base_version=1)
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            found = await view.figure_view(
+                sections, revisions, sections[0].id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
+                version=99, suggestion=pending,
+            )
+            assert found is not None
+            self.assertIsNotNone(found["panels"][0]["image"])
+            for other in (dataclasses.replace(pending, section_id=sections[1].id), dataclasses.replace(pending, state="rejected")):
+                self.assertIsNone(await view.figure_view(
+                    sections, revisions, sections[0].id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
+                    suggestion=other,
+                ))
 
     @staticmethod
     async def _png(payload: Any, **kwargs: Any) -> bytes:

@@ -588,10 +588,11 @@ class Supervisor:
     def prompt(self) -> str:
         return self._prompt
 
-    def config(self, identity: Identity) -> RunnableConfig:
+    def config(self, identity: Identity, thread: str | None = None) -> RunnableConfig:
         # Each model turn passes a few graph steps; this leaves room for every one the limits allow.
+        key = thread_id(identity) if thread is None else f"{thread_id(identity)}/{quote(thread, safe='')}"
         return {
-            "configurable": {"thread_id": thread_id(identity)},
+            "configurable": {"thread_id": key},
             "recursion_limit": 10 * (self._limits.model_calls + 2),
         }
 
@@ -630,10 +631,17 @@ class Supervisor:
         message: str,
         answer: AppAnswer | None = None,
         resume: ResumeRequest | None = None,
+        *,
+        thread: str | None = None,
+        gathering: bool = False,
     ) -> Turn:
         """Answer ``message`` in the context's conversation; ``answer`` is one the app's question
         control sent with it, and ``resume`` the app's request to continue a run whose jobs are
-        finished. Code checks either and resumes its run before any model call."""
+        finished. Code checks either and resumes its run before any model call.
+
+        ``thread`` names a message history of its own within the conversation, apart from the chat's,
+        for work the app asks for outside chat. A ``gathering`` turn only fetches data for such work: it has no
+        write_document or cancel_run, so it neither writes a report nor drops a run the chat holds."""
         if answer is not None and resume is not None:
             raise ValueError("a turn takes an answer or a resume, not both")
         await self.expire(context, build_env)
@@ -655,7 +663,7 @@ class Supervisor:
         tools = TurnTools(
             context=context, build_env=build_env, ledger=ledger, runner=self._runner, workflows=self._workflows,
             capabilities=self._capabilities, notes=self._notes, schemas=self._schemas,
-            explore_limits=self._explore_limits, backoff=self._backoff, message=message,
+            explore_limits=self._explore_limits, backoff=self._backoff, message=message, gathering=gathering,
         )
         opening: list[AnyMessage] = [HumanMessage(content=message)]
         if request is not None and answered is not None:
@@ -679,7 +687,7 @@ class Supervisor:
             else:
                 status, wording, prose = await self._run(
                     self._agent(choice, tools, guard, meter, turn_context(context, ledger)), context, stream, guard,
-                    opening,
+                    opening, thread,
                 )
         except asyncio.CancelledError:
             await asyncio.shield(tools.close())
@@ -695,11 +703,12 @@ class Supervisor:
         return self._turn(text, tools, guard, meter, status, lookup)
 
     async def _run(
-        self, agent: Any, context: RunContext, stream: AnswerStream, guard: TurnGuard, opening: list[AnyMessage]
+        self, agent: Any, context: RunContext, stream: AnswerStream, guard: TurnGuard, opening: list[AnyMessage],
+        thread: str | None = None,
     ) -> tuple[TurnStatus, str | None, str]:
         """How the turn ended, any fixed wording for that, and the final message's prose.
         ``opening`` is the user's message, and the call an answer from the app made, if any."""
-        config = self.config(context.identity)
+        config = self.config(context.identity, thread)
         status: TurnStatus = "answered"
         wording: str | None = None
         try:
@@ -746,6 +755,22 @@ class Supervisor:
             # Unchecked jobs show as unknown; the caller goes on.
             logger.warning("the jobs of waiting runs could not be checked: %s", type(exc).__name__)
             return None
+
+    async def continue_ready(self, context: RunContext, build_env: EnvFactory, run_id: str) -> Result | None:
+        """Resume the conversation's waiting run ``run_id``, whose jobs the caller found ready, without a
+        model call; None when it is not this conversation's or no longer resumable."""
+        identity = context.identity
+        try:
+            run = await context.storage.traces.get_run(identity.user_id, run_id)
+            if run.conversation_id != identity.conversation_id:
+                return None
+            return await self._runner.resume(await build_env(context, run_id))
+        except (AnswerNotTaken, RunNotResumable, RunNotFound):
+            return None
+
+    async def answer_run(self, context: RunContext, build_env: EnvFactory, answer: AppAnswer) -> Result | str:
+        """Resume ``answer``'s run with it, without a model call, or the fixed reason it was not taken."""
+        return await self._resume_answered(context, build_env, answer)
 
     async def cancel_paused_run(self, context: RunContext, build_env: EnvFactory, run_id: str) -> Result:
         """Cancel the conversation's paused run ``run_id`` without a model call; provider jobs are not cancelled.

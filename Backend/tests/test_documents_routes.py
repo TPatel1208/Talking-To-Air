@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from docx import Document as open_docx
 
@@ -17,6 +18,10 @@ from tests.test_documents_checks import FakeReader, para, text  # noqa: E402
 from tta_backend.documents.nodes import SectionBody  # noqa: E402
 from tta_backend.documents.service import DocumentService  # noqa: E402
 from tta_backend.documents.store import InMemoryDocumentStore  # noqa: E402
+from tta_backend.documents.model import RewriteBusy  # noqa: E402
+from tta_backend.documents.view import rewrite_view  # noqa: E402
+from tta_backend.harness.supervisor.supervisor import AppAnswer  # noqa: E402
+from tta_backend.services import section_rewrite  # noqa: E402
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -118,6 +123,159 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         theirs = await self.get(f"/documents/{document.id}/sections/{section.id}/figures/0", self.theirs)
         self.assertEqual(theirs.json(), {"detail": "Document not found"})
 
+    async def post(self, path: str, headers: dict[str, str] | None = None, json_body: dict | None = None):
+        transport = self.httpx.ASGITransport(app=self.api.app)
+        async with self.httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.post(path, headers=headers, json=json_body)
+
+    async def section_of(self, document) -> str:
+        [section] = await self.store.sections("user-a", document.id)
+        return section.id
+
+    async def suggested(self, document, body: str = "A better overview.", **kwargs):
+        section_id = await self.section_of(document)
+        current = await self.store.get_section("user-a", section_id)
+        return await self.store.add_revision(
+            "user-a", section_id, body=SectionBody(content=(para(text(body)),)), base_version=current.version,
+            author_kind="writer", suggest=True, **kwargs,
+        )
+
+    async def test_a_comment_is_stored_and_shown_on_its_section(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        made = await self.post(
+            f"/documents/{document.id}/sections/{section_id}/comments", self.mine,
+            {"body": "Too thin.", "quote": "good range", "category": "missing-evidence"},
+        )
+        self.assertEqual(made.status_code, 201)
+        self.assertEqual(made.json()["status"], "open")
+        [overview] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        [comment] = overview["comments"]
+        self.assertEqual(
+            (comment["id"], comment["body"], comment["quote"], comment["category"]),
+            (made.json()["id"], "Too thin.", "good range", "missing-evidence"),
+        )
+        self.assertEqual(overview["suggestions"], [])
+
+    async def test_a_comment_that_does_not_fit_is_422(self):
+        document = await self.written("user-a", "Mine")
+        path = f"/documents/{document.id}/sections/{await self.section_of(document)}/comments"
+        for body in ({"body": ""}, {"body": "   "}, {"body": "ok", "category": "rude"}, {"body": "x" * 2001}):
+            with self.subTest(body=body):
+                self.assertEqual((await self.post(path, self.mine, body)).status_code, 422)
+
+    async def test_comments_only_go_on_the_callers_section_in_that_document(self):
+        mine = await self.written("user-a", "Mine")
+        other = await self.written("user-a", "Other")
+        section_id = await self.section_of(mine)
+        for path, headers in (
+            (f"/documents/{mine.id}/sections/{section_id}/comments", self.theirs),
+            (f"/documents/{other.id}/sections/{section_id}/comments", self.mine),
+            (f"/documents/{mine.id}/sections/not-a-section/comments", self.mine),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual((await self.post(path, headers, {"body": "hi"})).status_code, 404)
+
+    async def test_a_comment_is_resolved_by_its_owner_only(self):
+        document = await self.written("user-a", "Mine")
+        comment = await self.service.add_comment("user-a", await self.section_of(document), body="fix")
+        theirs = await self.post(f"/documents/{document.id}/comments/{comment.id}/resolve", self.theirs)
+        self.assertEqual(theirs.status_code, 404)
+        mine = await self.post(f"/documents/{document.id}/comments/{comment.id}/resolve", self.mine)
+        self.assertEqual((mine.status_code, mine.json()["status"]), (200, "resolved"))
+
+    async def test_a_suggestion_is_shown_then_accepted_into_the_section(self):
+        document = await self.written("user-a", "Mine")
+        comment = await self.service.add_comment("user-a", await self.section_of(document), body="fix")
+        suggestion = await self.suggested(document, comment_id=comment.id)
+        [overview] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        [shown] = overview["suggestions"]
+        self.assertEqual((shown["id"], shown["stale"], shown["comment_id"]), (suggestion.id, False, comment.id))
+        self.assertEqual(shown["blocks"][0]["content"][0]["text"], "A better overview.")
+
+        accepted = await self.post(f"/documents/{document.id}/suggestions/{suggestion.id}/accept", self.mine)
+        self.assertEqual(accepted.json(), {"id": suggestion.id, "state": "committed", "version": 2})
+        [overview] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        self.assertEqual(overview["blocks"][0]["content"][0]["text"], "A better overview.")
+        self.assertEqual(overview["suggestions"], [])
+        self.assertEqual(overview["comments"][0]["status"], "resolved")
+        again = await self.post(f"/documents/{document.id}/suggestions/{suggestion.id}/accept", self.mine)
+        self.assertEqual(again.status_code, 404)
+
+    async def test_a_stale_suggestion_cannot_be_accepted_but_can_be_rejected(self):
+        document = await self.written("user-a", "Mine")
+        first = await self.suggested(document, "First.")
+        second = await self.suggested(document, "Second.")
+        await self.post(f"/documents/{document.id}/suggestions/{first.id}/accept", self.mine)
+        stale = await self.post(f"/documents/{document.id}/suggestions/{second.id}/accept", self.mine)
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("reject it", stale.json()["detail"])
+        rejected = await self.post(f"/documents/{document.id}/suggestions/{second.id}/reject", self.mine)
+        self.assertEqual(rejected.json(), {"id": second.id, "state": "rejected"})
+
+    async def test_another_users_suggestion_is_404(self):
+        document = await self.written("user-a", "Mine")
+        suggestion = await self.suggested(document)
+        for act in ("accept", "reject"):
+            response = await self.post(f"/documents/{document.id}/suggestions/{suggestion.id}/{act}", self.theirs)
+            self.assertEqual(response.status_code, 404)
+        figure = await self.get(
+            f"/documents/{document.id}/sections/{suggestion.section_id}/figures/0?suggestion={'rev_' + '0' * 32}",
+            self.mine,
+        )
+        self.assertEqual(figure.status_code, 404)
+        self.assertEqual((await self.store.get_revision("user-a", suggestion.id)).state, "suggested")
+
+    async def test_a_rewrite_starts_in_the_background_and_the_view_shows_it(self):
+        document = await self.written("user-a", "Mine")
+        comment = await self.service.add_comment("user-a", await self.section_of(document), body="fix")
+        job = await self.store.start_rewrite("user-a", comment.id)
+        jobs = mock.Mock(start=mock.AsyncMock(return_value=job))
+        with mock.patch.object(section_rewrite, "jobs_for", return_value=jobs):
+            response = await self.post(f"/documents/{document.id}/comments/{comment.id}/rewrite", self.mine)
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json(), rewrite_view(job))
+        self.assertEqual(jobs.start.await_args.args, ("user-a", document.id, comment.id))
+        [section] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        self.assertEqual(section["rewrite"], {**rewrite_view(job), "active": True})
+        self.assertEqual(section["rewrite"]["status"], "fetching")
+
+    async def test_a_rewrite_that_is_not_taken_says_why(self):
+        document = await self.written("user-a", "Mine")
+        comment = await self.service.add_comment("user-a", await self.section_of(document), body="fix")
+        path = f"/documents/{document.id}/comments/{comment.id}/rewrite"
+        for raised, expected in (
+            (section_rewrite.RewriteRefusedNow(section_rewrite.RESOLVED), (409, section_rewrite.RESOLVED)),
+            (RewriteBusy(comment.section_id), (409, self.api.REWRITE_BUSY)),
+            (section_rewrite.CommentGone(), (404, "Not found")),
+            (section_rewrite.RewriteUnavailable(), (503, "Documents are not available")),
+        ):
+            jobs = mock.Mock(start=mock.AsyncMock(side_effect=raised))
+            with self.subTest(raised=raised), mock.patch.object(section_rewrite, "jobs_for", return_value=jobs):
+                response = await self.post(path, self.mine)
+                self.assertEqual((response.status_code, response.json()["detail"]), expected)
+        for bad in (f"/documents/{document.id}/comments/not-a-comment/rewrite", f"/documents/nope/comments/{comment.id}/rewrite"):
+            self.assertEqual((await self.post(bad, self.mine)).status_code, 404)
+
+    async def test_an_answer_and_a_cancel_reach_the_rewrite(self):
+        document = await self.written("user-a", "Mine")
+        comment = await self.service.add_comment("user-a", await self.section_of(document), body="fix")
+        job = await self.store.start_rewrite("user-a", comment.id)
+        jobs = mock.Mock(answer=mock.AsyncMock(return_value=job), cancel=mock.AsyncMock(return_value=job))
+        with mock.patch.object(section_rewrite, "jobs_for", return_value=jobs):
+            answered = await self.post(
+                f"/documents/{document.id}/rewrites/{job.id}/answer", self.mine,
+                json_body={"run_id": "run_1", "step": "pick", "value": ["All"]},
+            )
+            cancelled = await self.post(f"/documents/{document.id}/rewrites/{job.id}/cancel", self.mine)
+            bad = await self.post(f"/documents/{document.id}/rewrites/rwr_nope/cancel", self.mine)
+        self.assertEqual((answered.status_code, cancelled.status_code, bad.status_code), (202, 200, 404))
+        self.assertEqual(
+            jobs.answer.await_args.args,
+            ("user-a", document.id, job.id, AppAnswer(run_id="run_1", step="pick", value=["All"])),
+        )
+        self.assertEqual(jobs.cancel.await_args.args, ("user-a", document.id, job.id))
+
     async def test_every_route_needs_a_signed_in_user(self):
         document = await self.written("user-a", "Mine")
         [section] = await self.store.sections("user-a", document.id)
@@ -126,6 +284,16 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
             f"/documents/{document.id}/sections/{section.id}/figures/0",
         ):
             self.assertEqual((await self.get(path)).status_code, 401)
+        for path in (
+            f"/documents/{document.id}/sections/{section.id}/comments",
+            f"/documents/{document.id}/comments/{'cmt_' + '0' * 32}/resolve",
+            f"/documents/{document.id}/comments/{'cmt_' + '0' * 32}/rewrite",
+            f"/documents/{document.id}/rewrites/{'rwr_' + '0' * 32}/answer",
+            f"/documents/{document.id}/rewrites/{'rwr_' + '0' * 32}/cancel",
+            f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/accept",
+            f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/reject",
+        ):
+            self.assertEqual((await self.post(path, json_body={"body": "hi"})).status_code, 401, path)
 
     async def test_a_host_without_documents_answers_503(self):
         self.api.app.state.agent.document_store = None

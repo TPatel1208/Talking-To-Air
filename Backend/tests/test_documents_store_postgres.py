@@ -48,9 +48,10 @@ class PostgresDocumentStoreTests(DocumentStoreContract, PostgresTestCase):
     async def test_deleting_a_document_removes_its_sections_and_revisions(self):
         document, section = await self.make_section()
         await self.store.add_revision("user-a", section.id, body=prose(), base_version=0, author_kind="user")
+        await self.store.add_comment("user-a", section.id, body="fix")
         async with self.connect() as conn:
             await conn.execute("DELETE FROM documents WHERE id = %s", (document.id,))
-            for table in ("document_sections", "section_revisions"):
+            for table in ("document_sections", "section_revisions", "section_comments"):
                 cur = await conn.execute(f"SELECT count(*) FROM {table}")  # type: ignore[call-overload]
                 self.assertEqual(await cur.fetchone(), (0,))
 

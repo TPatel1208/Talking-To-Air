@@ -20,10 +20,22 @@ SectionStatus = Literal["empty", "running", "waiting", "gap", "draft", "reviewed
 RevisionState = Literal["committed", "suggested", "rejected", "superseded"]
 # system: a body code wrote in the writer's place, such as a gap for a run with no evidence.
 AuthorKind = Literal["writer", "user", "reviewer", "system"]
+CommentAuthor = Literal["user", "reviewer"]
+CommentCategory = Literal["wrong-number", "wrong-method", "missing-evidence", "wording", "other"]
+CommentStatus = Literal["open", "resolved"]
+# fetching: the agent gets the data a comment needs; waiting: on its runs' download jobs; asking: a fetched run
+# waits on the person's answer; writing: the writer is drafting the suggestion.
+RewriteStatus = Literal["fetching", "waiting", "asking", "writing", "done", "failed", "cancelled"]
+ACTIVE_REWRITE: frozenset[str] = frozenset({"fetching", "waiting", "asking", "writing"})
 
 DOCUMENT_ID_PATTERN = re.compile(r"^doc_[0-9a-f]{32}$")
 SECTION_ID_PATTERN = re.compile(r"^sec_[0-9a-f]{32}$")
 REVISION_ID_PATTERN = re.compile(r"^rev_[0-9a-f]{32}$")
+COMMENT_ID_PATTERN = re.compile(r"^cmt_[0-9a-f]{32}$")
+REWRITE_ID_PATTERN = re.compile(r"^rwr_[0-9a-f]{32}$")
+# Longest comment and quote a person may write.
+MAX_COMMENT_CHARS = 2000
+MAX_QUOTE_CHARS = 1000
 
 
 def new_document_id() -> str:
@@ -36,6 +48,14 @@ def new_section_id() -> str:
 
 def new_revision_id() -> str:
     return f"rev_{secrets.token_hex(16)}"
+
+
+def new_comment_id() -> str:
+    return f"cmt_{secrets.token_hex(16)}"
+
+
+def new_rewrite_id() -> str:
+    return f"rwr_{secrets.token_hex(16)}"
 
 
 class DocumentNotFound(Exception):
@@ -57,6 +77,56 @@ class SectionNotFound(Exception):
 class RevisionNotFound(Exception):
     def __init__(self, revision_id: str) -> None:
         super().__init__(f"no revision: {revision_id}")
+        self.revision_id = revision_id
+
+
+class CommentNotFound(Exception):
+    """A missing comment, or one on another user's document."""
+
+    def __init__(self, comment_id: str) -> None:
+        super().__init__(f"no comment: {comment_id}")
+        self.comment_id = comment_id
+
+
+class RewriteNotFound(Exception):
+    """A missing rewrite, or one on another user's document."""
+
+    def __init__(self, rewrite_id: str) -> None:
+        super().__init__(f"no rewrite: {rewrite_id}")
+        self.rewrite_id = rewrite_id
+
+
+class RewriteBusy(Exception):
+    """The section already has a rewrite under way."""
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__(f"section already has a rewrite under way: {section_id}")
+        self.section_id = section_id
+
+
+class RewriteClosed(Exception):
+    """The rewrite has ended, so it no longer changes."""
+
+    def __init__(self, rewrite_id: str, status: str) -> None:
+        super().__init__(f"rewrite {rewrite_id} is {status}")
+        self.rewrite_id = rewrite_id
+        self.status = status
+
+
+class NotASuggestion(Exception):
+    """The revision is not a pending suggestion, so it cannot be accepted or rejected."""
+
+    def __init__(self, revision_id: str, state: str) -> None:
+        super().__init__(f"revision {revision_id} is {state}, not suggested")
+        self.revision_id = revision_id
+        self.state = state
+
+
+class SuggestionStale(Exception):
+    """The section has changed since the suggestion was written from it."""
+
+    def __init__(self, revision_id: str) -> None:
+        super().__init__(f"the section has changed since suggestion {revision_id} was written")
         self.revision_id = revision_id
 
 
@@ -140,6 +210,46 @@ class Revision:
     # The person who wrote it, or whose request started the writer.
     user_id: str
     created_at: datetime.datetime
+    # The comment a suggestion was written to answer.
+    comment_id: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Comment:
+    id: str
+    section_id: str
+    # The section's current revision when the comment was made; None for an unwritten section.
+    revision_id: str | None
+    # Text the person selected, which the comment is about; None for the whole section.
+    quote: str | None
+    author_kind: CommentAuthor
+    user_id: str
+    category: CommentCategory | None
+    body: str
+    status: CommentStatus
+    # The accepted suggestion that answered it.
+    resolved_by_revision: str | None
+    created_at: datetime.datetime
+
+
+@dataclass(frozen=True, kw_only=True)
+class RewriteJob:
+    """One rewrite of a section from a comment, from fetching its data to the suggestion."""
+
+    id: str
+    comment_id: str
+    section_id: str
+    user_id: str
+    status: RewriteStatus
+    # Runs started for it, in the order they started.
+    run_ids: tuple[str, ...] = ()
+    # While asking: the question a fetched run waits on.
+    question: dict[str, Any] | None = None
+    # Why it failed or was stopped, or what it could not get.
+    reason: str | None = None
+    suggestion_id: str | None = None
+    started_at: datetime.datetime
+    updated_at: datetime.datetime
 
 
 class DocumentStore(Protocol):
@@ -186,9 +296,13 @@ class DocumentStore(Protocol):
 
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
-        author_kind: AuthorKind, run_ids: Sequence[str] = (),
+        author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
+        comment_id: str | None = None,
     ) -> Revision:
         """Store a checked revision and commit it if the section is still at ``base_version``.
+
+        With ``suggest`` it is kept as ``suggested`` whatever the version.
+        ``comment_id`` names the comment a suggestion answers.
 
         In one transaction, holding the document and then the section: when a
         person holds the section (``locked_by_user``) and ``author_kind`` is not
@@ -203,6 +317,78 @@ class DocumentStore(Protocol):
         document's ``updated_at`` moves on commit. Checks are the caller's; this
         only stores.
         """
+        ...
+
+    async def suggestions(self, user_id: str, document_id: str) -> list[Revision]:
+        """The document's pending suggestions, oldest first. DocumentNotFound for another user's."""
+        ...
+
+    async def accept_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        """Commit a pending suggestion as the section's next version, in one transaction.
+
+        RevisionNotFound for a missing revision and another user's alike;
+        NotASuggestion when it is not pending; SuggestionStale when the
+        section's version is no longer the suggestion's ``base_version``.
+        The revision it replaces becomes ``superseded``, the status moves as
+        ``add_revision``'s does, and an open comment the suggestion answers is
+        resolved by it.
+        """
+        ...
+
+    async def reject_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        """Mark a pending suggestion ``rejected``. RevisionNotFound or NotASuggestion as for accepting."""
+        ...
+
+    async def add_comment(
+        self, user_id: str, section_id: str, *, body: str, quote: str | None = None,
+        category: CommentCategory | None = None, author_kind: CommentAuthor = "user",
+    ) -> Comment:
+        """An open comment on the section's current revision. SectionNotFound for another user's section;
+        ValueError for an empty or overlong body or quote, or an unknown category or author."""
+        ...
+
+    async def get_comment(self, user_id: str, comment_id: str) -> Comment:
+        """CommentNotFound for a missing comment and another user's alike."""
+        ...
+
+    async def comments(self, user_id: str, document_id: str) -> list[Comment]:
+        """The document's comments, oldest first. DocumentNotFound for another user's."""
+        ...
+
+    async def resolve_comment(self, user_id: str, comment_id: str) -> Comment:
+        """Mark the comment resolved; resolving a resolved comment changes nothing."""
+        ...
+
+    async def start_rewrite(self, user_id: str, comment_id: str) -> RewriteJob:
+        """A rewrite of the comment's section, ``fetching``. CommentNotFound for another user's comment;
+        RewriteBusy when the section has a rewrite whose status is in ACTIVE_REWRITE."""
+        ...
+
+    async def get_rewrite(self, user_id: str, rewrite_id: str) -> RewriteJob:
+        """RewriteNotFound for a missing rewrite and another user's alike."""
+        ...
+
+    async def rewrites(self, user_id: str, document_id: str) -> list[RewriteJob]:
+        """The document's rewrites, oldest first. DocumentNotFound for another user's."""
+        ...
+
+    async def update_rewrite(
+        self, user_id: str, rewrite_id: str, status: RewriteStatus, *, run_ids: Sequence[str] | None = None,
+        question: dict[str, Any] | None = None, reason: str | None = None, suggestion_id: str | None = None,
+        expect: RewriteStatus | None = None,
+    ) -> RewriteJob:
+        """Move a rewrite under way to ``status`` with these values; ``run_ids`` None keeps its runs.
+        RewriteClosed when it has already ended, or is not in status ``expect`` when that is given; either
+        leaves it as it was."""
+        ...
+
+    async def touch_rewrite(self, user_id: str, rewrite_id: str) -> None:
+        """Mark a rewrite under way as still being worked on now; nothing for one that has ended."""
+        ...
+
+    async def stop_stale_rewrites(self, reason: str, *, before: datetime.datetime) -> int:
+        """Fail every user's fetching, waiting and writing rewrites last touched before ``before``, whose
+        process has gone; how many. A rewrite asking stays, since it waits on a person."""
         ...
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:

@@ -123,6 +123,9 @@ class GetExtentTests(_SmokeCase):
         self.assertEqual(result.method, "NOAA HMS smoke for 2026-01-01 was retrieved, giving 3 plume(s).")
         self.assertEqual(result.values["source_url"].rsplit("/", 1)[1], "hms_smoke20260101.zip")
         self.assertEqual(len(result.values["sha256"]), 64)
+        self.assertEqual(
+            (result.values["area_name"], result.values["period_text"]), ("North America (whole HMS product)", "2026-01-01"),
+        )
         self.assertTrue(any("not surface PM2.5" in text for text in result.disclosures))
         self.assertIn("Polygon counts are not counts of fires.", result.disclosures)
 
@@ -138,7 +141,7 @@ class GetExtentTests(_SmokeCase):
         )
 
         record = await self.stores.handles.get("user-a", result.handle)
-        self.assertEqual(record.descriptor.region, "full product")
+        self.assertEqual(record.descriptor.region, "North America (whole HMS product)")
         self.assertEqual((record.descriptor.period.start, record.descriptor.period.end), (DATE, DATE))
         self.assertEqual(record.descriptor.product, "NOAA HMS smoke")
         self.assertEqual(record.parents, ())

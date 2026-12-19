@@ -6,8 +6,13 @@ are their printed values (each naming the run and finding it came from),
 figures with their captions and panels but no pictures, report tables in full,
 gaps and notices. Wordings and captions are the Word export's (``resolve``).
 
+Each section also carries its comments and its pending suggestions, a
+suggestion's blocks shown as the section's would be, its figures and tables
+numbered from where the section's own start.
+
 ``figure_view`` draws one figure's panels at VIEW_DPI, as the page reaches it,
-through a FigureCache so a figure seen again is not drawn again.
+through a FigureCache so a figure seen again is not drawn again; a figure of a
+suggestion is asked for by the suggestion's id.
 """
 from __future__ import annotations
 
@@ -18,7 +23,7 @@ from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequenc
 from typing import Any
 
 from tta_backend.documents.checks import flagged_numbers
-from tta_backend.documents.model import Document, Revision, Section
+from tta_backend.documents.model import ACTIVE_REWRITE, Comment, Document, Revision, RewriteJob, Section
 from tta_backend.documents.nodes import (
     BulletList,
     ExternalFigure,
@@ -136,9 +141,14 @@ def _shown(sections: Sequence[Section]) -> list[Section]:
 class _Blocks:
     """Each section's blocks as JSON, figures and tables numbered through the document as the export numbers them."""
 
-    def __init__(self, resolved: Resolved, numbers: Mapping[str, int]) -> None:
+    def __init__(
+        self, resolved: Resolved, numbers: Mapping[str, int], *, figures_before: int = 0, tables_before: int = 0,
+    ) -> None:
         self.resolved = resolved
         self.numbers = numbers
+        # How many figures and tables the document has before the first of these.
+        self.figures_before = figures_before
+        self.tables_before = tables_before
         self.figures = 0
         self.tables = 0
 
@@ -198,23 +208,25 @@ class _Blocks:
     def figure(self, block: FigureRef, index: int) -> Json:
         figure = self.resolved.figures[self.figures]
         self.figures += 1
+        number = self.figures_before + self.figures
         many = len(figure.panels) > 1
         return {
             "type": "figure",
-            "number": self.figures,
+            "number": number,
             "index": index,
-            "caption": f"Figure {self.figures}{caption_tail(panel_titles(figure.panels), figure.lineage, block.attrs.caption)}",
+            "caption": f"Figure {number}{caption_tail(panel_titles(figure.panels), figure.lineage, block.attrs.caption)}",
             "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
         }
 
     def table(self, block: TableRef) -> Json:
         shown = self.resolved.tables[self.tables]
         self.tables += 1
+        number = self.tables_before + self.tables
         titles = [shown.title] if shown.title else []
         found: Json = {
             "type": "table",
-            "number": self.tables,
-            "caption": f"Table {self.tables}{caption_tail(titles, shown.lineage, block.attrs.caption)}",
+            "number": number,
+            "caption": f"Table {number}{caption_tail(titles, shown.lineage, block.attrs.caption)}",
             "problem": None, "notice": shown.notice, "headers": [], "units": None, "rows": [],
         }
         if shown.report is None:
@@ -244,19 +256,77 @@ def _report(report: ReportTable) -> Json:
     }
 
 
+def _comment(comment: Comment) -> Json:
+    return {
+        "id": comment.id,
+        "body": comment.body,
+        "quote": comment.quote,
+        "category": comment.category,
+        "status": comment.status,
+        "author_kind": comment.author_kind,
+        "resolved_by_revision": comment.resolved_by_revision,
+        "created_at": comment.created_at.isoformat(),
+    }
+
+
+def rewrite_view(job: RewriteJob) -> Json:
+    """A rewrite as the page shows it."""
+    return {
+        "id": job.id,
+        "comment_id": job.comment_id,
+        "status": job.status,
+        "active": job.status in ACTIVE_REWRITE,
+        "question": job.question,
+        "reason": job.reason,
+        "suggestion_id": job.suggestion_id,
+        "runs": len(job.run_ids),
+        "started_at": job.started_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
+
+
+async def _suggestion(
+    suggestion: Revision, section: Section, numbers: Mapping[str, int], figures_before: int, tables_before: int,
+    *, user_id: str, reader: RenderReader,
+) -> Json:
+    resolved = await resolve([suggestion.body], user_id=user_id, reader=reader)
+    blocks = _Blocks(resolved, numbers, figures_before=figures_before, tables_before=tables_before)
+    return {
+        "id": suggestion.id,
+        "comment_id": suggestion.comment_id,
+        "author_kind": suggestion.author_kind,
+        "created_at": suggestion.created_at.isoformat(),
+        # Written from an older text than the section's current one, so it can only be rejected.
+        "stale": suggestion.base_version != section.version,
+        "flagged": flagged_numbers(suggestion.body),
+        "blocks": blocks.body(suggestion.body),
+    }
+
+
 async def document_view(
     document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision], *,
-    user_id: str, reader: RenderReader,
+    user_id: str, reader: RenderReader, comments: Sequence[Comment] = (), suggestions: Sequence[Revision] = (),
+    rewrites: Sequence[RewriteJob] = (),
 ) -> Json:
     """The document as the page shows it; figures carry no pictures, which figure_view draws."""
     shown = _shown(sections)
     numbers = {s.key: index for index, s in enumerate(shown, start=1)}
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
     blocks = _Blocks(resolved, numbers)
+    # Each section's latest rewrite; rewrites come oldest first.
+    latest = {job.section_id: job for job in rewrites}
     out: list[Json] = []
     for section in shown:
         revision = revisions.get(section.id)
         flagged = flagged_numbers(revision.body) if revision is not None else 0
+        figures_before, tables_before = blocks.figures, blocks.tables
+        section_blocks = blocks.body(revision.body) if revision is not None else []
+        pending = [
+            await _suggestion(
+                s, section, numbers, figures_before, tables_before, user_id=user_id, reader=reader,
+            )
+            for s in suggestions if s.section_id == section.id
+        ]
         out.append({
             "id": section.id,
             "key": section.key,
@@ -265,9 +335,12 @@ async def document_view(
             "number": numbers[section.key],
             "title": section.title,
             "written": revision is not None,
-            "blocks": blocks.body(revision.body) if revision is not None else [],
+            "blocks": section_blocks,
             "notice": NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged else None,
             "flagged": flagged,
+            "comments": [_comment(c) for c in comments if c.section_id == section.id],
+            "suggestions": pending,
+            "rewrite": rewrite_view(latest[section.id]) if section.id in latest else None,
         })
     return {
         "id": document.id,
@@ -284,14 +357,20 @@ async def _draw(payload: Mapping[str, Any], width_in: float, extent: Extent | No
 async def figure_view(
     sections: Sequence[Section], revisions: Mapping[str, Revision], section_id: str, index: int, *,
     user_id: str, reader: RenderReader, cache: FigureCache, version: int | None = None,
+    suggestion: Revision | None = None,
 ) -> Json | None:
     """The ``index``-th figure of the section's current text, its panels drawn as PNG data URLs; None when the
     section is not shown or has no such figure. StaleFigure when ``version`` is given and the section's current
-    text is another version, since its figures may then be other figures."""
+    text is another version, since its figures may then be other figures. With ``suggestion``, a pending
+    suggestion on the section, the figure is the suggestion's and ``version`` is not compared."""
     section = next((s for s in _shown(sections) if s.id == section_id), None)
-    revision = revisions.get(section_id) if section is not None else None
-    if version is not None and (revision is None or revision.version != version):
-        raise StaleFigure(section_id)
+    if suggestion is not None:
+        ok = section is not None and suggestion.section_id == section_id and suggestion.state == "suggested"
+        revision = suggestion if ok else None
+    else:
+        revision = revisions.get(section_id) if section is not None else None
+        if version is not None and (revision is None or revision.version != version):
+            raise StaleFigure(section_id)
     refs = figure_refs(revision.body) if revision is not None else []
     if not 0 <= index < len(refs):
         return None

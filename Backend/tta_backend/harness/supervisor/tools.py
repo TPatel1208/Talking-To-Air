@@ -131,6 +131,9 @@ SPLIT_PLACE = (
 _QUOTED_PLACE_CHARS = 80
 
 
+GATHERING_LEFT_OUT = frozenset({"write_document", "cancel_run"})
+
+
 def part_of_combined_place(place: str, message: str) -> bool:
     """Whether ``place`` is one side of a '+' the user wrote, such as 'NY' or
     'Wakanda' in 'NY + Wakanda': a part passed alone would skip the check
@@ -347,8 +350,11 @@ class TurnTools:
         explore_limits: ExploreLimits | None,
         backoff: Backoff,
         message: str = "",
+        gathering: bool = False,
     ) -> None:
         self.context = context
+        # A turn that only fetches data for the app has no write_document or cancel_run.
+        self._gathering = gathering
         # The user's message this turn, which places passed to the tools are checked against.
         self._message = message
         self._build_env = build_env
@@ -406,6 +412,7 @@ class TurnTools:
                 args_schema=self._schemas[tool],
             )
             for tool in TOOL_NAMES
+            if not (self._gathering and tool in GATHERING_LEFT_OUT)
         ]
 
     def _guarded(self, tool: str, body: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:

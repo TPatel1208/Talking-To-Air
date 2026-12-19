@@ -25,6 +25,8 @@ from tta_backend.documents.checks import (
 )
 from tta_backend.documents.model import (
     AuthorKind,
+    Comment,
+    CommentCategory,
     Document,
     DocumentStore,
     Revision,
@@ -87,9 +89,11 @@ class DocumentService:
     async def propose(
         self, user_id: str, section_id: str, body: SectionBody, *, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), lease_run_id: str | None = None,
-        flag_numbers: bool = False,
+        flag_numbers: bool = False, suggest: bool = False, comment_id: str | None = None,
     ) -> Proposal:
         """Check ``body`` and store it, or store nothing and return the failures.
+
+        With ``suggest`` it is kept as a suggestion answering ``comment_id``, whatever the section's version.
 
         SectionNotFound for a missing section and for another user's alike.
         ValueError for a "system" author: only section_gap writes as system.
@@ -124,12 +128,38 @@ class DocumentService:
         try:
             revision = await self._store.add_revision(
                 user_id, section_id, body=body, base_version=base_version,
-                author_kind=author_kind, run_ids=run_ids,
+                author_kind=author_kind, run_ids=run_ids, suggest=suggest, comment_id=comment_id,
             )
         except SectionLocked:
             # A person took the section after it was read.
             return Proposal(revision=None, failures=(CheckFailure("version", LOCKED),))
         return Proposal(revision=revision, flagged=flagged_numbers(body) if author_kind in MODEL_AUTHORS else 0)
+
+    async def suggestions(self, user_id: str, document_id: str) -> list[Revision]:
+        return await self._store.suggestions(user_id, document_id)
+
+    async def accept_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        """Commit the suggestion; NotASuggestion or SuggestionStale when it cannot be."""
+        return await self._store.accept_suggestion(user_id, revision_id)
+
+    async def reject_suggestion(self, user_id: str, revision_id: str) -> Revision:
+        return await self._store.reject_suggestion(user_id, revision_id)
+
+    async def add_comment(
+        self, user_id: str, section_id: str, *, body: str, quote: str | None = None,
+        category: CommentCategory | None = None,
+    ) -> Comment:
+        """A person's open comment on the section; ValueError for a body, quote or category that does not fit."""
+        return await self._store.add_comment(user_id, section_id, body=body, quote=quote, category=category)
+
+    async def get_comment(self, user_id: str, comment_id: str) -> Comment:
+        return await self._store.get_comment(user_id, comment_id)
+
+    async def comments(self, user_id: str, document_id: str) -> list[Comment]:
+        return await self._store.comments(user_id, document_id)
+
+    async def resolve_comment(self, user_id: str, comment_id: str) -> Comment:
+        return await self._store.resolve_comment(user_id, comment_id)
 
     async def section_gap(
         self, user_id: str, section_id: str, *, missing: str, reason: str,

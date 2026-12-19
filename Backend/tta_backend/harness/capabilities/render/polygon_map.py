@@ -14,6 +14,7 @@ from typing import Annotated, Any
 from pydantic import Field, JsonValue
 
 from tta_backend.harness.capabilities.call import Call
+from tta_backend.harness.capabilities.common import area_label
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.render.common import chart_summary, point_overlay, sources, store_and_emit
 from tta_backend.harness.capabilities.render.group import GROUP
@@ -75,12 +76,30 @@ def _bounds(collections: list[dict[str, Any]]) -> list[float] | None:
     return [min(lons), min(lats), max(lons), max(lats)]
 
 
+def _title(records: Any) -> str:
+    """What the polygons are, over where and when, from the first handle's record; "Polygon map" when it says none."""
+    if not records:
+        return "Polygon map"
+    descriptor = records[0].descriptor
+    region = descriptor.region
+    place = area_label(region) or (region if isinstance(region, str) and region else None)
+    period = descriptor.period
+    when = None if period is None else period.start if period.start == period.end else f"{period.start} to {period.end}"
+    parts = [descriptor.product or "Polygons"]
+    if place:
+        parts.append(f"over {place}")
+    title = " ".join(parts)
+    if when:
+        title = f"{title}, {when}"
+    return title if (place or when or descriptor.product) else "Polygon map"
+
+
 async def _render_polygon_map(call: Call[PolygonMapParams]) -> CapabilityResult:
     p = call.params
     records = call.handles("polygons")
     collections = [polygons_collection(c) for c in await call.open_each("polygons")]
     count = sum(len(c["features"]) for c in collections)
-    title = p.title or "Polygon map"
+    title = p.title or _title(records)
     handles = list(call.input_ids())
 
     payload: dict[str, Any] = {

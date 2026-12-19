@@ -2,13 +2,17 @@
 // fetched on its own as it nears the screen, and the user's list of documents.
 // Everything from the server is checked here, so the components only render.
 
+import { normalizeQuestion } from './pausedQuestion.js'
+
 export function documentViewUrl(apiBase, documentId) {
   return `${apiBase}/documents/${encodeURIComponent(documentId)}/view`
 }
 
 // `version` is the section's version the page shows, so a figure is never drawn from a later text.
-export function documentFigureUrl(apiBase, documentId, sectionId, index, version = null) {
+// `suggestion` asks for a figure of that pending suggestion instead of the section's text.
+export function documentFigureUrl(apiBase, documentId, sectionId, index, version = null, suggestion = null) {
   const url = `${apiBase}/documents/${encodeURIComponent(documentId)}/sections/${encodeURIComponent(sectionId)}/figures/${index}`
+  if (suggestion) return `${url}?suggestion=${encodeURIComponent(suggestion)}`
   return Number.isInteger(version) ? `${url}?version=${version}` : url
 }
 
@@ -16,8 +20,8 @@ export function documentListUrl(apiBase) {
   return `${apiBase}/documents`
 }
 
-async function fetchJson(fetcher, url, what) {
-  const response = await fetcher(url)
+async function fetchJson(fetcher, url, what, options = undefined) {
+  const response = await (options ? fetcher(url, options) : fetcher(url))
   if (!response.ok) {
     const body = await response.json().catch(() => null)
     throw new Error(body?.detail || `${what} failed with status ${response.status}`)
@@ -85,6 +89,83 @@ function normalizeBlock(block) {
   }
 }
 
+// The categories a comment may carry, as the server names them, with their labels.
+export const COMMENT_CATEGORIES = [
+  ['wrong-number', 'Wrong number'],
+  ['wrong-method', 'Wrong method'],
+  ['missing-evidence', 'Missing evidence'],
+  ['wording', 'Wording'],
+  ['other', 'Other'],
+]
+const CATEGORY_LABELS = Object.fromEntries(COMMENT_CATEGORIES)
+
+export function categoryLabel(category) {
+  return CATEGORY_LABELS[category] || ''
+}
+
+function normalizeComment(comment) {
+  return {
+    id: comment.id,
+    body: text(comment.body),
+    quote: typeof comment.quote === 'string' && comment.quote ? comment.quote : null,
+    category: CATEGORY_LABELS[comment.category] ? comment.category : null,
+    status: comment.status === 'resolved' ? 'resolved' : 'open',
+    createdAt: text(comment.created_at),
+  }
+}
+
+function normalizeSuggestion(suggestion) {
+  return {
+    id: suggestion.id,
+    commentId: typeof suggestion.comment_id === 'string' ? suggestion.comment_id : null,
+    stale: suggestion.stale === true,
+    flagged: Number(suggestion.flagged) || 0,
+    createdAt: text(suggestion.created_at),
+    blocks: list(suggestion.blocks).map(normalizeBlock).filter(Boolean),
+  }
+}
+
+const withId = item => item && typeof item.id === 'string' && item.id
+
+const REWRITE_STATUSES = ['fetching', 'waiting', 'asking', 'writing', 'done', 'failed', 'cancelled']
+const ACTIVE_REWRITE = ['fetching', 'waiting', 'asking', 'writing']
+
+// A section's latest rewrite, or null. `question` is set only while it asks one the page can answer.
+export function normalizeRewrite(raw) {
+  if (!withId(raw) || !REWRITE_STATUSES.includes(raw.status)) return null
+  return {
+    id: raw.id,
+    commentId: typeof raw.comment_id === 'string' ? raw.comment_id : null,
+    status: raw.status,
+    active: ACTIVE_REWRITE.includes(raw.status),
+    question: raw.status === 'asking' ? normalizeQuestion(raw.question) : null,
+    reason: typeof raw.reason === 'string' && raw.reason ? raw.reason : null,
+    suggestionId: typeof raw.suggestion_id === 'string' ? raw.suggestion_id : null,
+    runs: Number(raw.runs) || 0,
+  }
+}
+
+// How often the page reloads while a rewrite works without the person.
+export const REWRITE_POLL_MS = 15000
+
+// Whether the page should reload on its own: a rewrite is under way and not waiting on the person.
+export function rewriteRunning(view) {
+  return list(view?.sections).some(s => s.rewrite?.active && s.rewrite.status !== 'asking')
+}
+
+// The line a rewrite under way shows, or '' once it has ended.
+export function rewriteStatusText(rewrite) {
+  if (!rewrite) return ''
+  const runs = rewrite.runs === 1 ? '1 run' : `${rewrite.runs} runs`
+  switch (rewrite.status) {
+    case 'fetching': return 'Getting the data this comment needs…'
+    case 'waiting': return `Waiting on downloads for ${runs}… this can take several minutes; you can leave this page.`
+    case 'asking': return 'A run started for this comment needs an answer before the rewrite can go on.'
+    case 'writing': return 'Writing the suggested rewrite…'
+    default: return ''
+  }
+}
+
 // The /view response as the viewer renders it; anything malformed is dropped.
 export function normalizeDocumentView(raw) {
   return {
@@ -99,6 +180,9 @@ export function normalizeDocumentView(raw) {
       written: section.written === true,
       notice: typeof section.notice === 'string' ? section.notice : null,
       blocks: list(section.blocks).map(normalizeBlock).filter(Boolean),
+      comments: list(section.comments).filter(withId).map(normalizeComment),
+      suggestions: list(section.suggestions).filter(withId).map(normalizeSuggestion),
+      rewrite: normalizeRewrite(section.rewrite),
     })),
   }
 }
@@ -121,9 +205,55 @@ export async function fetchDocumentView({ apiBase, documentId, fetcher }) {
   return normalizeDocumentView(await fetchJson(fetcher, documentViewUrl(apiBase, documentId), 'Loading the document'))
 }
 
-export async function fetchDocumentFigure({ apiBase, documentId, sectionId, index, version = null, fetcher }) {
-  const url = documentFigureUrl(apiBase, documentId, sectionId, index, version)
+export async function fetchDocumentFigure({ apiBase, documentId, sectionId, index, version = null, suggestion = null, fetcher }) {
+  const url = documentFigureUrl(apiBase, documentId, sectionId, index, version, suggestion)
   return normalizeFigure(await fetchJson(fetcher, url, 'Drawing the figure'))
+}
+
+function post(body) {
+  return body === undefined
+    ? { method: 'POST' }
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+}
+
+const documentPath = (apiBase, documentId) => `${apiBase}/documents/${encodeURIComponent(documentId)}`
+
+// A comment on a section; `quote` is the text it is about, `category` one of COMMENT_CATEGORIES or null.
+export async function addComment({ apiBase, documentId, sectionId, body, quote = null, category = null, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/sections/${encodeURIComponent(sectionId)}/comments`
+  const sent = { body }
+  if (quote) sent.quote = quote
+  if (category) sent.category = category
+  return fetchJson(fetcher, url, 'Saving the comment', post(sent))
+}
+
+export async function resolveComment({ apiBase, documentId, commentId, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/comments/${encodeURIComponent(commentId)}/resolve`
+  return fetchJson(fetcher, url, 'Resolving the comment', post())
+}
+
+// Starts rewriting the comment's section in the background; the rewrite as normalizeRewrite gives it.
+// A rewrite that is not taken throws its reason.
+export async function rewriteFromComment({ apiBase, documentId, commentId, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/comments/${encodeURIComponent(commentId)}/rewrite`
+  return normalizeRewrite(await fetchJson(fetcher, url, 'Starting the rewrite', post()))
+}
+
+// Answers the question a rewrite stopped on; `answer` is {run_id, step, value}, as the question picker makes it.
+export async function answerRewrite({ apiBase, documentId, rewriteId, answer, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/rewrites/${encodeURIComponent(rewriteId)}/answer`
+  const sent = { run_id: answer.run_id, step: answer.step, value: answer.value }
+  return normalizeRewrite(await fetchJson(fetcher, url, 'Sending the answer', post(sent)))
+}
+
+export async function cancelRewrite({ apiBase, documentId, rewriteId, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/rewrites/${encodeURIComponent(rewriteId)}/cancel`
+  return normalizeRewrite(await fetchJson(fetcher, url, 'Stopping the rewrite', post()))
+}
+
+export async function decideSuggestion({ apiBase, documentId, suggestionId, accept, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/suggestions/${encodeURIComponent(suggestionId)}/${accept ? 'accept' : 'reject'}`
+  return fetchJson(fetcher, url, accept ? 'Accepting the suggestion' : 'Rejecting the suggestion', post())
 }
 
 // The user's documents, newest first, as {id, title, updatedAt} rows.
