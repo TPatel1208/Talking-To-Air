@@ -1,8 +1,11 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import ConnectorsPanel from './ConnectorsPanel'
+import DocumentsPanel from './DocumentsPanel.jsx'
 import AccountMenu from './AccountMenu.jsx'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
+import { filterSessions, sessionTitle } from '../utils/sessionSearch.js'
+import { outputsOf, outputLabel, canDownloadCsv } from '../utils/outputList.js'
 
 function downloadBlob(filename, blob) {
   const url = URL.createObjectURL(blob)
@@ -20,25 +23,49 @@ function filenameFromDisposition(disposition, fallback) {
   return match?.[1]?.trim() || fallback
 }
 
-async function downloadArtifact(artifact) {
-  const url = artifact.type === 'table'
-    ? `${API_BASE}/artifacts/${artifact.id}/csv`
-    : `${API_BASE}/chart/${artifact.id}/export.csv`
+// Tables export from the artifact route, charts from the chart route.
+async function downloadOutputCsv(item) {
+  const data = item.data
+  const isTable = item.kind === 'artifact' && data.type === 'table'
+  const id = item.kind === 'artifact' ? data.id : (data.chart_id ?? data.id)
+  const url = isTable
+    ? `${API_BASE}/artifacts/${id}/csv`
+    : `${API_BASE}/chart/${id}/export.csv`
   const res = await apiFetch(url)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const blob = await res.blob()
-  downloadBlob(filenameFromDisposition(res.headers.get('content-disposition'), `${artifact.title || artifact.id}.csv`), blob)
+  downloadBlob(filenameFromDisposition(res.headers.get('content-disposition'), `${data.title || id}.csv`), blob)
 }
 
-const TYPE_TAG = { table: 'CSV', map: 'MAP', comparison: 'CMP', timeseries: 'TS' }
+const NAV = [
+  { key: 'chats', label: 'Chats', icon: <path d="M4 5.5h16v10.5H9.5L5 20v-4H4z" strokeLinejoin="round" /> },
+  {
+    key: 'documents', label: 'Documents',
+    icon: <><path d="M7 3.5h7l4 4V20.5H7z" strokeLinejoin="round" /><path d="M14 3.5v4h4M9.5 12h6M9.5 15.5h6" strokeLinecap="round" strokeLinejoin="round" /></>,
+  },
+  { key: 'artifacts', label: 'Artifacts', icon: <path d="M4 19.5V10M10 19.5V5M16 19.5v-7M21 19.5H3" strokeLinecap="round" strokeLinejoin="round" /> },
+  {
+    key: 'connectors', label: 'Connectors',
+    icon: <><path d="M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0z" /><path d="M6 12H3m18 0h-3M12 6V3m0 18v-3" strokeLinecap="round" /></>,
+  },
+]
 
-function FileRow({ tag, title, subtitle, onDownload }) {
+const SECTION_LABEL_STYLE = {
+  fontSize: '10.5px', fontWeight: 700, letterSpacing: '0.06em', color: 'var(--text-muted)',
+  textTransform: 'uppercase', padding: '0 10px 8px',
+}
+
+/** One row of the Artifacts tab: a chat output, with a CSV download where one exists. */
+function OutputRow({ item, active, onClick }) {
   const [state, setState] = useState('')
+  const { title, subtitle, tag } = outputLabel(item)
+  const downloadable = canDownloadCsv(item)
 
-  const handleDownload = async () => {
+  const handleDownload = async (event) => {
+    event.stopPropagation()
     setState('downloading')
     try {
-      await onDownload()
+      await downloadOutputCsv(item)
       setState('')
     } catch (err) {
       setState(err.message || 'Failed')
@@ -47,34 +74,50 @@ function FileRow({ tag, title, subtitle, onDownload }) {
   }
 
   return (
-    <div style={{
-      display: 'flex', alignItems: 'center', gap: '9px',
-      padding: '9px 10px', borderRadius: '8px',
-      background: 'var(--bg-card)', border: '1px solid var(--border)',
-    }}>
+    <div
+      onClick={onClick}
+      style={{
+        display: 'flex', alignItems: 'center', gap: '9px',
+        padding: '9px 10px', borderRadius: '8px', cursor: 'pointer',
+        background: active ? 'var(--teal-light)' : 'var(--bg-card)',
+        border: `1px solid ${active ? 'var(--teal)' : 'var(--border)'}`,
+      }}
+    >
       <div style={{
-        width: '26px', height: '26px', borderRadius: '6px', flexShrink: 0,
+        minWidth: '26px', height: '26px', padding: '0 4px', boxSizing: 'border-box', borderRadius: '6px', flexShrink: 0,
         background: 'var(--teal-light)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-        fontSize: '8.5px', fontWeight: 800, letterSpacing: '0.02em', color: 'var(--teal-text)',
+        fontSize: '8.5px', fontWeight: 800, letterSpacing: '0.02em', color: 'var(--teal-text)', textTransform: 'uppercase',
       }}>
-        {tag}
+        {tag.slice(0, 3)}
       </div>
       <div style={{ minWidth: 0, flex: 1 }}>
         <div style={{ fontSize: '12px', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {title}
         </div>
-        <div style={{ fontSize: '10.5px', color: state && state !== 'downloading' ? 'var(--error)' : 'var(--text-muted)', marginTop: '1px' }}>
-          {state === 'downloading' ? 'Downloading…' : (state || subtitle)}
+        <div style={{
+          fontSize: '10.5px', marginTop: '1px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+          color: state && state !== 'downloading' ? 'var(--error)' : 'var(--text-muted)',
+        }}>
+          {state === 'downloading' ? 'Downloading…' : (state || subtitle || tag)}
         </div>
       </div>
-      <svg
-        onClick={handleDownload}
-        width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
-        style={{ color: 'var(--text-muted)', cursor: 'pointer', flexShrink: 0 }}
-      >
-        <path d="M12 4v12m0 0l-4.5-4.5M12 16l4.5-4.5" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M5 19h14" strokeLinecap="round" />
-      </svg>
+      {downloadable && (
+        <button
+          type="button"
+          onClick={handleDownload}
+          title="Download CSV"
+          aria-label="Download CSV"
+          style={{
+            background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', flexShrink: 0,
+            display: 'flex', color: 'var(--text-muted)',
+          }}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path d="M12 4v12m0 0l-4.5-4.5M12 16l4.5-4.5" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M5 19h14" strokeLinecap="round" />
+          </svg>
+        </button>
+      )}
     </div>
   )
 }
@@ -116,13 +159,18 @@ export default function SessionSidebar({
   onDelete,
   onLogout,
   user,
-  artifacts = [],
+  messages = [],
+  focusedOutput = null,
+  onFocusOutput,
+  onOpenDocument,
+  openDocumentId = null,
   collapsed = false,
   connectorsRequest = null,
   onCollapse,
   onExpand,
 }) {
   const [nav, setNav] = useState('chats')
+  const [query, setQuery] = useState('')
   // A connectors request from the chat switches to that view once per request.
   const [seenRequest, setSeenRequest] = useState(connectorsRequest?.nonce ?? 0)
   if (connectorsRequest && connectorsRequest.nonce !== seenRequest) {
@@ -131,10 +179,10 @@ export default function SessionSidebar({
   }
 
   const getSessionId = (session) => typeof session === 'string' ? session : session?.id
-  const getSessionTitle = (session, index) => {
-    if (session && typeof session === 'object' && session.title) return session.title
-    return `Session ${index + 1}`
-  }
+  // Titles are resolved on the full list so "Session N" keeps its number while filtering.
+  const titled = sessions.map((session, i) => ({ id: getSessionId(session), title: sessionTitle(session, i) }))
+  const visibleSessions = filterSessions(titled, query)
+  const outputs = useMemo(() => outputsOf(messages), [messages])
 
   const handleDelete = (event, id) => {
     event.stopPropagation()
@@ -196,66 +244,30 @@ export default function SessionSidebar({
           </button>
         </div>
 
-        {/* Navigation icons: Chats, Files, Connectors */}
+        {/* Navigation icons: Chats, Documents, Artifacts, Connectors */}
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', marginBottom: '16px', width: '100%' }}>
-          <button
-            type="button"
-            onClick={() => { setNav('chats'); if (onExpand) onExpand() }}
-            title="Chats"
-            aria-label="Chats"
-            style={{
-              width: '36px', height: '36px', borderRadius: '8px', border: 'none',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              background: nav === 'chats' ? 'var(--bg-secondary)' : 'transparent',
-              color: nav === 'chats' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              cursor: 'pointer', transition: 'background 0.15s, color 0.15s',
-            }}
-            onMouseEnter={e => { if (nav !== 'chats') e.currentTarget.style.background = 'var(--bg-secondary)' }}
-            onMouseLeave={e => { if (nav !== 'chats') e.currentTarget.style.background = 'transparent' }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-              <path d="M4 5.5h16v10.5H9.5L5 20v-4H4z" strokeLinejoin="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onClick={() => { setNav('files'); if (onExpand) onExpand() }}
-            title="Files"
-            aria-label="Files"
-            style={{
-              width: '36px', height: '36px', borderRadius: '8px', border: 'none',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              background: nav === 'files' ? 'var(--bg-secondary)' : 'transparent',
-              color: nav === 'files' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              cursor: 'pointer', transition: 'background 0.15s, color 0.15s',
-            }}
-            onMouseEnter={e => { if (nav !== 'files') e.currentTarget.style.background = 'var(--bg-secondary)' }}
-            onMouseLeave={e => { if (nav !== 'files') e.currentTarget.style.background = 'transparent' }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-              <path d="M4 6.5h6l1.6 2H20V18H4z" strokeLinejoin="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onClick={() => { setNav('connectors'); if (onExpand) onExpand() }}
-            title="Connectors"
-            aria-label="Connectors"
-            style={{
-              width: '36px', height: '36px', borderRadius: '8px', border: 'none',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              background: nav === 'connectors' ? 'var(--bg-secondary)' : 'transparent',
-              color: nav === 'connectors' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              cursor: 'pointer', transition: 'background 0.15s, color 0.15s',
-            }}
-            onMouseEnter={e => { if (nav !== 'connectors') e.currentTarget.style.background = 'var(--bg-secondary)' }}
-            onMouseLeave={e => { if (nav !== 'connectors') e.currentTarget.style.background = 'transparent' }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-              <path d="M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0z" />
-              <path d="M6 12H3m18 0h-3M12 6V3m0 18v-3" strokeLinecap="round" />
-            </svg>
-          </button>
+          {NAV.map(({ key, label, icon }) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => { setNav(key); if (onExpand) onExpand() }}
+              title={label}
+              aria-label={label}
+              style={{
+                width: '36px', height: '36px', borderRadius: '8px', border: 'none',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                background: nav === key ? 'var(--bg-secondary)' : 'transparent',
+                color: nav === key ? 'var(--text-primary)' : 'var(--text-secondary)',
+                cursor: 'pointer', transition: 'background 0.15s, color 0.15s',
+              }}
+              onMouseEnter={e => { if (nav !== key) e.currentTarget.style.background = 'var(--bg-secondary)' }}
+              onMouseLeave={e => { if (nav !== key) e.currentTarget.style.background = 'transparent' }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                {icon}
+              </svg>
+            </button>
+          ))}
         </div>
 
         {/* Bottom: Profile picture and Logout */}
@@ -351,66 +363,56 @@ export default function SessionSidebar({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1px', marginBottom: '16px' }}>
-        <div
-          onClick={() => setNav('chats')}
-          style={{
-            display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 10px', borderRadius: '7px',
-            fontSize: '13px', fontWeight: nav === 'chats' ? 700 : 600,
-            color: nav === 'chats' ? 'var(--text-primary)' : 'var(--text-secondary)',
-            background: nav === 'chats' ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer',
-          }}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" style={{ flexShrink: 0 }}>
-            <path d="M4 5.5h16v10.5H9.5L5 20v-4H4z" strokeLinejoin="round" />
-          </svg>
-          Chats
-        </div>
-        <div
-          onClick={() => setNav('files')}
-          style={{
-            display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 10px', borderRadius: '7px',
-            fontSize: '13px', fontWeight: nav === 'files' ? 700 : 600,
-            color: nav === 'files' ? 'var(--text-primary)' : 'var(--text-secondary)',
-            background: nav === 'files' ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer',
-          }}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" style={{ flexShrink: 0 }}>
-            <path d="M4 6.5h6l1.6 2H20V18H4z" strokeLinejoin="round" />
-          </svg>
-          Files
-        </div>
-        <div
-          onClick={() => setNav('connectors')}
-          style={{
-            display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 10px', borderRadius: '7px',
-            fontSize: '13px', fontWeight: nav === 'connectors' ? 700 : 600,
-            color: nav === 'connectors' ? 'var(--text-primary)' : 'var(--text-secondary)',
-            background: nav === 'connectors' ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer',
-          }}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" style={{ flexShrink: 0 }}>
-            <path d="M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0z" />
-            <path d="M6 12H3m18 0h-3M12 6V3m0 18v-3" strokeLinecap="round" />
-          </svg>
-          Connectors
-        </div>
+        {NAV.map(({ key, label, icon }) => (
+          <div
+            key={key}
+            onClick={() => setNav(key)}
+            style={{
+              display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 10px', borderRadius: '7px',
+              fontSize: '13px', fontWeight: nav === key ? 700 : 600,
+              color: nav === key ? 'var(--text-primary)' : 'var(--text-secondary)',
+              background: nav === key ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer',
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" style={{ flexShrink: 0 }}>
+              {icon}
+            </svg>
+            {label}
+          </div>
+        ))}
       </div>
 
       {nav === 'chats' && (
         <>
-          <div style={{ fontSize: '10.5px', fontWeight: 700, letterSpacing: '0.06em', color: 'var(--text-muted)', textTransform: 'uppercase', padding: '0 10px 8px' }}>
+          <div style={SECTION_LABEL_STYLE}>
             Recent analyses
           </div>
+          <input
+            type="search"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Escape') setQuery('') }}
+            placeholder="Search chats"
+            aria-label="Search chats"
+            style={{
+              width: '100%', boxSizing: 'border-box', marginBottom: '8px', padding: '7px 10px',
+              borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--bg-secondary)',
+              color: 'var(--text-primary)', fontSize: '12.5px', outline: 'none',
+            }}
+          />
           <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
             {sessions.length === 0 && (
               <div style={{ padding: '12px 10px', color: 'var(--text-hint, var(--text-muted))', fontSize: '12px', fontStyle: 'italic' }}>
                 No sessions yet
               </div>
             )}
-            {sessions.map((session, i) => {
-              const id = getSessionId(session)
+            {sessions.length > 0 && visibleSessions.length === 0 && (
+              <div style={{ padding: '12px 10px', color: 'var(--text-hint, var(--text-muted))', fontSize: '12px', fontStyle: 'italic' }}>
+                No chats match
+              </div>
+            )}
+            {visibleSessions.map(({ id, title }) => {
               const isActive = id === threadId
-              const title = getSessionTitle(session, i)
               return (
                 <div
                   key={id}
@@ -476,24 +478,29 @@ export default function SessionSidebar({
         </>
       )}
 
-      {nav === 'files' && (
+      {nav === 'documents' && (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          <DocumentsPanel onOpen={onOpenDocument} openId={openDocumentId} />
+        </div>
+      )}
+
+      {nav === 'artifacts' && (
         <>
-          <div style={{ fontSize: '10.5px', fontWeight: 700, letterSpacing: '0.06em', color: 'var(--text-muted)', textTransform: 'uppercase', padding: '0 10px 8px' }}>
-            Exported files
+          <div style={SECTION_LABEL_STYLE}>
+            Outputs in this chat
           </div>
           <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {artifacts.length === 0 && (
+            {outputs.length === 0 && (
               <div style={{ padding: '12px 10px', color: 'var(--text-muted)', fontSize: '12px', fontStyle: 'italic' }}>
-                No outputs yet
+                No outputs in this chat yet
               </div>
             )}
-            {artifacts.map((artifact, i) => (
-              <FileRow
-                key={artifact.id || i}
-                tag={TYPE_TAG[artifact.type] || 'OUT'}
-                title={artifact.title || 'Untitled output'}
-                subtitle={artifact.type}
-                onDownload={() => downloadArtifact(artifact)}
+            {outputs.map((item, i) => (
+              <OutputRow
+                key={`${item.kind}-${item.data.id ?? item.data.chart_id ?? i}`}
+                item={item}
+                active={focusedOutput?.data === item.data}
+                onClick={() => onFocusOutput?.(item)}
               />
             ))}
           </div>
@@ -502,7 +509,7 @@ export default function SessionSidebar({
 
       {nav === 'connectors' && (
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-          <div style={{ fontSize: '10.5px', fontWeight: 700, letterSpacing: '0.06em', color: 'var(--text-muted)', textTransform: 'uppercase', padding: '0 10px 8px' }}>
+          <div style={SECTION_LABEL_STYLE}>
             Connected services
           </div>
           <ConnectorsPanel key={connectorsRequest?.nonce ?? 0} focusType={connectorsRequest?.connectorType} />

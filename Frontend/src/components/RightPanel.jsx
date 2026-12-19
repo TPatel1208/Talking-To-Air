@@ -1,6 +1,5 @@
 import DiscoveryPane from './DiscoveryPane'
 import JobsPanel from './JobsPanel'
-import DocumentsPanel from './DocumentsPanel'
 import DiscoverJobsControl from './DiscoverJobsControl'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout'
 
@@ -22,8 +21,6 @@ export default function RightPanel({
   onCancelRun,
   onContinueRun,
   onAnswerRun,
-  onOpenDocument,
-  openDocumentId = null,
 }) {
   const hasRunningJobs = jobs.some(job => !TERMINAL_STATUSES.has(job.status))
   const isActive = tab !== null
@@ -103,8 +100,6 @@ export default function RightPanel({
               onAnswerRun={onAnswerRun}
             />
           )}
-
-          {tab === 'documents' && <DocumentsPanel onOpen={onOpenDocument} openId={openDocumentId} />}
         </div>
       )}
     </div>

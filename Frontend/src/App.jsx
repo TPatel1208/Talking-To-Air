@@ -1,12 +1,16 @@
 import Chat from './components/Chat'
+import CompareControl from './components/CompareControl'
 import OutputPanel from './components/OutputPanel'
 import RightPanel from './components/RightPanel'
+import RightRail from './components/RightRail'
 import SessionSidebar from './components/SessionSidebar'
 import { useChat } from './hooks/useChat'
 import { useDiscovery } from './hooks/useDiscovery'
 import { useJobs } from './hooks/useJobs'
 import { useRuns } from './hooks/useRuns'
-import { createEmptySelection, toggleSlot } from './utils/compareMode'
+import { createEmptySelection, filledCharts, toggleSlot } from './utils/compareMode'
+import { PANE_MIN_WIDTH, paneWidth } from './utils/artifactPaneSize'
+import { isPaneOpen, rightTabWhenPaneOpens } from './utils/rightSideLayout'
 import { authTransition } from './utils/sessionExpiry'
 import { turnCompletionFocus } from './utils/turnFocus'
 import { ensureSupabaseClient, getSupabaseClient } from './utils/supabaseClient'
@@ -26,29 +30,8 @@ import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
 import { API_BASE } from './config.js'
 import { windowPhrase } from './utils/dateWindow.js'
 
-// Thin clickable rail standing in for a side column while it's manually
-// collapsed -- keeps a one-click way back rather than the column just
-// vanishing.
-function CollapsedRail({ label, onExpand }) {
-  return (
-    <button
-      type="button"
-      onClick={onExpand}
-      title={`Show ${label}`}
-      aria-label={`Show ${label}`}
-      style={{
-        width: '28px', flexShrink: 0, border: 'none', cursor: 'pointer',
-        background: 'var(--bg-card)', color: 'var(--text-muted)',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        borderLeft: '1px solid var(--border)', borderRight: '1px solid var(--border)',
-      }}
-    >
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <polyline points="9 18 15 12 9 6" />
-      </svg>
-    </button>
-  )
-}
+// The chat column's floor; the artifact pane and side panels take the rest.
+const CHAT_MIN_WIDTH = 360
 
 // There is deliberately no token key here. supabase-js owns session
 // persistence and refresh; a second copy of the token in our own
@@ -304,7 +287,7 @@ function AuthenticatedApp({ user, onLogout }) {
     sendMessage(`Show me the result of ${label} (${job.obs_handle}).`)
   }, [sendMessage])
 
-  // The central OutputPanel shows whichever chart/artifact is "focused" —
+  // The artifact pane shows whichever chart/artifact is "focused" —
   // the newest one from a completed reply, or whatever the user clicked in
   // the chat history.
   const [focusedOutput, setFocusedOutput] = useState(null)
@@ -332,33 +315,38 @@ function AuthenticatedApp({ user, onLogout }) {
   const [compareMode, setCompareMode] = useState('off')
   const [compareCount, setCompareCount] = useState(2)
   const [compareSelection, setCompareSelection] = useState([])
-  // Bumped on every enterCompare so OutputPanel can tell "still this compare
-  // session" from "a fresh one just started" without an effect/ref -- e.g.
-  // to re-arm a dismissed collapse-panel hint per session.
-  const [compareSessionId, setCompareSessionId] = useState(0)
 
-  // Sessions, Chat, and Jobs/Discover collapse independently and only on
-  // explicit user action -- they used to auto-collapse together when compare
-  // mode started, but that made the layout jump around outside the user's
-  // control. Now it's just a manual, per-panel toggle that persists across
-  // mode changes.
+  // The sidebar collapses only on explicit user action.
   const [sessionsCollapsed, setSessionsCollapsed] = useState(false)
-  const [chatCollapsed, setChatCollapsed] = useState(false)
-  const rightPanelCollapsed = rightPanelTab === null
   const toggleSessionsCollapsed = useCallback(() => setSessionsCollapsed(v => !v), [])
-  const toggleChatCollapsed = useCallback(() => setChatCollapsed(v => !v), [])
   // A request from the chat to show a connector's card in the sidebar.
   const [connectorsRequest, setConnectorsRequest] = useState(null)
   const openConnectors = useCallback((connectorType) => {
     setSessionsCollapsed(false)
     setConnectorsRequest(prev => ({ connectorType, nonce: (prev?.nonce || 0) + 1 }))
   }, [])
-  const toggleRightPanelCollapsed = useCallback(() => setRightPanelTab(tab => tab ? null : 'discover'), [])
+
+  // The artifact pane shows beside the chat while an output is focused or compare is on.
+  // Opening it folds the right panel to its rail (see rightSideLayout.js); closing it drops Widen.
+  const paneOpen = isPaneOpen(focusedOutput, compareMode)
+  const [paneWidened, setPaneWidened] = useState(false)
+  const [prevPaneOpen, setPrevPaneOpen] = useState(paneOpen)
+  if (prevPaneOpen !== paneOpen) {
+    setPrevPaneOpen(paneOpen)
+    if (paneOpen) setRightPanelTab(tab => rightTabWhenPaneOpens(tab))
+    else setPaneWidened(false)
+  }
+  const togglePaneWidened = useCallback(() => setPaneWidened(v => !v), [])
 
   const resetCompare = useCallback(() => {
     setCompareMode('off')
     setCompareSelection([])
   }, [])
+
+  const closePane = useCallback(() => {
+    setFocusedOutput(null)
+    resetCompare()
+  }, [resetCompare])
 
   const startChoosingCompare = useCallback(() => setCompareMode('choosing-count'), [])
   const cancelChoosingCompare = useCallback(() => setCompareMode('off'), [])
@@ -367,12 +355,11 @@ function AuthenticatedApp({ user, onLogout }) {
     setCompareCount(count)
     setCompareSelection(createEmptySelection(count))
     setCompareMode('active')
-    setCompareSessionId(id => id + 1)
   }, [])
 
   const exitCompare = useCallback(() => resetCompare(), [resetCompare])
 
-  // A document opened from the Documents tab replaces whatever the centre pane shows, compare included.
+  // A document opened from the Documents tab replaces whatever the pane shows, compare included.
   const openDocument = useCallback((item) => {
     resetCompare()
     setFocusedOutput({ kind: 'document', data: item })
@@ -399,20 +386,6 @@ function AuthenticatedApp({ user, onLogout }) {
     return (active && typeof active === 'object' ? active.title : null) || (messages.length ? 'Chat' : 'New analysis')
   }, [sessions, threadId, messages.length])
 
-  const artifacts = useMemo(() => {
-    const seenArtifactIds = new Set()
-    const dedupedArtifacts = []
-    for (const msg of messages) {
-      for (const artifact of msg.artifacts || []) {
-        const key = artifact.id || JSON.stringify(artifact)
-        if (seenArtifactIds.has(key)) continue
-        seenArtifactIds.add(key)
-        dedupedArtifacts.push(artifact)
-      }
-    }
-    return dedupedArtifacts
-  }, [messages])
-
   // Detach, don't stop. Logging out is going away, not "abandon this work":
   // the turn keeps running, finishes, and its answer is in history at the
   // next sign-in. Stopping would also race the session revocation below --
@@ -423,20 +396,26 @@ function AuthenticatedApp({ user, onLogout }) {
     onLogout()
   }, [detach, onLogout])
 
+  const compareControlProps = {
+    compareMode, compareCount, filledCount: filledCharts(compareSelection).length,
+    onStart: startChoosingCompare, onCancelChoosing: cancelChoosingCompare,
+    onPickCount: enterCompare, onExit: exitCompare,
+  }
+  const openDocumentId = focusedOutput?.kind === 'document' ? focusedOutput.data.id : null
+  const paneSize = paneWidth({
+    kind: focusedOutput?.kind,
+    chartType: focusedOutput?.kind === 'chart' ? focusedOutput.data?.type : undefined,
+    compareActive: compareMode === 'active',
+    widened: paneWidened,
+  })
+
   return (
-    // Horizontally scrollable, not clipped. The three side panels are all
-    // fixed-width and flexShrink: 0 (232 + 380 + 308 = 920 px), so a viewport
-    // narrower than that plus the output panel's own floor has genuinely more
-    // content than width. `overflow: hidden` answered that by making the
-    // overflowing panel invisible AND unreachable -- measured at 556 px, the
-    // output column sat at left: 634 with a 0 px map inside it. Admitting the
-    // overflow means the user can reach it, and the three collapse toggles
-    // remain the way to make it fit.
-    //
-    // Deliberately NOT solved by auto-collapsing a panel at some breakpoint:
-    // that is what this layout used to do, and it was removed because it moved
-    // the layout around outside the user's control (see the collapse state
-    // above). Scrolling leaves the choice with them.
+    // Horizontally scrollable, not clipped. The sidebar, the chat's floor, the
+    // pane's floor and the right panel are all fixed, so a narrow viewport has
+    // genuinely more content than width; scrolling keeps every column
+    // reachable, where `overflow: hidden` would make one invisible. Nothing
+    // auto-collapses at a breakpoint, so the layout only moves when the user
+    // moves it.
     <div style={{
       display:    'flex',
       height:     '100%',
@@ -456,62 +435,71 @@ function AuthenticatedApp({ user, onLogout }) {
         onDelete={deleteSession}
         onLogout={handleLogout}
         user={user}
-        artifacts={artifacts}
+        messages={messages}
+        focusedOutput={focusedOutput}
+        onFocusOutput={setFocusedOutput}
+        onOpenDocument={openDocument}
+        openDocumentId={openDocumentId}
         collapsed={sessionsCollapsed}
         connectorsRequest={connectorsRequest}
         onCollapse={toggleSessionsCollapsed}
         onExpand={toggleSessionsCollapsed}
       />
 
-      {chatCollapsed ? (
-        <CollapsedRail label="chat" onExpand={toggleChatCollapsed} />
-      ) : (
-        <div style={{ width: '380px', flexShrink: 0, borderRight: '1px solid var(--border)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <Chat
-            messages={messages}
-            loading={loading}
-            error={error}
-            historyError={historyError}
-            onRetryHistory={retryHistory}
-            onReloadSession={reloadSession}
-            chatTitle={chatTitle}
-            onSend={sendMessage}
-            onAbort={stopTurn}
-            onClearError={clearError}
+      {/* Hidden, not unmounted, while the pane is widened, so the draft and scroll position survive. */}
+      <div style={{
+        flex: 1, minWidth: `${CHAT_MIN_WIDTH}px`, flexDirection: 'column', overflow: 'hidden',
+        display: paneOpen && paneWidened ? 'none' : 'flex',
+      }}>
+        <Chat
+          messages={messages}
+          loading={loading}
+          error={error}
+          historyError={historyError}
+          onRetryHistory={retryHistory}
+          onReloadSession={reloadSession}
+          chatTitle={chatTitle}
+          onSend={sendMessage}
+          onAbort={stopTurn}
+          onClearError={clearError}
+          focusedOutput={focusedOutput}
+          onFocusOutput={setFocusedOutput}
+          compareMode={compareMode}
+          compareSelection={compareSelection}
+          onToggleCompareSlot={toggleCompareSlot}
+          headerActions={paneOpen ? null : <CompareControl {...compareControlProps} />}
+          onOpenConnectors={openConnectors}
+        />
+      </div>
+
+      {paneOpen && (
+        <div style={{
+          // Starts at its preset share and gives way, down to its floor, before the row overflows.
+          flex: `0 1 ${paneSize}`,
+          minWidth: `${PANE_MIN_WIDTH}px`,
+          display: 'flex',
+          borderLeft: '1px solid var(--border)',
+          overflow: 'hidden',
+        }}>
+          <OutputPanel
             focusedOutput={focusedOutput}
             onFocusOutput={setFocusedOutput}
+            onSend={sendMessage}
             compareMode={compareMode}
+            compareCount={compareCount}
             compareSelection={compareSelection}
-            onToggleCompareSlot={toggleCompareSlot}
-            onCollapse={toggleChatCollapsed}
-            onOpenConnectors={openConnectors}
+            onStartCompare={startChoosingCompare}
+            onCancelChooseCompare={cancelChoosingCompare}
+            onEnterCompare={enterCompare}
+            onExitCompare={exitCompare}
+            widened={paneWidened}
+            onToggleWiden={togglePaneWidened}
+            onClose={closePane}
           />
         </div>
       )}
 
-      <OutputPanel
-        focusedOutput={focusedOutput}
-        onFocusOutput={setFocusedOutput}
-        onSend={sendMessage}
-        compareMode={compareMode}
-        compareCount={compareCount}
-        compareSelection={compareSelection}
-        compareSessionId={compareSessionId}
-        onStartCompare={startChoosingCompare}
-        onCancelChooseCompare={cancelChoosingCompare}
-        onEnterCompare={enterCompare}
-        onExitCompare={exitCompare}
-        sessionsCollapsed={sessionsCollapsed}
-        chatCollapsed={chatCollapsed}
-        rightPanelCollapsed={rightPanelCollapsed}
-        onCollapseSessions={toggleSessionsCollapsed}
-        onCollapseRightPanel={toggleRightPanelCollapsed}
-        rightPanelTab={rightPanelTab}
-        onSelectRightPanelTab={setRightPanelTab}
-        hasRunningJobs={hasRunningJobs}
-      />
-
-      {rightPanelTab !== null && (
+      {rightPanelTab !== null ? (
         <RightPanel
           tab={rightPanelTab}
           onSelectTab={setRightPanelTab}
@@ -528,9 +516,9 @@ function AuthenticatedApp({ user, onLogout }) {
           onCancelRun={cancelRun}
           onContinueRun={handleContinueRun}
           onAnswerRun={handleAnswerRun}
-          onOpenDocument={openDocument}
-          openDocumentId={focusedOutput?.kind === 'document' ? focusedOutput.data.id : null}
         />
+      ) : (
+        <RightRail onSelectTab={setRightPanelTab} hasRunningJobs={hasRunningJobs} />
       )}
     </div>
   )

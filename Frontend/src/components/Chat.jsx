@@ -20,6 +20,9 @@ import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
 import { isGroundMapArtifact } from '../utils/groundMap.js'
 
+// Messages and the composer share one centred column.
+const CHAT_COLUMN_MAX_WIDTH = 760
+
 const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', table: 'Table' }
 
 function outputLabel(item) {
@@ -512,7 +515,7 @@ export default function Chat({
   historyError, onRetryHistory, onReloadSession,
   focusedOutput, onFocusOutput,
   compareMode = 'off', compareSelection = [], onToggleCompareSlot,
-  onCollapse, onOpenConnectors,
+  headerActions = null, onOpenConnectors,
 }) {
   const [input, setInput] = useState('')
   const scrollContainerRef = useRef(null)
@@ -597,21 +600,10 @@ export default function Chat({
         }}>
           {chatTitle || 'New analysis'}
         </span>
-        {onCollapse && (
-          <button
-            type="button"
-            onClick={onCollapse}
-            title="Collapse chat"
-            aria-label="Collapse chat"
-            style={{
-              background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer',
-              display: 'flex', flexShrink: 0, color: 'var(--text-muted)',
-            }}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="15 6 9 12 15 18" />
-            </svg>
-          </button>
+        {headerActions && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {headerActions}
+          </div>
         )}
       </div>
 
@@ -710,7 +702,10 @@ export default function Chat({
         {isEmpty ? (
           <EmptyState onChipClick={handleSend} />
         ) : (
-          <div style={{ padding: '20px 20px 8px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{
+            padding: '20px 20px 8px', display: 'flex', flexDirection: 'column', gap: '16px',
+            width: '100%', maxWidth: `${CHAT_COLUMN_MAX_WIDTH}px`, margin: '0 auto', boxSizing: 'border-box',
+          }}>
             {messages.map((msg, i) =>
               msg.isLoading ? (
                 <LoadingMessage
@@ -753,7 +748,7 @@ export default function Chat({
           background: 'var(--bg-card)', border: '1px solid var(--border)',
           borderRadius: '18px', padding: '8px 8px 8px 18px',
           boxShadow: 'var(--shadow-md)',
-          maxWidth: '760px', margin: '0 auto',
+          maxWidth: `${CHAT_COLUMN_MAX_WIDTH}px`, margin: '0 auto',
           transition: 'border-color 0.15s',
         }}
           onFocusCapture={e => e.currentTarget.style.borderColor = 'var(--border-hover)'}

@@ -1,7 +1,6 @@
 const TABS = [
   { id: 'discover', label: 'Discover' },
   { id: 'jobs', label: 'Jobs' },
-  { id: 'documents', label: 'Documents' },
 ]
 
 const tabButtonStyle = {
@@ -37,7 +36,7 @@ function Chevron({ up }) {
   )
 }
 
-/* The right panel's tabs: Discover, Jobs and Documents. Collapsed, each opens its tab; open, the current one
+/* The right panel's tabs: Discover and Jobs. Collapsed, each opens its tab; open, the current one
    closes the panel when clicked again. */
 export default function DiscoverJobsControl({ tab, onSelectTab, hasRunningJobs, style: customStyle = {} }) {
   const isMinimized = tab === null
