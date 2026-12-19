@@ -56,7 +56,10 @@ DOCUMENT = Document(id="doc_" + "0" * 32, user_id=USER, title="Ozone, July 2026"
 
 
 def other_section() -> Section:
-    return Section(id="sec_" + "2" * 32, document_id=DOCUMENT.id, key="later", position=1, title="Later", status="draft")
+    return Section(
+        id="sec_" + "2" * 32, document_id=DOCUMENT.id, key="later", position=1, title="Later", status="draft",
+        guidance="What comes next.",
+    )
 
 
 class ViewTests(unittest.IsolatedAsyncioTestCase):
@@ -147,6 +150,7 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["version"], later["version"]), (1, None))
         self.assertIn("Highlighted numbers", first["notice"])
         self.assertEqual((later["number"], later["written"], later["blocks"]), (2, False, []))
+        self.assertEqual((first["guidance"], later["guidance"]), ("", "What comes next."))
         self.assertEqual(later["notice"], "This section has not been written.")
         paragraph, gap, external = first["blocks"]
         found, typed, missing = paragraph["content"][1], paragraph["content"][2], paragraph["content"][5]

@@ -154,8 +154,10 @@ class ServiceDesk:
     async def create(self, title: str) -> str:
         return (await self._service.create_document(self._user_id, title)).id
 
-    async def add_section(self, document_id: str, *, key: str, title: str) -> DeskSection:
-        section = await self._service.add_section(self._user_id, document_id, key=key, title=title)
+    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+        section = await self._service.add_section(
+            self._user_id, document_id, key=key, title=title, guidance=guidance,
+        )
         return DeskSection(id=section.id, version=section.version)
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
@@ -205,7 +207,7 @@ class ServiceDesk:
             run_ids = revision.run_ids
         return DeskBrief(
             document_id=document.id, document_title=document.title, key=section.key, title=section.title,
-            other_titles=tuple(s.title for s in sections if s.id != section.id and s.status != "excluded"),
+            guidance=section.guidance, other_titles=tuple(s.title for s in sections if s.id != section.id and s.status != "excluded"),
             version=section.version, run_ids=run_ids, current=current,
         )
 

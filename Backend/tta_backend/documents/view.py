@@ -334,6 +334,7 @@ async def document_view(
             "version": revision.version if revision is not None else None,
             "number": numbers[section.key],
             "title": section.title,
+            "guidance": section.guidance,
             "written": revision is not None,
             "blocks": section_blocks,
             "notice": NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged else None,

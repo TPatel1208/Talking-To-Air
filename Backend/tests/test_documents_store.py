@@ -204,6 +204,17 @@ class DocumentStoreContract:
         section = await self.store.add_section("user-a", document.id, key="a", title="A", min_mode="validated")
         self.assertEqual((await self.store.get_section("user-a", section.id)).min_mode, "validated")
 
+    async def test_guidance_is_kept_and_empty_by_default(self):
+        document = await self.store.create_document("user-a", "Report")
+        guided = await self.store.add_section("user-a", document.id, key="a", title="A", guidance="Lead with the peak.")
+        plain = await self.store.add_section("user-a", document.id, key="b", title="B")
+        self.assertEqual(guided.guidance, "Lead with the peak.")
+        got = await self.store.sections("user-a", document.id)
+        self.assertEqual([s.guidance for s in got], ["Lead with the peak.", ""])
+        self.assertEqual((await self.store.get_section("user-a", plain.id)).guidance, "")
+        with self.assertRaises(ValueError):
+            await self.store.add_section("user-a", document.id, key="c", title="C", guidance="a\x00b")
+
     async def test_sections_append_in_order(self):
         document = await self.store.create_document("user-a", "Report")
         for key in ("a", "b", "c"):

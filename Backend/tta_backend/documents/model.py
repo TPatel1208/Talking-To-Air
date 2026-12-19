@@ -184,6 +184,8 @@ class Section:
     lease_expires_at: datetime.datetime | None = None
     locked_by_user: str | None = None
     stale_reason: str | None = None
+    # What the section is for, from the outline it was written from; empty when none was given.
+    guidance: str = ""
 
 
 def holds_lease(section: Section, run_id: str, now: datetime.datetime) -> bool:
@@ -268,7 +270,7 @@ class DocumentStore(Protocol):
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None,
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
     ) -> Section:
         """A new empty section; at the end when ``position`` is None, else before the section now there.
 

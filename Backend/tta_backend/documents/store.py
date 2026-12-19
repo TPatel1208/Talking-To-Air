@@ -232,9 +232,10 @@ class InMemoryDocumentStore:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None,
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
     ) -> Section:
         _check_section(key, title, min_mode)
+        _check_text(guidance)
         document = self._document(user_id, document_id)
         existing = self._in_document(document_id)
         if any(s.key == key for s in existing):
@@ -244,7 +245,7 @@ class InMemoryDocumentStore:
             self._sections[other.id] = dataclasses.replace(other, position=i if i < at else i + 1)
         section = Section(
             id=new_section_id(), document_id=document_id, key=key, position=at,
-            title=title, status="empty", min_mode=min_mode,
+            title=title, status="empty", min_mode=min_mode, guidance=guidance,
         )
         self._sections[section.id] = section
         self._documents[document_id] = dataclasses.replace(document, updated_at=_now())
@@ -517,6 +518,8 @@ _TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS document_sections_by_document ON document_sections (document_id, position)",
+    # Added after the table was first created, so older databases gain it here.
+    "ALTER TABLE document_sections ADD COLUMN IF NOT EXISTS guidance TEXT NOT NULL DEFAULT ''",
     """
     CREATE TABLE IF NOT EXISTS section_revisions (
         id TEXT PRIMARY KEY,
@@ -588,7 +591,7 @@ async def ensure_tables(connect: Connect) -> None:
 _DOCUMENT_COLUMNS = "id, user_id, title, template, template_version, facts, created_at, updated_at"
 _SECTION_COLUMNS = (
     "s.id, s.document_id, s.key, s.position, s.title, s.status, s.min_mode, s.current_revision, s.version, "
-    "s.lease_run_id, s.lease_expires_at, s.locked_by_user, s.stale_reason"
+    "s.lease_run_id, s.lease_expires_at, s.locked_by_user, s.stale_reason, s.guidance"
 )
 _REVISION_COLUMNS = (
     "r.id, r.section_id, r.version, r.base_version, r.body, r.state, r.author_kind, r.run_ids, "
@@ -611,7 +614,7 @@ def _section_from_row(row: Sequence[Any]) -> Section:
     return Section(
         id=row[0], document_id=row[1], key=row[2], position=row[3], title=row[4], status=row[5],
         min_mode=row[6], current_revision=row[7], version=row[8], lease_run_id=row[9],
-        lease_expires_at=row[10], locked_by_user=row[11], stale_reason=row[12],
+        lease_expires_at=row[10], locked_by_user=row[11], stale_reason=row[12], guidance=row[13],
     )
 
 
@@ -740,9 +743,10 @@ class PostgresDocumentStore:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None,
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
     ) -> Section:
         _check_section(key, title, min_mode)
+        _check_text(guidance)
         async with self._connect() as conn:
             # The document row serialises concurrent inserts, so positions never collide.
             cur = await conn.execute(
@@ -767,14 +771,15 @@ class PostgresDocumentStore:
             )
             section = Section(
                 id=new_section_id(), document_id=document_id, key=key, position=at,
-                title=title, status="empty", min_mode=min_mode,
+                title=title, status="empty", min_mode=min_mode, guidance=guidance,
             )
             await conn.execute(
                 """
-                INSERT INTO document_sections (id, document_id, key, position, title, status, min_mode, version)
-                VALUES (%s, %s, %s, %s, %s, 'empty', %s, 0)
+                INSERT INTO document_sections
+                    (id, document_id, key, position, title, status, min_mode, version, guidance)
+                VALUES (%s, %s, %s, %s, %s, 'empty', %s, 0, %s)
                 """,
-                (section.id, document_id, key, at, title, min_mode),
+                (section.id, document_id, key, at, title, min_mode, guidance),
             )
             await conn.execute("UPDATE documents SET updated_at = %s WHERE id = %s", (_now(), document_id))
         return section

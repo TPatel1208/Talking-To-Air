@@ -73,10 +73,10 @@ class DocumentService:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None,
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
     ) -> Section:
         return await self._store.add_section(
-            user_id, document_id, key=key, title=title, min_mode=min_mode, position=position,
+            user_id, document_id, key=key, title=title, min_mode=min_mode, position=position, guidance=guidance,
         )
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:

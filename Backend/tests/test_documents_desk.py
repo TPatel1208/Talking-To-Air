@@ -74,7 +74,9 @@ class DeskTests(unittest.IsolatedAsyncioTestCase):
         self.desk = ServiceDesk(USER, self.service, self.store)
         self.run = self.reader.add(USER, result(run_id())).trace_id
         self.document_id = await self.desk.create("Wildfire ozone")
-        self.section = await self.desk.add_section(self.document_id, key="s1", title="Hourly ozone")
+        self.section = await self.desk.add_section(
+            self.document_id, key="s1", title="Hourly ozone", guidance="The highest hourly values.",
+        )
 
     def paragraph(self, name: str = "peak ozone") -> Draft:
         return draft(ParagraphBlock(parts=(
@@ -89,6 +91,10 @@ class DeskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.section.version, 0)
         [stored] = await self.store.sections(USER, self.document_id)
         self.assertEqual((stored.id, stored.key, stored.title), (self.section.id, "s1", "Hourly ozone"))
+        self.assertEqual(stored.guidance, "The highest hourly values.")
+        brief = await self.desk.brief(self.section.id)
+        assert brief is not None
+        self.assertEqual(brief.guidance, "The highest hourly values.")
 
     async def test_a_draft_under_the_runs_lease_commits(self):
         claimed = await self.claim()

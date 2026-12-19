@@ -113,7 +113,9 @@ class RewriteCase(unittest.IsolatedAsyncioTestCase):
         document = await self.service.create_document(USER, "Ozone report")
         self.document_id = document.id
         self.intro = await self.service.add_section(USER, document.id, key="s1", title="Introduction")
-        self.section = await self.service.add_section(USER, document.id, key="s2", title="Ozone levels")
+        self.section = await self.service.add_section(
+            USER, document.id, key="s2", title="Ozone levels", guidance="Where and when ozone was highest.",
+        )
         self.original = await self.store.add_revision(
             USER, self.section.id, body=prose(Text(text="Ozone peaked at "), FindingRef(
                 attrs=FindingAttrs(run_id=self.run_id, name="max ozone"),
@@ -173,6 +175,7 @@ class RewriteTests(RewriteCase):
         self.assertTrue(system.endswith(REVISING))
         self.assertIn("This section: Ozone levels", prompt)
         self.assertIn("Other sections: Introduction", prompt)
+        self.assertIn("Guidance: Where and when ozone was highest.", prompt)
         current = json.dumps({"blocks": draft_blocks(self.original.body)}, ensure_ascii=False, separators=(", ", ": "))
         self.assertIn(current, prompt)
         self.assertIn("Comment:\nSay where the peak was.", prompt)
