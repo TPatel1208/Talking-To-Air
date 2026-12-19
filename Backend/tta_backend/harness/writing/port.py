@@ -50,6 +50,8 @@ class DeskBrief:
     run_ids: tuple[str, ...]
     # The current text in the draft's block shape; empty for a section never written.
     current: tuple[dict[str, Any], ...]
+    # Which blocks of ``current``, counted from 1, a person wrote.
+    persons_blocks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

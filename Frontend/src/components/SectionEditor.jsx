@@ -158,7 +158,7 @@ const primaryButtonStyle = {
 }
 const hintStyle = { fontSize: '12px', color: '#57606a', margin: '0 0 8px', lineHeight: 1.5 }
 
-function LoadedEditor({ documentId, editable, onSaved, onCancel }) {
+function LoadedEditor({ documentId, editable, onSaved, onCancel, onReload }) {
   const content = useMemo(() => toEditorDoc(editable.body, editable.labels), [editable])
   const editor = useEditor({ extensions: EXTENSIONS, content, autofocus: 'end' })
   const [saving, setSaving] = useState(false)
@@ -175,7 +175,7 @@ function LoadedEditor({ documentId, editable, onSaved, onCancel }) {
       onSaved(saved)
     } catch (failure) {
       setSaving(false)
-      setError(failure.message || 'Saving the section failed')
+      setError({ text: failure.message || 'Saving the section failed', changed: failure.status === 409 })
     }
   }
 
@@ -186,7 +186,17 @@ function LoadedEditor({ documentId, editable, onSaved, onCancel }) {
       <div style={{ border: '1px solid #8CCFC3', borderRadius: '6px', padding: '10px 12px', background: '#fff' }}>
         <EditorContent editor={editor} />
       </div>
-      {error && <div role="alert" style={{ fontSize: '12px', color: 'var(--error)', marginTop: '6px' }}>{error}</div>}
+      {error && (
+        <div role="alert" style={{ fontSize: '12px', color: 'var(--error)', marginTop: '6px' }}>
+          {error.text}
+          {error.changed && (
+            <button
+              type="button" onClick={onReload} style={{ ...smallButtonStyle, marginLeft: '8px' }}
+              title="Open the section's current text; what you typed here is replaced"
+            >Reload the section</button>
+          )}
+        </div>
+      )}
       <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '8px' }}>
         <button type="button" onClick={onCancel} disabled={saving} style={smallButtonStyle}>Cancel</button>
         <button type="button" onClick={save} disabled={saving} style={primaryButtonStyle}>{saving ? 'Saving…' : 'Save'}</button>
@@ -200,6 +210,8 @@ function LoadedEditor({ documentId, editable, onSaved, onCancel }) {
    it are highlighted as unverified. */
 export default function SectionEditor({ documentId, sectionId, onSaved, onCancel }) {
   const [state, setState] = useState({ editable: null, error: null })
+  // Bumped to open the section's text afresh, after a save found it changed.
+  const [opened, setOpened] = useState(0)
 
   useEffect(() => {
     let alive = true
@@ -207,7 +219,12 @@ export default function SectionEditor({ documentId, sectionId, onSaved, onCancel
       .then(editable => { if (alive) setState({ editable, error: null }) })
       .catch(error => { if (alive) setState({ editable: null, error: error.message || 'Opening the section failed' }) })
     return () => { alive = false }
-  }, [documentId, sectionId])
+  }, [documentId, sectionId, opened])
+
+  const reload = () => {
+    setState({ editable: null, error: null })
+    setOpened(n => n + 1)
+  }
 
   return (
     <div className="section-editor" style={{ margin: '4px 0 12px' }}>
@@ -224,7 +241,10 @@ export default function SectionEditor({ documentId, sectionId, onSaved, onCancel
       )}
       {!state.editable && !state.error && <div style={hintStyle}>Opening…</div>}
       {state.editable && (
-        <LoadedEditor documentId={documentId} editable={state.editable} onSaved={onSaved} onCancel={onCancel} />
+        <LoadedEditor
+          key={`${state.editable.version}:${opened}`} documentId={documentId} editable={state.editable}
+          onSaved={onSaved} onCancel={onCancel} onReload={reload}
+        />
       )}
     </div>
   )

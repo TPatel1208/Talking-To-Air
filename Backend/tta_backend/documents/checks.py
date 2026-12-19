@@ -498,6 +498,37 @@ def mark_edited(body: SectionBody, current: SectionBody | None) -> SectionBody:
     return body.model_copy(update={"content": tuple(visit(block) for block in body.content)})
 
 
+def _plain_key(paragraph: Paragraph) -> str:
+    """The paragraph's words and references with every mark dropped, as a writer reads it back."""
+    bare = tuple(node.model_copy(update={"marks": ()}) if isinstance(node, Text) else node for node in paragraph.content)
+    return json.dumps([node.model_dump(mode="json") for node in _joined(bare)], sort_keys=True)
+
+
+def keep_persons_paragraphs(body: SectionBody, current: SectionBody | None) -> SectionBody:
+    """A model's ``body`` with each paragraph that repeats one of a person's in ``current`` word for word replaced
+    by that paragraph as stored, edited mark, bold, italic and unverified marks included. A writer reads the
+    current text without marks, so this is how a paragraph it kept stays the person's."""
+    if current is None:
+        return body
+    theirs = {_plain_key(p): p for p in _paragraphs(current) if p.attrs.edited}
+    if not theirs:
+        return body
+
+    def paragraph(block: Paragraph) -> Paragraph:
+        return theirs.get(_plain_key(block), block)
+
+    def visit(block: Block) -> Block:
+        if isinstance(block, Paragraph):
+            return paragraph(block)
+        if isinstance(block, BulletList | OrderedList):
+            return block.model_copy(update={"content": tuple(
+                item.model_copy(update={"content": tuple(paragraph(p) for p in item.content)}) for item in block.content
+            )})
+        return block
+
+    return body.model_copy(update={"content": tuple(visit(block) for block in body.content)})
+
+
 def _content_key(paragraph: Paragraph) -> str:
     """The paragraph's content as text, marks in name order, since an editor may give them in any order."""
     nodes = []

@@ -367,7 +367,9 @@ async def edit_view(
     numbers = {s.key: index for index, s in enumerate(shown, start=1)}
     revision = revisions.get(section.id)
     body = revision.body if revision is not None else SectionBody()
-    earlier = [revisions[s.id].body for s in shown[:shown.index(section)] if s.id in revisions] if section in shown else []
+    # Matched by id: ``section`` may have been read before ``sections``.
+    place = next((i for i, s in enumerate(shown) if s.id == section.id), 0)
+    earlier = [revisions[s.id].body for s in shown[:place] if s.id in revisions]
     resolved = await resolve([body], user_id=user_id, reader=reader)
     blocks = _Blocks(
         resolved, numbers,

@@ -147,7 +147,7 @@ async def rewrite_section(
                 scope.result = {"runs": len(chosen)}
             revising = Revising(
                 current=brief.current, comment=ask.comment, quote=ask.quote, category=ask.category,
-                unavailable=ask.unavailable,
+                unavailable=ask.unavailable, persons_blocks=brief.persons_blocks,
             )
             artifacts = await _describe(desk, chosen, f"section {brief.key}", run_id)
             failures: tuple[str, ...] = ()

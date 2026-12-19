@@ -501,12 +501,12 @@ function savedNote(saved) {
   return { text, error: false }
 }
 
-function DocumentSection({ documentId, section, scrollRoot, note, onChanged }) {
+function DocumentSection({ documentId, section, scrollRoot, note, onChanged, loading }) {
   const textRef = useRef(null)
   const [editing, setEditing] = useState(false)
   // The version a save made; the old text is not shown again while the page reloads to it.
   const [savedVersion, setSavedVersion] = useState(0)
-  const reloading = !editing && savedVersion > (section.version ?? 0)
+  const reloading = !editing && loading && savedVersion > (section.version ?? 0)
   return (
     <section style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
@@ -536,13 +536,14 @@ function DocumentSection({ documentId, section, scrollRoot, note, onChanged }) {
   )
 }
 
-function DocumentBody({ view, scrollRoot, notes, onChanged }) {
+function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
   return (
     <article style={paperStyle}>
       <h1 style={{ fontSize: '24px', margin: '0 0 22px', lineHeight: 1.25 }}>{view.title}</h1>
       {view.sections.map(section => (
         <DocumentSection
           key={section.id} documentId={view.id} section={section} scrollRoot={scrollRoot} note={notes[section.id]} onChanged={onChanged}
+          loading={loading}
         />
       ))}
     </article>
@@ -619,7 +620,7 @@ export default function DocumentViewer({ documentId, title }) {
       </div>
       <div ref={scrollRoot} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '22px', background: 'var(--bg-secondary)' }}>
         {loaded.error && !loading && <div role="alert" style={{ ...noticeStyle, maxWidth: '780px', margin: '0 auto 12px' }}>{loaded.error}</div>}
-        {view && <DocumentBody view={view} scrollRoot={scrollRoot} notes={notes} onChanged={changed} />}
+        {view && <DocumentBody view={view} scrollRoot={scrollRoot} notes={notes} onChanged={changed} loading={loading} />}
       </div>
     </div>
   )

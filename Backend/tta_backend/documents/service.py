@@ -22,6 +22,7 @@ from tta_backend.documents.checks import (
     drop_repeated_units,
     flag_typed_numbers,
     flagged_numbers,
+    keep_persons_paragraphs,
     mark_edited,
     strip_flags,
 )
@@ -111,6 +112,7 @@ class DocumentService:
         if section.current_revision is not None:
             current = (await self._store.get_revision(user_id, section.current_revision)).body
         if author_kind in MODEL_AUTHORS:
+            body = keep_persons_paragraphs(body, current)
             body = await drop_repeated_units(body, user_id=user_id, run_ids=run_ids, reader=self._reader)
             body = strip_flags(body)
             if flag_numbers:

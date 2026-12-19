@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from tests.test_documents_checks import CHART, USER, FakeReader, finding, para, result, run_id, text
 from tta_backend.documents.model import SectionChanged, SectionLocked, SectionNotFound
-from tta_backend.documents.nodes import FigureAttrs, FigureRef, GapNode, SectionBody
+from tta_backend.documents.nodes import FigureAttrs, FigureRef, GapNode, Paragraph, SectionBody
 from tta_backend.documents.service import LOCKED, NO_LEASE, DocumentService
 from tta_backend.documents.store import InMemoryDocumentStore
 
@@ -352,3 +352,35 @@ class EditTests(unittest.IsolatedAsyncioTestCase):
             lease_run_id=LEASE_RUN, run_ids=[self.run],
         )
         self.assertTrue(proposal.accepted, proposal.failures)
+
+    # A writer reads the text without marks; a paragraph of a person's it keeps word for word stays theirs.
+
+    async def edited_by_hand(self) -> Paragraph:
+        first, _, chart = (await self.stored()).content
+        theirs = para(text("Staff counted 12 monitors, "), text("mostly", "italic"), text(" near the coast."))
+        await self.service.edit(USER, self.section.id, SectionBody(content=(first, theirs, chart)), base_version=1)
+        await self.service.claim_lease(USER, self.section.id, run_id=LEASE_RUN, seconds=60)
+        return (await self.stored()).content[1]
+
+    async def test_a_paragraph_kept_word_for_word_comes_back_as_the_persons(self):
+        stored = await self.edited_by_hand()
+        first, _, chart = (await self.stored()).content
+        read_back = para(text("Staff counted 12 monitors, mostly near the coast."))
+        proposal = await self.service.propose(
+            USER, self.section.id, SectionBody(content=(first, read_back, chart)), base_version=2, author_kind="writer",
+            lease_run_id=LEASE_RUN, run_ids=[self.run], suggest=True,
+        )
+        self.assertTrue(proposal.accepted, proposal.failures)
+        assert proposal.revision is not None
+        self.assertEqual(proposal.revision.body.content[1], stored)
+        self.assertTrue(stored.attrs.edited)
+
+    async def test_a_paragraph_the_writer_changed_is_its_own_and_checked(self):
+        await self.edited_by_hand()
+        first, _, chart = (await self.stored()).content
+        reworded = para(text("Staff counted 12 monitors along the coast."))
+        proposal = await self.service.propose(
+            USER, self.section.id, SectionBody(content=(first, reworded, chart)), base_version=2, author_kind="writer",
+            lease_run_id=LEASE_RUN, run_ids=[self.run],
+        )
+        self.assertEqual([f.check for f in proposal.failures], ["numbers"])
