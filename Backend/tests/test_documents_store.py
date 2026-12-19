@@ -13,6 +13,7 @@ from tta_backend.documents.model import (
     RewriteBusy,
     RewriteClosed,
     RewriteNotFound,
+    SectionChanged,
     SuggestionStale,
     SectionLeased,
     SectionLocked,
@@ -303,6 +304,18 @@ class DocumentStoreContract:
         self.assertEqual((ahead.state, ahead.version), ("suggested", None))
         got = await self.store.get_section("user-a", section.id)
         self.assertEqual((got.version, got.current_revision, got.status), (0, None, "empty"))
+
+    async def test_commit_only_stores_nothing_for_a_section_not_at_the_base_version(self):
+        _, section = await self.make_section()
+        with self.assertRaises(SectionChanged):
+            await self.store.add_revision(
+                "user-a", section.id, body=prose(), base_version=3, author_kind="user", commit_only=True,
+            )
+        self.assertEqual(await self.store.revisions("user-a", section.id), [])
+        made = await self.store.add_revision(
+            "user-a", section.id, body=prose(), base_version=0, author_kind="user", commit_only=True,
+        )
+        self.assertEqual((made.state, made.version), ("committed", 1))
 
     async def test_a_body_of_only_gaps_makes_the_section_a_gap(self):
         _, section = await self.make_section()

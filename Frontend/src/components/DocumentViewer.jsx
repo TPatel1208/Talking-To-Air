@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import QuestionPicker from './QuestionPicker'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
@@ -23,6 +23,9 @@ import {
 } from '../utils/documentView.js'
 import { saveBlob } from '../utils/saveBlob.js'
 import { smallButtonStyle } from '../utils/metadataUiHelpers.js'
+
+// The editor is a large bundle, fetched the first time a section is edited.
+const SectionEditor = lazy(() => import('./SectionEditor.jsx'))
 
 const primaryButtonStyle = {
   ...smallButtonStyle,
@@ -63,7 +66,7 @@ function Inlines({ nodes }) {
     if (node.bold) content = <strong>{content}</strong>
     if (node.italic) content = <em>{content}</em>
     if (node.unverified) {
-      content = <mark title="Typed by the writer, not drawn from a finding" style={unverifiedStyle}>{content}</mark>
+      content = <mark title="Typed, not drawn from a finding" style={unverifiedStyle}>{content}</mark>
     }
     return <span key={i}>{content}</span>
   })
@@ -434,7 +437,7 @@ function SuggestionPanel({ documentId, section, suggestion, comment, scrollRoot,
   )
 }
 
-function SectionReview({ documentId, section, textRef, scrollRoot, note, onChanged }) {
+function SectionReview({ documentId, section, textRef, scrollRoot, note, onChanged, editing, onEdit }) {
   const [quote, setQuote] = useState(null)
   const [showResolved, setShowResolved] = useState(false)
   const open = section.comments.filter(c => c.status === 'open')
@@ -469,7 +472,7 @@ function SectionReview({ documentId, section, textRef, scrollRoot, note, onChang
           {showResolved && resolved.map(c => <CommentItem key={c.id} documentId={documentId} sectionId={section.id} comment={c} rewriting={rewriting} onChanged={onChanged} />)}
         </div>
       )}
-      {quote !== null
+      {editing ? null : quote !== null
         ? <CommentForm documentId={documentId} sectionId={section.id} quote={quote} rewriting={rewriting} onChanged={saved} onCancel={() => setQuote(null)} />
         : (
           <div style={{ ...rowStyle, justifyContent: 'flex-end' }}>
@@ -484,26 +487,50 @@ function SectionReview({ documentId, section, textRef, scrollRoot, note, onChang
               onMouseDown={() => setQuote(selectedIn(textRef.current))}
               onClick={() => setQuote(q => q ?? selectedIn(textRef.current))}
             >Comment</button>
+            <button type="button" style={smallButtonStyle} onClick={onEdit} title="Edit this section's text yourself">Edit</button>
           </div>
         )}
     </div>
   )
 }
 
+function savedNote(saved) {
+  const text = saved.flagged > 0
+    ? 'Saved. Highlighted numbers are typed rather than drawn from a finding; check them before sharing.'
+    : 'Saved.'
+  return { text, error: false }
+}
+
 function DocumentSection({ documentId, section, scrollRoot, note, onChanged }) {
   const textRef = useRef(null)
+  const [editing, setEditing] = useState(false)
+  // The version a save made; the old text is not shown again while the page reloads to it.
+  const [savedVersion, setSavedVersion] = useState(0)
+  const reloading = !editing && savedVersion > (section.version ?? 0)
   return (
     <section style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
         <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
-        {section.blocks.map((block, i) => (
-          // Keyed by version too, so a rewritten section's figures start afresh.
-          <Block key={`${section.version}:${i}`} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
-        ))}
-        {section.notice && <div style={noticeStyle}>{section.notice}</div>}
+        {editing
+          ? (
+            <Suspense fallback={<div style={noticeStyle}>Opening the editor…</div>}>
+              <SectionEditor
+                documentId={documentId} sectionId={section.id} onCancel={() => setEditing(false)}
+                onSaved={saved => { setSavedVersion(saved.version); setEditing(false); onChanged(section.id, savedNote(saved)) }}
+              />
+            </Suspense>
+          )
+          : reloading
+            ? <div style={noticeStyle}>Loading the saved text…</div>
+            : section.blocks.map((block, i) => (
+            // Keyed by version too, so a rewritten section's figures start afresh.
+            <Block key={`${section.version}:${i}`} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
+          ))}
+        {!editing && !reloading && section.notice && <div style={noticeStyle}>{section.notice}</div>}
       </div>
       <SectionReview
         documentId={documentId} section={section} textRef={textRef} scrollRoot={scrollRoot} note={note} onChanged={onChanged}
+        editing={editing} onEdit={() => setEditing(true)}
       />
     </section>
   )

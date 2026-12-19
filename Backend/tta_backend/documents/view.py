@@ -10,6 +10,10 @@ Each section also carries its comments and its pending suggestions, a
 suggestion's blocks shown as the section's would be, its figures and tables
 numbered from where the section's own start.
 
+``edit_view`` gives one section's stored text for the editor, with what each
+part a person cannot type shows: findings, section references, figures,
+tables and gaps.
+
 ``figure_view`` draws one figure's panels at VIEW_DPI, as the page reaches it,
 through a FigureCache so a figure seen again is not drawn again; a figure of a
 suggestion is asked for by the suggestion's id.
@@ -38,6 +42,8 @@ from tta_backend.documents.nodes import (
     TableRef,
     Text,
     figure_refs,
+    inline_nodes,
+    table_refs,
 )
 from tta_backend.documents.print_figures import Extent, print_png
 from tta_backend.documents.report_tables import ReportTable
@@ -348,6 +354,56 @@ async def document_view(
         "title": document.title,
         "updated_at": document.updated_at.isoformat(),
         "sections": out,
+    }
+
+
+async def edit_view(
+    sections: Sequence[Section], revisions: Mapping[str, Revision], section: Section, *,
+    user_id: str, reader: RenderReader,
+) -> Json:
+    """``section``'s stored text and version for the editor, with each finding's printed value, each section
+    reference's wording, and a line for each figure, table, gap and uploaded figure, by its place in the body."""
+    shown = _shown(sections)
+    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    revision = revisions.get(section.id)
+    body = revision.body if revision is not None else SectionBody()
+    earlier = [revisions[s.id].body for s in shown[:shown.index(section)] if s.id in revisions] if section in shown else []
+    resolved = await resolve([body], user_id=user_id, reader=reader)
+    blocks = _Blocks(
+        resolved, numbers,
+        figures_before=sum(len(figure_refs(b)) for b in earlier), tables_before=sum(len(table_refs(b)) for b in earlier),
+    )
+    rendered = blocks.body(body)
+    lines: list[str | None] = []
+    for block in rendered:
+        if block["type"] in ("figure", "table"):
+            lines.append(block["caption"])
+        elif block["type"] == "gap":
+            lines.append(f"Missing: {block['missing']} {block['reason']}")
+        elif block["type"] == "notice":
+            lines.append(block["text"])
+        else:
+            lines.append(None)
+    findings: dict[tuple[str, str], Json] = {}
+    references: dict[str, str] = {}
+    for _, node in inline_nodes(body):
+        if isinstance(node, FindingRef):
+            [shown_finding] = blocks.inlines([node])
+            findings.setdefault((node.attrs.run_id, node.attrs.name), {
+                "run_id": node.attrs.run_id, "name": node.attrs.name, "text": shown_finding["text"],
+                "found": shown_finding["found"],
+            })
+        elif isinstance(node, SectionRef):
+            references[node.attrs.key] = blocks.inlines([node])[0]["text"]
+    return {
+        "section_id": section.id,
+        "title": section.title,
+        "guidance": section.guidance,
+        "version": section.version,
+        "body": body.to_json(),
+        "findings": list(findings.values()),
+        "sections": references,
+        "blocks": lines,
     }
 
 

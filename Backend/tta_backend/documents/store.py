@@ -35,6 +35,7 @@ from tta_backend.documents.model import (
     RewriteNotFound,
     RewriteStatus,
     Section,
+    SectionChanged,
     SectionLeased,
     SectionLocked,
     SectionNotFound,
@@ -283,7 +284,7 @@ class InMemoryDocumentStore:
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
-        comment_id: str | None = None,
+        comment_id: str | None = None, commit_only: bool = False,
     ) -> Revision:
         _check_author(author_kind)
         body_json = body.to_json()
@@ -297,6 +298,8 @@ class InMemoryDocumentStore:
         if section.locked_by_user is not None and author_kind != "user":
             raise SectionLocked(section_id)
         committed = section.version == base_version and not suggest
+        if commit_only and not committed:
+            raise SectionChanged(section_id)
         revision = Revision(
             id=new_revision_id(), section_id=section_id,
             version=base_version + 1 if committed else None, base_version=base_version,
@@ -868,7 +871,7 @@ class PostgresDocumentStore:
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
-        comment_id: str | None = None,
+        comment_id: str | None = None, commit_only: bool = False,
     ) -> Revision:
         _check_author(author_kind)
         body_json = body.to_json()
@@ -890,6 +893,8 @@ class PostgresDocumentStore:
             if locked_by_user is not None and author_kind != "user":
                 raise SectionLocked(section_id)
             committed = version == base_version and not suggest
+            if commit_only and not committed:
+                raise SectionChanged(section_id)
             revision = Revision(
                 id=new_revision_id(), section_id=section_id,
                 version=base_version + 1 if committed else None, base_version=base_version,

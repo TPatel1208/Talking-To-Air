@@ -15,6 +15,7 @@ through unchanged from the section's current revision.
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from tta_backend.documents.nodes import (
     MarkNode,
     OrderedList,
     Paragraph,
+    ParagraphAttrs,
     SectionBody,
     SectionRef,
     TableRef,
@@ -350,12 +352,14 @@ async def drop_repeated_units(
     return _map_inlines(body, inlines)
 
 
-def _map_inlines(body: SectionBody, change: Callable[[tuple[Inline, ...]], tuple[Inline, ...]]) -> SectionBody:
-    """``body`` with ``change`` applied to the inline content of each heading and paragraph, list items' included,
-    except a person's edited paragraphs."""
+def _map_inlines(
+    body: SectionBody, change: Callable[[tuple[Inline, ...]], tuple[Inline, ...]], *, edited: bool = False,
+) -> SectionBody:
+    """``body`` with ``change`` applied to the inline content of each heading and paragraph, list items' included;
+    a person's edited paragraphs only with ``edited``."""
 
     def container(block: Paragraph | Heading) -> Paragraph | Heading:
-        if isinstance(block, Paragraph) and block.attrs.edited:
+        if isinstance(block, Paragraph) and block.attrs.edited and not edited:
             return block
         return block.model_copy(update={"content": change(block.content)})
 
@@ -388,11 +392,12 @@ def _without_flag(node: Text) -> Text:
     return node.model_copy(update={"marks": tuple(m for m in node.marks if m.type != UNVERIFIED)})
 
 
-def strip_flags(body: SectionBody) -> SectionBody:
-    """``body`` without any "unverified" mark, so only ``flag_typed_numbers`` sets one."""
+def strip_flags(body: SectionBody, *, edited: bool = False) -> SectionBody:
+    """``body`` without any "unverified" mark, so only ``flag_typed_numbers`` sets one; a person's edited
+    paragraphs keep theirs unless ``edited``."""
     return _map_inlines(body, lambda content: tuple(
         _without_flag(node) if isinstance(node, Text) and is_unverified(node) else node for node in content
-    ))
+    ), edited=edited)
 
 
 def _flag_spans(text: str) -> list[tuple[int, int]]:
@@ -430,9 +435,9 @@ def _flag_run(nodes: list[Text]) -> list[Inline]:
     return flagged
 
 
-def flag_typed_numbers(body: SectionBody) -> SectionBody:
-    """A model's ``body`` with each number it typed and each count from two up it wrote as a word marked
-    "unverified", in place of refusing them. A person's edited paragraphs are left as they are."""
+def flag_typed_numbers(body: SectionBody, *, edited: bool = False) -> SectionBody:
+    """``body`` with each typed number and each count from two up written as a word marked "unverified", in
+    place of refusing them. A person's edited paragraphs are left as they are unless ``edited``."""
 
     def change(content: tuple[Inline, ...]) -> tuple[Inline, ...]:
         out: list[Inline] = []
@@ -447,7 +452,61 @@ def flag_typed_numbers(body: SectionBody) -> SectionBody:
         out.extend(_flag_run(run))
         return tuple(out)
 
-    return _map_inlines(body, change)
+    return _map_inlines(body, change, edited=edited)
+
+
+def _joined(content: tuple[Inline, ...]) -> tuple[Inline, ...]:
+    """``content`` with neighbouring text of the same marks as one text."""
+    out: list[Inline] = []
+    for node in content:
+        last = out[-1] if out else None
+        if isinstance(node, Text) and isinstance(last, Text) and last.marks == node.marks:
+            out[-1] = last.model_copy(update={"text": last.text + node.text})
+        else:
+            out.append(node)
+    return tuple(out)
+
+
+def _paragraphs(body: SectionBody) -> Iterator[Paragraph]:
+    for _, container in _containers(body):
+        if isinstance(container, Paragraph):
+            yield container
+
+
+def mark_edited(body: SectionBody, current: SectionBody | None) -> SectionBody:
+    """A person's ``body``, without "unverified" marks and its neighbouring text joined, with each paragraph
+    not in ``current`` marked edited; one that is keeps the edited mark it has there."""
+    body = _map_inlines(strip_flags(body, edited=True), _joined, edited=True)
+    before: dict[str, bool] = {}
+    if current is not None:
+        for kept in _paragraphs(_map_inlines(strip_flags(current, edited=True), _joined, edited=True)):
+            before[_content_key(kept)] = before.get(_content_key(kept), False) or kept.attrs.edited
+
+    def paragraph(block: Paragraph) -> Paragraph:
+        edited = before.get(_content_key(block), True)
+        return block.model_copy(update={"attrs": ParagraphAttrs(edited=edited)})
+
+    def visit(block: Block) -> Block:
+        if isinstance(block, Paragraph):
+            return paragraph(block)
+        if isinstance(block, BulletList | OrderedList):
+            return block.model_copy(update={"content": tuple(
+                item.model_copy(update={"content": tuple(paragraph(p) for p in item.content)}) for item in block.content
+            )})
+        return block
+
+    return body.model_copy(update={"content": tuple(visit(block) for block in body.content)})
+
+
+def _content_key(paragraph: Paragraph) -> str:
+    """The paragraph's content as text, marks in name order, since an editor may give them in any order."""
+    nodes = []
+    for node in paragraph.content:
+        dumped = node.model_dump(mode="json")
+        if isinstance(node, Text):
+            dumped["marks"] = sorted(mark.type for mark in node.marks)
+        nodes.append(dumped)
+    return json.dumps(nodes, sort_keys=True)
 
 
 def flagged_numbers(body: SectionBody) -> int:

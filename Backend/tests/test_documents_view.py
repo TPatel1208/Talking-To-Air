@@ -162,6 +162,37 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gap, {"type": "gap", "missing": "Satellite NO2.", "reason": "No granules covered the area."})
         self.assertEqual(external, {"type": "notice", "text": "External figures are not available yet."})
 
+    async def test_the_editor_gets_the_stored_body_and_what_each_locked_part_shows(self):
+        blocks = (
+            Paragraph(content=(
+                Text(text="We found "), FindingRef(attrs=FindingAttrs(run_id=self.run_id, name="monitors_found")),
+                Text(text=", see "), SectionRef(attrs=SectionAttrs(key="later")), Text(text="."),
+            )),
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))),
+            TableRef(attrs=TableAttrs(table="tbl_000000000003")),
+            GapNode(attrs=GapAttrs(missing="Satellite NO2", reason="No granules covered the area")),
+        )
+        sections, revisions = self.revision(*blocks)
+        shown = await view.edit_view(sections, revisions, sections[0], user_id=USER, reader=self.reader())
+        listed = (await self.view_of(*blocks))["sections"][0]["blocks"]
+
+        # The section's own version, which a save is checked against.
+        self.assertEqual((shown["section_id"], shown["version"], shown["title"]), (sections[0].id, sections[0].version, "Evidence"))
+        self.assertEqual(shown["body"], revisions[sections[0].id].body.to_json())
+        self.assertEqual(shown["findings"], [
+            {"run_id": self.run_id, "name": "monitors_found", "text": "12 monitors", "found": True},
+        ])
+        self.assertEqual(shown["sections"], {"later": "Section 2"})
+        self.assertEqual(shown["blocks"], [
+            None, listed[1]["caption"], listed[2]["caption"], "Missing: Satellite NO2. No granules covered the area.",
+        ])
+
+    async def test_an_unwritten_section_is_edited_from_an_empty_body(self):
+        sections, revisions = self.revision(Paragraph(content=(Text(text="Written."),)))
+        shown = await view.edit_view(sections, revisions, sections[1], user_id=USER, reader=self.reader())
+        self.assertEqual((shown["version"], shown["body"], shown["blocks"], shown["guidance"]),
+                         (0, {"type": "doc", "content": []}, [], "What comes next."))
+
     async def test_figures_and_tables_have_the_word_exports_captions_and_no_pictures(self):
         blocks = (
             FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",), caption="Colours are AQI categories.")),

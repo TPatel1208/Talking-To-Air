@@ -2,7 +2,8 @@
 
 A proposal that fails any check stores nothing and returns every failure. One
 that passes is stored; the store commits it when the section is still at the
-proposal's ``base_version`` and keeps it as a suggestion otherwise.
+proposal's ``base_version`` and keeps it as a suggestion otherwise. A person's
+edit is committed straight in or refused, never kept as a suggestion.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from tta_backend.documents.checks import (
     drop_repeated_units,
     flag_typed_numbers,
     flagged_numbers,
+    mark_edited,
     strip_flags,
 )
 from tta_backend.documents.model import (
@@ -31,6 +33,7 @@ from tta_backend.documents.model import (
     DocumentStore,
     Revision,
     Section,
+    SectionChanged,
     SectionLocked,
     holds_lease,
 )
@@ -89,7 +92,7 @@ class DocumentService:
     async def propose(
         self, user_id: str, section_id: str, body: SectionBody, *, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), lease_run_id: str | None = None,
-        flag_numbers: bool = False, suggest: bool = False, comment_id: str | None = None,
+        flag_numbers: bool = False, suggest: bool = False, comment_id: str | None = None, commit_only: bool = False,
     ) -> Proposal:
         """Check ``body`` and store it, or store nothing and return the failures.
 
@@ -129,11 +132,36 @@ class DocumentService:
             revision = await self._store.add_revision(
                 user_id, section_id, body=body, base_version=base_version,
                 author_kind=author_kind, run_ids=run_ids, suggest=suggest, comment_id=comment_id,
+                commit_only=commit_only,
             )
         except SectionLocked:
             # A person took the section after it was read.
             return Proposal(revision=None, failures=(CheckFailure("version", LOCKED),))
-        return Proposal(revision=revision, flagged=flagged_numbers(body) if author_kind in MODEL_AUTHORS else 0)
+        return Proposal(revision=revision, flagged=flagged_numbers(body))
+
+    async def edit(self, user_id: str, section_id: str, body: SectionBody, *, base_version: int) -> Proposal:
+        """A person's text for the section, committed straight in when it passes the checks.
+
+        It keeps the runs of the text it replaces, so its findings, figures and tables are checked against
+        those. Paragraphs not in the current text are marked edited, and typed numbers are marked unverified
+        throughout. SectionChanged when the section is no longer at ``base_version``; SectionNotFound for a
+        missing section and for another user's alike.
+        """
+        section = await self._store.get_section(user_id, section_id)
+        if section.version != base_version:
+            raise SectionChanged(section_id)
+        current = None
+        run_ids: tuple[str, ...] = ()
+        if section.current_revision is not None:
+            revision = await self._store.get_revision(user_id, section.current_revision)
+            current, run_ids = revision.body, revision.run_ids
+        body = flag_typed_numbers(mark_edited(body, current), edited=True)
+        # Validated again: marking numbers splits text, which grows the body.
+        body = SectionBody.model_validate(body.model_dump())
+        return await self.propose(
+            user_id, section_id, body, base_version=base_version, author_kind="user", run_ids=run_ids,
+            commit_only=True,
+        )
 
     async def suggestions(self, user_id: str, document_id: str) -> list[Revision]:
         return await self._store.suggestions(user_id, document_id)
