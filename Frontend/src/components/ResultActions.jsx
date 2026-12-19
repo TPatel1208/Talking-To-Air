@@ -60,38 +60,38 @@ function DownloadResult({ item, many }) {
   )
 }
 
-/* An output card with the download of the result that made it beside it,
- * matching the card's height and border. */
-export function OutputDownloadRow({ item, title, children }) {
+/* In the artifact pane's header: the download of the result that made the
+ * output it shows. */
+export function PaneResultDownload({ item }) {
   const [state, download] = useResultDownload(item)
   const busy = state === 'downloading'
   const error = state && !busy ? state : ''
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-      <div style={{ display: 'flex', gap: '6px', alignItems: 'stretch' }}>
-        <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
-        <button
-          type="button"
-          onClick={download}
-          disabled={busy}
-          aria-label={`Download the result for ${title}`}
-          title={busy ? 'Preparing download' : 'Download the result that made this (.zip)'}
-          style={{
-            flexShrink: 0, width: '64px', display: 'flex', flexDirection: 'column',
-            alignItems: 'center', justifyContent: 'center', gap: '4px',
-            border: '1px solid var(--border)', borderRadius: '10px', background: 'var(--bg-card)',
-            color: 'var(--teal-text)', fontFamily: 'var(--font)', fontSize: '10.5px', fontWeight: 700,
-            cursor: busy ? 'progress' : 'pointer', padding: '6px 4px',
-          }}
-        >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 3v12M7 10l5 5 5-5M5 21h14" />
-          </svg>
-          {busy ? 'Preparing' : 'Download'}
-        </button>
-      </div>
-      {error && <span role="alert" style={errorStyle}>{error}</span>}
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+      {error && (
+        <span role="alert" title={error} style={{ ...errorStyle, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {error}
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={download}
+        disabled={busy}
+        title="Download the result that made this (.zip)"
+        style={{
+          display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0,
+          height: '30px', padding: '0 10px', borderRadius: '8px',
+          border: '1px solid var(--border)', background: 'var(--bg-card)',
+          color: 'var(--teal-text)', fontFamily: 'var(--font)', fontSize: '12px', fontWeight: 700,
+          cursor: busy ? 'progress' : 'pointer',
+        }}
+      >
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 3v12M7 10l5 5 5-5M5 21h14" />
+        </svg>
+        {busy ? 'Preparing download' : 'Download result'}
+      </button>
     </div>
   )
 }

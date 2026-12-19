@@ -1,4 +1,5 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
+import { PaneResultDownload } from './ResultActions'
 import { asSmokeMap } from '../utils/hmsMap.js'
 import { TimeSeriesPanel, ProfilePanel, ChartToolbar } from './ChartMessage'
 import MapLibreHeatmapPanel from './MapLibreHeatmapPanel.jsx'
@@ -854,10 +855,12 @@ function CloseIcon() {
 
 // Right side of every header: compare, then widen and close. A button whose
 // handler is missing is not drawn.
-function PaneControls({ compareControlProps, widened, onToggleWiden, onClose }) {
+function PaneControls({ compareControlProps, resultDownload, widened, onToggleWiden, onClose }) {
   const widenLabel = widened ? 'Narrow panel' : 'Widen panel'
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, paddingLeft: '16px' }}>
+      {/* Keyed by run, so a failed download's message stays with its result. */}
+      {resultDownload && <PaneResultDownload key={resultDownload.runId} item={resultDownload} />}
       <CompareControl {...compareControlProps} />
       {onToggleWiden && (
         <PaneIconButton label={widenLabel} pressed={widened} onClick={onToggleWiden}>
@@ -925,7 +928,7 @@ export default function OutputPanel({
   focusedOutput, onFocusOutput, onSend,
   compareMode = 'off', compareCount = 2, compareSelection = [],
   onStartCompare, onCancelChooseCompare, onEnterCompare, onExitCompare,
-  widened = false, onToggleWiden, onClose,
+  widened = false, onToggleWiden, onClose, resultDownload = null,
 }) {
   const kind = focusedOutput?.kind
   const chart = kind === 'chart' ? asSmokeMap(focusedOutput.data) : null
@@ -1029,7 +1032,10 @@ export default function OutputPanel({
     onStart: onStartCompare, onCancelChoosing: onCancelChooseCompare,
     onPickCount: onEnterCompare, onExit: onExitCompare,
   }
-  const paneControlProps = { compareControlProps, widened, onToggleWiden, onClose }
+  const paneControlProps = {
+    compareControlProps, widened, onToggleWiden, onClose,
+    resultDownload: compareMode === 'active' ? null : resultDownload,
+  }
 
   if (compareMode === 'active') {
     return (

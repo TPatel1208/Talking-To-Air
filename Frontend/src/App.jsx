@@ -30,6 +30,8 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { useLocation, useNavigate } from 'react-router'
 import { chatPath, documentPath, parseAppPath } from './utils/appRoutes'
 import { CHAT_MIN_WIDTH, paneFitsBeside } from './utils/columnWidths'
+import { downloadForOutput } from './utils/outputList'
+import { downloadableResults } from './utils/resultMode'
 import { API_BASE } from './config.js'
 import { windowPhrase } from './utils/dateWindow.js'
 
@@ -527,6 +529,10 @@ export function AuthenticatedApp({ user, onLogout }) {
     onPickCount: enterCompare, onExit: exitCompare,
   }
   const openDocumentId = focusedOutput?.kind === 'document' ? focusedOutput.data.id : null
+  // The download of the result that made the chart or table the pane shows.
+  const resultDownload = focusedOutput && focusedOutput.kind !== 'document'
+    ? downloadForOutput(messages.flatMap(msg => downloadableResults(msg.results)), focusedOutput.data)
+    : null
   const paneSize = paneWidth({
     kind: focusedOutput?.kind,
     chartType: focusedOutput?.kind === 'chart' ? focusedOutput.data?.type : undefined,
@@ -619,6 +625,7 @@ export function AuthenticatedApp({ user, onLogout }) {
             widened={paneWidened}
             onToggleWiden={togglePaneWidened}
             onClose={closePane}
+            resultDownload={resultDownload}
           />
         </div>
       )}
