@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from tta_backend.documents.model import (
     MAX_COMMENT_CHARS,
     MAX_QUOTE_CHARS,
+    Comment,
     DocumentNotFound,
     DocumentStore,
     ReviewClosed,
@@ -54,6 +55,7 @@ from tta_backend.harness.writing.consistency import (
     Conflicts,
     Decision,
     Found,
+    OpenConflict,
     ReviewedSection,
     checked,
     decide,
@@ -302,6 +304,7 @@ class ReviewJobs:
         earlier = [r for r in await store.reviews(user_id, document_id) if r.id != job.id]
         reviewed = _reviewed(printed, next((r for r in reversed(earlier) if r.status == "done"), None))
         raised = {c.fingerprint for r in earlier for c in r.conflicts}
+        still_open = _open_conflicts(earlier, await store.comments(user_id, document_id), printed)
 
         run_id = new_run_id()
         # Saved first, so a review cancelled meanwhile never opens a run that nothing finishes.
@@ -310,7 +313,7 @@ class ReviewJobs:
             id=run_id, user_id=user_id, conversation_id=context.identity.conversation_id, mode=MODE,
             started=context.clock.now(),
         ))
-        answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed)
+        answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed, still_open)
         if answer is None:
             await store.update_review(user_id, job.id, "failed", reason=REVIEWER_FAILED)
             return
@@ -352,7 +355,7 @@ class ReviewJobs:
 
     async def _ask(
         self, context: RunContext, build_env: EnvFactory, run_id: str, title: str, document_id: str,
-        reviewed: Sequence[ReviewedSection],
+        reviewed: Sequence[ReviewedSection], still_open: Sequence[OpenConflict],
     ) -> Conflicts | None:
         """The reviewer's answer, its call recorded in the run ``run_id``; None when no model gave one."""
         answered: list[Conflicts] = []
@@ -362,7 +365,7 @@ class ReviewJobs:
             context.events.progress(
                 f"Reviewing document: {title}", stage=REVIEW_STAGE, detail={"document_id": document_id}, run_id=run_id,
             )
-            answer = await find_conflicts(env, title, reviewed, backoff=self._backoff)
+            answer = await find_conflicts(env, title, reviewed, open_conflicts=still_open, backoff=self._backoff)
             if answer is None:
                 return await _finish(context, _ended(run_id, "failed", REVIEWER_FAILED))
             answered.append(answer)
@@ -396,6 +399,29 @@ def _reviewed(printed: Sequence[PrintedSection], last_done: ReviewJob | None) ->
         )
         for p in printed
     ]
+
+
+def _open_conflicts(
+    earlier: Sequence[ReviewJob], comments: Sequence[Comment], printed: Sequence[PrintedSection],
+) -> list[OpenConflict]:
+    """Conflicts earlier reviews raised whose reviewer comments are still open, newest first, each once; those on
+    a section no longer printed are left out."""
+    open_ids = {
+        c.id for c in comments if c.author_kind == "reviewer" and c.category == "inconsistent" and c.status == "open"
+    }
+    keys = {p.section_id: p.key for p in printed}
+    out: list[OpenConflict] = []
+    seen: set[str] = set()
+    for review in reversed(earlier):
+        for c in review.conflicts:
+            if c.comment_id not in open_ids or c.fingerprint in seen:
+                continue
+            key, other_key = keys.get(c.section_id), keys.get(c.other_section_id)
+            if key is None or other_key is None:
+                continue
+            seen.add(c.fingerprint)
+            out.append(OpenConflict(key=key, quote=c.quote, other_key=other_key, other_quote=c.other_quote))
+    return out
 
 
 def _held(section: Section) -> bool:

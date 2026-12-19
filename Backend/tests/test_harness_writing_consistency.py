@@ -17,6 +17,7 @@ from tta_backend.harness.writing.consistency import (
     CHANGED_NOTE,
     HELD_NOTE,
     MAX_CONFLICTS,
+    MAX_OPEN,
     PERSONS_NOTE,
     REVIEW_STEP,
     SYSTEM,
@@ -25,6 +26,7 @@ from tta_backend.harness.writing.consistency import (
     Conflicts,
     Decision,
     Found,
+    OpenConflict,
     ReviewedSection,
     checked,
     decide,
@@ -85,6 +87,16 @@ class PromptTests(unittest.TestCase):
         )
         self.assertIn('Section key: "results"\nTitle: Results\nChanged since the last review: no\n[1] Smoke', prompt.human)
         self.assertIn('Section key: "empty"\nTitle: Empty\nChanged since the last review: yes\n(no text)', prompt.human)
+        self.assertNotIn("Already raised", prompt.human)
+
+    def test_conflicts_still_open_are_listed_last_up_to_the_limit(self):
+        still_open = [OpenConflict(key="intro", quote='on "June" 7', other_key="results", other_quote="on June 6")] * (
+            MAX_OPEN + 3
+        )
+        prompt = review_prompt("Smoke report", sections(), still_open)
+        listed = prompt.human.split("\n\nAlready raised, with comments still open:\n")[1].split("\n")
+        self.assertEqual(len(listed), MAX_OPEN)
+        self.assertEqual(listed[0], '- "intro" says "on \\"June\\" 7"; "results" says "on June 6"')
 
     def test_the_rules_say_what_to_look_for_and_what_to_leave(self):
         for wording in (
@@ -93,6 +105,7 @@ class PromptTests(unittest.TestCase):
             "Do not judge whether the science is right", "Do not report wording or style", "word for word",
             "Prefer the side not changed since the last review, unless the findings show the changed side is wrong",
             '"unsure" when you cannot tell', f"at most {MAX_CONFLICTS}", "calling Conflicts once",
+            'Do not report a disagreement listed under "Already raised", even quoted differently',
         ):
             self.assertIn(wording, SYSTEM)
 
@@ -140,7 +153,7 @@ class FindConflictsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[1] Smoke reached New Jersey on June 6.", human(sent))
         [entry] = await self.entries()
         self.assertEqual((entry.kind, entry.step, entry.status), ("agent", REVIEW_STEP, "done"))
-        self.assertEqual(entry.params, {"sections": ["intro", "results"], "changed": ["intro"]})
+        self.assertEqual(entry.params, {"sections": ["intro", "results"], "changed": ["intro"], "open": 0})
         self.assertEqual(entry.result["conflicts"], 1)
         self.assertEqual((entry.result["input_tokens"], entry.result["output_tokens"]), (120, 30))
 

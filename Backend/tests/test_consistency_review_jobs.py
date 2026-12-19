@@ -294,6 +294,17 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done.status, done.conflicts), ("done", ()))
         self.assertEqual(len(await self.comments()), 2)
 
+    async def test_the_reviewer_is_told_of_conflicts_whose_comments_are_still_open(self):
+        await self.review(answer(conflict(fix="unsure")))
+        await self.review(answer())
+        listed = '- "intro" says "on June 7"; "results" says "on June 6"'
+        self.assertEqual(self.prompts[1].split("Already raised, with comments still open:\n")[1], listed)
+
+        for comment in await self.comments():
+            await self.store.resolve_comment(USER, comment.id)
+        await self.review(answer())
+        self.assertNotIn("Already raised", self.prompts[2])
+
     async def test_bad_conflicts_are_dropped(self):
         done = await self.review(answer(
             conflict(section="methods"), conflict(other_section="intro", other_quote="June 7"),
