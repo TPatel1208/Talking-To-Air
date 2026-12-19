@@ -1,4 +1,5 @@
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,6 +9,8 @@ const fixtures = vi.hoisted(() => {
   const table = { id: 'a1', type: 'table', title: 'Monitor readings, Houston', columns: [], rows: [] }
   return {
     table,
+    switchSession: vi.fn(),
+    newSession: vi.fn(),
     documents: [{ id: 'd1', title: 'July NO2 report', updated_at: '2026-12-01T00:00:00Z' }],
     messages: [
       { role: 'user', content: 'Show NO2 over Houston and list the monitors.' },
@@ -29,8 +32,8 @@ vi.mock('../../src/hooks/useChat', () => ({
     turnStatus: {},
     turnsDone: 0,
     sendMessage: vi.fn(),
-    newSession: vi.fn(),
-    switchSession: vi.fn(),
+    newSession: fixtures.newSession,
+    switchSession: fixtures.switchSession,
     reloadSession: vi.fn(),
     retryHistory: vi.fn(),
     deleteSession: vi.fn(),
@@ -63,17 +66,34 @@ vi.mock('../../src/utils/apiFetch.js', async (importOriginal) => ({
 
 const { AuthenticatedApp } = await import('../../src/App.jsx')
 
-function renderShell() {
+// Shows the router's current path, so tests can read what a link points at.
+function CurrentPath() {
+  return <output aria-label="Current path">{useLocation().pathname}</output>
+}
+
+function renderShell(path = '/chat/t1') {
   const user = userEvent.setup()
-  render(<AuthenticatedApp user={{ email: 'tester@example.test' }} onLogout={vi.fn()} />)
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <AuthenticatedApp user={{ email: 'tester@example.test' }} onLogout={vi.fn()} />
+      <CurrentPath />
+    </MemoryRouter>,
+  )
   return user
 }
+
+const currentPath = () => screen.getByRole('status', { name: 'Current path' }).textContent
+
+beforeEach(() => {
+  window.localStorage.clear()
+  fixtures.switchSession.mockClear()
+  fixtures.newSession.mockClear()
+})
 
 const composer = () => screen.queryByPlaceholderText(/ask about air quality data/i)
 const pane = () => screen.queryByRole('button', { name: 'Close panel' })
 
 describe('artifact pane', () => {
-  beforeEach(() => window.localStorage.clear())
 
   it('opens from an output card in the chat and closes with X', async () => {
     const user = renderShell()
@@ -128,7 +148,6 @@ describe('artifact pane', () => {
 })
 
 describe('right panel', () => {
-  beforeEach(() => window.localStorage.clear())
 
   it('shows one of Discover and Jobs at a time', async () => {
     const user = renderShell()
@@ -166,5 +185,85 @@ describe('chat search', () => {
     await user.type(search, 'smoke')
     expect(within(sidebar).getByText('Smoke extent')).toBeInTheDocument()
     expect(within(sidebar).queryByText('NO2 over Houston')).not.toBeInTheDocument()
+  })
+})
+
+describe('links', () => {
+  it('a chat link becomes the chat restored on load', () => {
+    renderShell('/chat/t2')
+    expect(window.localStorage.getItem('tta.activeThreadId')).toBe('t2')
+  })
+
+  it('picking a chat in the sidebar follows its link', async () => {
+    const user = renderShell('/chat/t1')
+    await user.click(screen.getByText('Smoke extent'))
+    expect(currentPath()).toBe('/chat/t2')
+    expect(fixtures.switchSession).toHaveBeenCalledWith('t2')
+  })
+
+  it('a document link opens that document in the pane', async () => {
+    const user = renderShell('/chat/t1/document/d1')
+    expect(pane()).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Documents' }))
+    await screen.findByText('July NO2 report')
+    expect(screen.getByRole('button', { name: 'Opened' })).toBeDisabled()
+  })
+
+  it('opening and closing a document moves the link with it', async () => {
+    const user = renderShell('/chat/t1')
+    await user.click(screen.getByRole('button', { name: 'Documents' }))
+    await screen.findByText('July NO2 report')
+    await user.click(screen.getByRole('button', { name: 'Open' }))
+    expect(currentPath()).toBe('/chat/t1/document/d1')
+    expect(screen.getByRole('button', { name: 'Opened' })).toBeDisabled()
+
+    await user.click(pane())
+    expect(pane()).not.toBeInTheDocument()
+    expect(currentPath()).toBe('/chat/t1')
+  })
+
+  it('opening a chart while a document is linked drops the document from the link', async () => {
+    const user = renderShell('/chat/t1/document/d1')
+    await user.click(screen.getByRole('button', { name: 'Open Monitor readings, Houston' }))
+    expect(currentPath()).toBe('/chat/t1')
+    expect(pane()).toBeInTheDocument()
+  })
+
+  it('New chat goes to the empty link', async () => {
+    const user = renderShell('/chat/t1')
+    await user.click(screen.getByRole('button', { name: /new chat/i }))
+    expect(currentPath()).toBe('/')
+    expect(fixtures.newSession).toHaveBeenCalled()
+  })
+})
+
+describe('history', () => {
+  it('Back after closing a document opens it again, and Back once more closes it', async () => {
+    const user = userEvent.setup()
+    let navigateTo
+    function Grab() {
+      navigateTo = useNavigate()
+      return null
+    }
+    render(
+      <MemoryRouter initialEntries={['/chat/t1']}>
+        <AuthenticatedApp user={{ email: 'tester@example.test' }} onLogout={vi.fn()} />
+        <CurrentPath />
+        <Grab />
+      </MemoryRouter>,
+    )
+    await user.click(screen.getByRole('button', { name: 'Documents' }))
+    await screen.findByText('July NO2 report')
+    await user.click(screen.getByRole('button', { name: 'Open' }))
+    await user.click(pane())
+    expect(currentPath()).toBe('/chat/t1')
+
+    await act(() => navigateTo(-1))
+    expect(currentPath()).toBe('/chat/t1/document/d1')
+    expect(pane()).toBeInTheDocument()
+
+    await act(() => navigateTo(-1))
+    expect(currentPath()).toBe('/chat/t1')
+    expect(pane()).not.toBeInTheDocument()
   })
 })

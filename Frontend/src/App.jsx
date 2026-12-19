@@ -26,7 +26,9 @@ import {
   showReauthModal,
   userIdOf,
 } from './utils/authSession'
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router'
+import { chatPath, documentPath, parseAppPath } from './utils/appRoutes'
 import { API_BASE } from './config.js'
 import { windowPhrase } from './utils/dateWindow.js'
 
@@ -216,6 +218,22 @@ function SessionExpiredModal({ onSignIn }) {
 
 // Exported for component tests, which render it with its data hooks stubbed.
 export function AuthenticatedApp({ user, onLogout }) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const route = parseAppPath(location.pathname)
+  // A chat named by the link on first load becomes the stored active chat,
+  // which useChat restores on mount. Seeded before useChat runs.
+  useState(() => {
+    if (route.threadId) {
+      try {
+        window.localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY, route.threadId)
+      } catch {
+        // Storage blocked: the chat link is ignored and the last chat restores instead.
+      }
+    }
+    return null
+  })
+
   const {
     jobs,
     error: jobsError,
@@ -290,8 +308,10 @@ export function AuthenticatedApp({ user, onLogout }) {
 
   // The artifact pane shows whichever chart/artifact is "focused" —
   // the newest one from a completed reply, or whatever the user clicked in
-  // the chat history.
-  const [focusedOutput, setFocusedOutput] = useState(null)
+  // the chat history. A document link opens with its document showing.
+  const [focusedOutput, setFocusedOutput] = useState(() => (
+    route.documentId ? { kind: 'document', data: { id: route.documentId, title: null } } : null
+  ))
 
   // Focus follows the newest output of a turn the moment that turn settles,
   // but a chart the user clicked in the history keeps focus until the *next*
@@ -316,6 +336,74 @@ export function AuthenticatedApp({ user, onLogout }) {
   const [compareMode, setCompareMode] = useState('off')
   const [compareCount, setCompareCount] = useState(2)
   const [compareSelection, setCompareSelection] = useState([])
+
+  // The URL names the chat and the open document. When it changes, the pane
+  // follows in the render pass: another chat clears it, a document link opens
+  // that document, and leaving a document link closes it. The chat itself is
+  // switched by the effect below, since that fetches.
+  const [seenRoute, setSeenRoute] = useState(route)
+  if (seenRoute.threadId !== route.threadId || seenRoute.documentId !== route.documentId) {
+    setSeenRoute(route)
+    if (seenRoute.threadId !== route.threadId && route.threadId !== threadId) {
+      setFocusedOutput(null)
+      setCompareMode('off')
+      setCompareSelection([])
+    }
+    if (seenRoute.documentId !== route.documentId) {
+      const showing = focusedOutput?.kind === 'document' && focusedOutput.data.id === route.documentId
+      if (route.documentId && !showing) {
+        setCompareMode('off')
+        setCompareSelection([])
+        setFocusedOutput({
+          kind: 'document',
+          data: { id: route.documentId, title: location.state?.documentTitle ?? null },
+        })
+      } else if (!route.documentId && focusedOutput?.kind === 'document') {
+        setFocusedOutput(null)
+      }
+    }
+  }
+
+  // The latest route and chat, for effects that must not re-run when they change.
+  const routeRef = useRef(route)
+  const threadIdRef = useRef(threadId)
+  useEffect(() => {
+    routeRef.current = route
+    threadIdRef.current = threadId
+  })
+
+  // A chat link followed after load switches to that chat ('/' starts a new one).
+  // Only a change of the URL acts here; URL changes this app makes to follow
+  // its own chat are marked handled first.
+  const handledRouteThread = useRef(route.threadId)
+  useEffect(() => {
+    if (route.threadId === handledRouteThread.current) return
+    handledRouteThread.current = route.threadId
+    if (route.threadId === threadIdRef.current) return
+    if (route.threadId) switchSession(route.threadId)
+    else newSession()
+  }, [route.threadId, switchSession, newSession])
+
+  // The chat changing on its own (restored, created by a first message,
+  // deleted) rewrites the URL in place, keeping any open document.
+  const syncedThread = useRef(threadId)
+  useEffect(() => {
+    if (threadId === syncedThread.current) return
+    syncedThread.current = threadId
+    const shown = routeRef.current
+    if ((threadId ?? null) === shown.threadId) return
+    handledRouteThread.current = threadId ?? null
+    navigate(shown.documentId ? documentPath(shown.documentId, threadId) : chatPath(threadId), { replace: true })
+  }, [threadId, navigate])
+
+  // Anything but the linked document taking the pane drops the document from
+  // the URL, as a history entry, so Back brings the document back.
+  useEffect(() => {
+    const shown = routeRef.current
+    if (!shown.documentId) return
+    if (focusedOutput?.kind === 'document' && focusedOutput.data.id === shown.documentId) return
+    navigate(chatPath(threadIdRef.current))
+  }, [focusedOutput, navigate])
 
   // The sidebar collapses only on explicit user action.
   const [sessionsCollapsed, setSessionsCollapsed] = useState(false)
@@ -361,26 +449,43 @@ export function AuthenticatedApp({ user, onLogout }) {
   const exitCompare = useCallback(() => resetCompare(), [resetCompare])
 
   // A document opened from the Documents tab replaces whatever the pane shows, compare included.
+  // Each one is a history entry, so Back closes it.
   const openDocument = useCallback((item) => {
     resetCompare()
     setFocusedOutput({ kind: 'document', data: item })
-  }, [resetCompare])
+    navigate(documentPath(item.id, threadIdRef.current), { state: { documentTitle: item.title } })
+  }, [resetCompare, navigate])
+
+  // A document opened from the chat goes through openDocument, so it gets a link too.
+  const focusOutput = useCallback((item) => {
+    if (item?.kind === 'document') openDocument(item.data)
+    else setFocusedOutput(item)
+  }, [openDocument])
 
   const toggleCompareSlot = useCallback((chart) => {
     setCompareSelection(prev => toggleSlot(prev, chart).selection)
   }, [])
 
+  // Chats change through the URL, so each is a history entry; the route
+  // effect above does the switching.
   const handleNewSession = useCallback(() => {
     setFocusedOutput(null)
     resetCompare()
-    newSession()
-  }, [newSession, resetCompare])
+    const shown = routeRef.current
+    if (shown.threadId) {
+      navigate(chatPath(null))
+    } else {
+      newSession()
+      if (shown.documentId) navigate(chatPath(null))
+    }
+  }, [newSession, resetCompare, navigate])
 
   const handleSwitchSession = useCallback((id) => {
     setFocusedOutput(null)
     resetCompare()
-    switchSession(id)
-  }, [switchSession, resetCompare])
+    if (id === routeRef.current.threadId) switchSession(id)
+    else navigate(chatPath(id))
+  }, [switchSession, resetCompare, navigate])
 
   const chatTitle = useMemo(() => {
     const active = sessions.find(session => (typeof session === 'string' ? session : session?.id) === threadId)
@@ -438,7 +543,7 @@ export function AuthenticatedApp({ user, onLogout }) {
         user={user}
         messages={messages}
         focusedOutput={focusedOutput}
-        onFocusOutput={setFocusedOutput}
+        onFocusOutput={focusOutput}
         onOpenDocument={openDocument}
         openDocumentId={openDocumentId}
         collapsed={sessionsCollapsed}
@@ -464,7 +569,7 @@ export function AuthenticatedApp({ user, onLogout }) {
           onAbort={stopTurn}
           onClearError={clearError}
           focusedOutput={focusedOutput}
-          onFocusOutput={setFocusedOutput}
+          onFocusOutput={focusOutput}
           compareMode={compareMode}
           compareSelection={compareSelection}
           onToggleCompareSlot={toggleCompareSlot}
@@ -484,7 +589,7 @@ export function AuthenticatedApp({ user, onLogout }) {
         }}>
           <OutputPanel
             focusedOutput={focusedOutput}
-            onFocusOutput={setFocusedOutput}
+            onFocusOutput={focusOutput}
             onSend={sendMessage}
             compareMode={compareMode}
             compareCount={compareCount}
@@ -529,6 +634,7 @@ export default function App() {
   const [state, dispatch] = useReducer(authReducer, initialAuthState)
   // Bumped by the retry button on the config-error screen.
   const [configAttempt, setConfigAttempt] = useState(0)
+  const navigate = useNavigate()
 
   // A 401 during an active session raises the re-auth modal instead of
   // wiping the session and dumping the user to the login screen.
@@ -626,8 +732,10 @@ export default function App() {
     // the call revoking the refresh token upstream never lands.
     dispatch({ type: 'logout-requested' })
     window.localStorage.removeItem(ACTIVE_THREAD_STORAGE_KEY)
+    // The next person to sign in here starts from a new chat, not this one's link.
+    navigate(chatPath(null), { replace: true })
     getSupabaseClient()?.auth.signOut().catch(() => {})
-  }, [])
+  }, [navigate])
 
   const retryConfig = useCallback(() => setConfigAttempt(n => n + 1), [])
   const retryRestore = useCallback(() => dispatch({ type: 'restore-retry' }), [])

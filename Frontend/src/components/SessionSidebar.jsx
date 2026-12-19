@@ -334,18 +334,19 @@ export default function SessionSidebar({
       padding:       '16px 14px',
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
-        <div
+        <button
+          type="button"
           onClick={onNew}
           style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
             padding: '9px 12px', borderRadius: '9px', background: 'var(--teal)', color: 'white',
-            fontWeight: 700, fontSize: '13px', cursor: 'pointer', flex: 1,
+            fontWeight: 700, fontSize: '13px', fontFamily: 'inherit', cursor: 'pointer', flex: 1, border: 'none',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-            <span style={{ fontSize: '15px', lineHeight: 1 }}>+</span> New chat
-          </div>
-        </div>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+            <span aria-hidden="true" style={{ fontSize: '15px', lineHeight: 1 }}>+</span> New chat
+          </span>
+        </button>
         {onCollapse && (
           <button
             type="button"
