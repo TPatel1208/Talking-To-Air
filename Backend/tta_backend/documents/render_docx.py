@@ -136,7 +136,7 @@ _AFTER_PBDR = ("w:shd", *_AFTER_SHD)
 # Carriage returns, vertical tabs and form feeds, each written as a line break.
 _BREAKS = re.compile("\r\n|[\r\x0b\x0c]")
 # Anything XML 1.0 cannot hold: C0 controls but tab and newline, lone surrogates, U+FFFE and U+FFFF.
-_NOT_XML = re.compile("[^\t\n\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+_NOT_XML = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]")
 # A picture's height is capped at this share of the page's text height, leaving room for its caption.
 _PICTURE_HEIGHT_SHARE = 0.85
 # Figure kinds drawn as maps, which share an extent when they are panels of one figure.
