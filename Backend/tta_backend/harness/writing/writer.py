@@ -91,13 +91,22 @@ class Revising:
     category: str | None = None
     # What was asked for this comment but could not be fetched, in plain words.
     unavailable: Sequence[str] = ()
+    # Which blocks of ``current``, counted from 1, a person wrote.
+    persons_blocks: Sequence[int] = ()
 
 
 def _revising_lines(revising: Revising) -> list[str]:
     current = value_json({"blocks": list(revising.current)}) if revising.current else "(not written yet)"
     if len(current) > MAX_CURRENT_CHARS:
         current = current[:MAX_CURRENT_CHARS] + " …(cut)"
-    lines = ["", "Current text of this section, in the blocks you write:", current, "", "Comment:", revising.comment]
+    lines = ["", "Current text of this section, in the blocks you write:", current]
+    if revising.persons_blocks:
+        numbers = ", ".join(str(n) for n in revising.persons_blocks)
+        lines.append(
+            f"A person wrote block(s) {numbers} (counted from 1); keep each word for word, numbers included, unless "
+            "the comment asks to change it."
+        )
+    lines.extend(["", "Comment:", revising.comment])
     if revising.category:
         lines.append(f"Kind of problem: {revising.category}")
     if revising.quote:

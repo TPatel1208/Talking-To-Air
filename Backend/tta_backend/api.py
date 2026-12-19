@@ -89,12 +89,16 @@ from tta_backend.documents.model import (
     RevisionNotFound,
     RewriteBusy,
     Section,
+    SectionChanged,
     SectionNotFound,
     SuggestionStale,
 )
+from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.service import DocumentService
 from tta_backend.documents.render_docx import StoresReader, render_docx
-from tta_backend.documents.view import FigureCache, StaleFigure, document_view, figure_view, rewrite_view
+from tta_backend.documents.view import (
+    FigureCache, StaleFigure, document_view, edit_view, figure_view, rewrite_view,
+)
 from tta_backend.harness.supervisor.supervisor import AppAnswer
 from tta_backend.harness.handles.model import is_derived_id
 from tta_backend.services.chart_service import ChartLink, ChartService
@@ -1776,6 +1780,54 @@ def _documents_service(host: HarnessChat) -> DocumentService:
     if host.documents is None:
         raise HTTPException(status_code=503, detail="Documents are not available")
     return host.documents
+
+
+class SectionEditRequest(BaseModel):
+    # The section version the edit was made from.
+    base_version: int = Field(ge=0)
+    body: dict[str, Any]
+
+
+@app.get("/documents/{document_id}/sections/{section_id}/edit")
+@limiter.limit("60/minute")
+async def section_for_editing(document_id: str, section_id: str, request: Request) -> dict[str, Any]:
+    """The section's stored text and version for the editor, with what each finding, reference, figure, table
+    and gap shows."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    section = await _section_in(store, user_id, document_id, section_id)
+    _, sections, revisions = await _document_parts(store, user_id, document_id)
+    with user_id_context(user_id):
+        return await edit_view(sections, revisions, section, user_id=user_id, reader=_document_reader(host))
+
+
+@app.put("/documents/{document_id}/sections/{section_id}/body")
+@limiter.limit("30/minute")
+async def save_section_edit(
+    document_id: str, section_id: str, payload: SectionEditRequest, request: Request,
+) -> dict[str, Any]:
+    """A person's text for the section, saved straight in. 409 when the section has changed since the edit
+    began; 422 with every reason when the text does not pass the checks."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _section_in(store, user_id, document_id, section_id)
+    try:
+        body = SectionBody.model_validate(payload.body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"The text is not a section body: {str(exc)[:500]}") from None
+    try:
+        with user_id_context(user_id):
+            proposal = await _documents_service(host).edit(user_id, section_id, body, base_version=payload.base_version)
+    except SectionChanged:
+        raise HTTPException(
+            status_code=409, detail="The section changed while you were editing; copy your text, then reload and edit again.",
+        ) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"The text could not be saved: {str(exc)[:500]}") from None
+    if proposal.revision is None:
+        reasons = " ".join(failure.message for failure in proposal.failures)
+        raise HTTPException(status_code=422, detail=f"The text could not be saved. {reasons}")
+    return {"id": proposal.revision.id, "version": proposal.revision.version, "flagged": proposal.flagged}
 
 
 @app.post("/documents/{document_id}/sections/{section_id}/comments", status_code=201)

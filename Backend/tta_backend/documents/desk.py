@@ -112,28 +112,41 @@ def _parts(nodes: Sequence[Inline], keys: Mapping[str, str]) -> list[dict[str, A
     return parts
 
 
+def _drafted(body: SectionBody, titles: Mapping[str, str] | None) -> list[tuple[dict[str, Any], bool]]:
+    """Each block in the draft's shape, with whether a person wrote it: a paragraph they edited, or a list holding
+    one."""
+    keys = titles or {}
+    blocks: list[tuple[dict[str, Any], bool]] = []
+    for block in body.content:
+        if isinstance(block, Paragraph):
+            if block.content:
+                blocks.append(({"type": "paragraph", "parts": _parts(block.content, keys)}, block.attrs.edited))
+        elif isinstance(block, Heading):
+            text = "".join(p.get("text", "") for p in _parts(block.content, keys))
+            blocks.append(({"type": "heading", "text": text}, False))
+        elif isinstance(block, BulletList | OrderedList):
+            items = [_parts([n for p in item.content for n in p.content], keys) for item in block.content]
+            edited = any(p.attrs.edited for item in block.content for p in item.content)
+            blocks.append(({"type": "bullets", "items": items}, edited))
+        elif isinstance(block, FigureRef):
+            blocks.append(({"type": "figure", "charts": list(block.attrs.charts), "caption": block.attrs.caption}, False))
+        elif isinstance(block, TableRef):
+            blocks.append(({"type": "table", "table": block.attrs.table, "caption": block.attrs.caption}, False))
+        elif isinstance(block, GapNode):
+            blocks.append(({"type": "gap", "missing": block.attrs.missing, "reason": block.attrs.reason}, False))
+    return blocks
+
+
 def draft_blocks(body: SectionBody, titles: Mapping[str, str] | None = None) -> tuple[dict[str, Any], ...]:
     """The body in the draft's block shape, for a writer to read as the current text: marks are dropped, an
     ordered list reads as bullets, a section reference as its title (``titles`` by key) and an uploaded figure
     is left out. Not checked against the draft's limits, since it is read, not proposed."""
-    keys = titles or {}
-    blocks: list[dict[str, Any]] = []
-    for block in body.content:
-        if isinstance(block, Paragraph):
-            if block.content:
-                blocks.append({"type": "paragraph", "parts": _parts(block.content, keys)})
-        elif isinstance(block, Heading):
-            blocks.append({"type": "heading", "text": "".join(p.get("text", "") for p in _parts(block.content, keys))})
-        elif isinstance(block, BulletList | OrderedList):
-            items = [_parts([n for p in item.content for n in p.content], keys) for item in block.content]
-            blocks.append({"type": "bullets", "items": items})
-        elif isinstance(block, FigureRef):
-            blocks.append({"type": "figure", "charts": list(block.attrs.charts), "caption": block.attrs.caption})
-        elif isinstance(block, TableRef):
-            blocks.append({"type": "table", "table": block.attrs.table, "caption": block.attrs.caption})
-        elif isinstance(block, GapNode):
-            blocks.append({"type": "gap", "missing": block.attrs.missing, "reason": block.attrs.reason})
-    return tuple(blocks)
+    return tuple(block for block, _ in _drafted(body, titles))
+
+
+def persons_blocks(body: SectionBody) -> tuple[int, ...]:
+    """Which of ``draft_blocks``' blocks, counted from 1, a person wrote."""
+    return tuple(n for n, (_, theirs) in enumerate(_drafted(body, None), start=1) if theirs)
 
 
 def _proposed(proposal: Proposal) -> Proposed:
@@ -154,8 +167,10 @@ class ServiceDesk:
     async def create(self, title: str) -> str:
         return (await self._service.create_document(self._user_id, title)).id
 
-    async def add_section(self, document_id: str, *, key: str, title: str) -> DeskSection:
-        section = await self._service.add_section(self._user_id, document_id, key=key, title=title)
+    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+        section = await self._service.add_section(
+            self._user_id, document_id, key=key, title=title, guidance=guidance,
+        )
         return DeskSection(id=section.id, version=section.version)
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
@@ -199,14 +214,16 @@ class ServiceDesk:
             return None
         current: tuple[dict[str, Any], ...] = ()
         run_ids: tuple[str, ...] = ()
+        theirs: tuple[int, ...] = ()
         if section.current_revision is not None:
             revision = await self._store.get_revision(self._user_id, section.current_revision)
             current = draft_blocks(revision.body, {s.key: s.title for s in sections})
+            theirs = persons_blocks(revision.body)
             run_ids = revision.run_ids
         return DeskBrief(
             document_id=document.id, document_title=document.title, key=section.key, title=section.title,
-            other_titles=tuple(s.title for s in sections if s.id != section.id and s.status != "excluded"),
-            version=section.version, run_ids=run_ids, current=current,
+            guidance=section.guidance, other_titles=tuple(s.title for s in sections if s.id != section.id and s.status != "excluded"),
+            version=section.version, run_ids=run_ids, current=current, persons_blocks=theirs,
         )
 
     async def suggest(

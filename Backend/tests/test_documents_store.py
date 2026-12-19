@@ -13,6 +13,7 @@ from tta_backend.documents.model import (
     RewriteBusy,
     RewriteClosed,
     RewriteNotFound,
+    SectionChanged,
     SuggestionStale,
     SectionLeased,
     SectionLocked,
@@ -204,6 +205,17 @@ class DocumentStoreContract:
         section = await self.store.add_section("user-a", document.id, key="a", title="A", min_mode="validated")
         self.assertEqual((await self.store.get_section("user-a", section.id)).min_mode, "validated")
 
+    async def test_guidance_is_kept_and_empty_by_default(self):
+        document = await self.store.create_document("user-a", "Report")
+        guided = await self.store.add_section("user-a", document.id, key="a", title="A", guidance="Lead with the peak.")
+        plain = await self.store.add_section("user-a", document.id, key="b", title="B")
+        self.assertEqual(guided.guidance, "Lead with the peak.")
+        got = await self.store.sections("user-a", document.id)
+        self.assertEqual([s.guidance for s in got], ["Lead with the peak.", ""])
+        self.assertEqual((await self.store.get_section("user-a", plain.id)).guidance, "")
+        with self.assertRaises(ValueError):
+            await self.store.add_section("user-a", document.id, key="c", title="C", guidance="a\x00b")
+
     async def test_sections_append_in_order(self):
         document = await self.store.create_document("user-a", "Report")
         for key in ("a", "b", "c"):
@@ -292,6 +304,18 @@ class DocumentStoreContract:
         self.assertEqual((ahead.state, ahead.version), ("suggested", None))
         got = await self.store.get_section("user-a", section.id)
         self.assertEqual((got.version, got.current_revision, got.status), (0, None, "empty"))
+
+    async def test_commit_only_stores_nothing_for_a_section_not_at_the_base_version(self):
+        _, section = await self.make_section()
+        with self.assertRaises(SectionChanged):
+            await self.store.add_revision(
+                "user-a", section.id, body=prose(), base_version=3, author_kind="user", commit_only=True,
+            )
+        self.assertEqual(await self.store.revisions("user-a", section.id), [])
+        made = await self.store.add_revision(
+            "user-a", section.id, body=prose(), base_version=0, author_kind="user", commit_only=True,
+        )
+        self.assertEqual((made.state, made.version), ("committed", 1))
 
     async def test_a_body_of_only_gaps_makes_the_section_a_gap(self):
         _, section = await self.make_section()

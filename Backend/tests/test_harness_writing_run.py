@@ -116,8 +116,8 @@ class FakeDesk:
         self.calls.append(("create", title))
         return document_id
 
-    async def add_section(self, document_id: str, *, key: str, title: str) -> DeskSection:
-        self.calls.append(("add_section", document_id, key, title))
+    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+        self.calls.append(("add_section", document_id, key, title, guidance))
         return DeskSection(id=f"{document_id}-{key}", version=1)
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
@@ -494,8 +494,8 @@ class WriteTests(WritingCase):
         self.assertEqual(await self.status(run_id), "done")
         self.assertEqual(self.desk.writes()[:3], [
             ("create", "Ozone report"),
-            ("add_section", "doc_1", "s1", "Summary"),
-            ("add_section", "doc_1", "s2", "Maps"),
+            ("add_section", "doc_1", "s1", "Summary", "Lead with the peak."),
+            ("add_section", "doc_1", "s2", "Maps", "Show the map."),
         ])
         self.assertEqual(sorted(self.desk.made("claim")), [
             ("claim", "doc_1-s1", run_id, LEASE_SECONDS), ("claim", "doc_1-s2", run_id, LEASE_SECONDS),

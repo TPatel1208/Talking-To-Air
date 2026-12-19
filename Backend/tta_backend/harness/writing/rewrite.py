@@ -1,7 +1,7 @@
 """Rewriting one section from a person's comment: a short run whose draft is kept as a suggestion.
 
 ``rewrite_section(context, build_env, ask)`` reads the section through the
-desk, gives the writer its current text, the comment and the results of the
+desk, gives the writer its current text and guidance, the comment and the results of the
 runs it was written from and of any started for the comment, and proposes the draft as a suggestion answering the
 comment. The section's text does not change until a person accepts it, and no
 other section is read or written. The draft goes through the same checks as
@@ -147,13 +147,14 @@ async def rewrite_section(
                 scope.result = {"runs": len(chosen)}
             revising = Revising(
                 current=brief.current, comment=ask.comment, quote=ask.quote, category=ask.category,
-                unavailable=ask.unavailable,
+                unavailable=ask.unavailable, persons_blocks=brief.persons_blocks,
             )
             artifacts = await _describe(desk, chosen, f"section {brief.key}", run_id)
             failures: tuple[str, ...] = ()
             for attempt in (1, 2):
                 prompt = writer_prompt(
-                    brief.document_title, brief.other_titles, brief.title, "", chosen, failures, artifacts, revising,
+                    brief.document_title, brief.other_titles, brief.title, brief.guidance, chosen, failures,
+                    artifacts, revising,
                 )
                 draft = await draft_section(
                     env, prompt, key=brief.key, attempt=attempt, run_ids=[run.run_id for run in chosen],

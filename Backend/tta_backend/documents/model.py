@@ -113,6 +113,14 @@ class RewriteClosed(Exception):
         self.status = status
 
 
+class SectionChanged(Exception):
+    """The section is no longer at the version a change was based on."""
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__(f"section has changed: {section_id}")
+        self.section_id = section_id
+
+
 class NotASuggestion(Exception):
     """The revision is not a pending suggestion, so it cannot be accepted or rejected."""
 
@@ -184,6 +192,8 @@ class Section:
     lease_expires_at: datetime.datetime | None = None
     locked_by_user: str | None = None
     stale_reason: str | None = None
+    # What the section is for, from the outline it was written from; empty when none was given.
+    guidance: str = ""
 
 
 def holds_lease(section: Section, run_id: str, now: datetime.datetime) -> bool:
@@ -268,7 +278,7 @@ class DocumentStore(Protocol):
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None,
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
     ) -> Section:
         """A new empty section; at the end when ``position`` is None, else before the section now there.
 
@@ -297,11 +307,12 @@ class DocumentStore(Protocol):
     async def add_revision(
         self, user_id: str, section_id: str, *, body: SectionBody, base_version: int,
         author_kind: AuthorKind, run_ids: Sequence[str] = (), suggest: bool = False,
-        comment_id: str | None = None,
+        comment_id: str | None = None, commit_only: bool = False,
     ) -> Revision:
         """Store a checked revision and commit it if the section is still at ``base_version``.
 
-        With ``suggest`` it is kept as ``suggested`` whatever the version.
+        With ``suggest`` it is kept as ``suggested`` whatever the version. With ``commit_only``, a section no
+        longer at ``base_version`` stores nothing and raises SectionChanged.
         ``comment_id`` names the comment a suggestion answers.
 
         In one transaction, holding the document and then the section: when a

@@ -276,14 +276,77 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(jobs.cancel.await_args.args, ("user-a", document.id, job.id))
 
+    async def put(self, path: str, headers: dict[str, str] | None = None, json_body: dict | None = None):
+        transport = self.httpx.ASGITransport(app=self.api.app)
+        async with self.httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.put(path, headers=headers, json=json_body)
+
+    def edited(self, value: str) -> dict:
+        return SectionBody(content=(para(text(value)),)).to_json()
+
+    async def test_the_editor_gets_the_sections_stored_text_and_version(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        response = await self.get(f"/documents/{document.id}/sections/{section_id}/edit", self.mine)
+        self.assertEqual(response.status_code, 200)
+        shown = response.json()
+        self.assertEqual((shown["section_id"], shown["title"], shown["version"]), (section_id, "Overview", 1))
+        self.assertEqual(shown["body"]["content"][0]["content"][0]["text"], "Ozone stayed in the good range.")
+        self.assertEqual((shown["findings"], shown["sections"], shown["blocks"]), ([], {}, [None]))
+        theirs = await self.get(f"/documents/{document.id}/sections/{section_id}/edit", self.theirs)
+        self.assertEqual(theirs.status_code, 404)
+
+    async def test_an_edit_is_saved_straight_into_the_section(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        path = f"/documents/{document.id}/sections/{section_id}/body"
+        saved = await self.put(path, self.mine, {"base_version": 1, "body": self.edited("Staff counted 12 monitors.")})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual((saved.json()["version"], saved.json()["flagged"]), (2, 1))
+        [overview] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        self.assertEqual([n["unverified"] for n in overview["blocks"][0]["content"]], [False, True, False])
+        self.assertEqual(overview["suggestions"], [])
+
+    async def test_an_edit_from_an_older_version_is_409_and_saves_nothing(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        path = f"/documents/{document.id}/sections/{section_id}/body"
+        stale = await self.put(path, self.mine, {"base_version": 0, "body": self.edited("Late.")})
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("changed while you were editing", stale.json()["detail"])
+        self.assertEqual((await self.store.get_section("user-a", section_id)).version, 1)
+
+    async def test_an_edit_that_is_not_a_body_or_fails_the_checks_is_422(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        path = f"/documents/{document.id}/sections/{section_id}/body"
+        shapeless = await self.put(path, self.mine, {"base_version": 1, "body": {"type": "doc", "content": [{"type": "blockquote"}]}})
+        self.assertEqual(shapeless.status_code, 422)
+        empty = await self.put(path, self.mine, {"base_version": 1, "body": {"type": "doc", "content": []}})
+        self.assertEqual(empty.status_code, 422)
+        self.assertIn("The section body is empty.", empty.json()["detail"])
+        self.assertEqual((await self.store.get_section("user-a", section_id)).version, 1)
+
+    async def test_another_users_section_cannot_be_edited(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        response = await self.put(
+            f"/documents/{document.id}/sections/{section_id}/body", self.theirs, {"base_version": 1, "body": self.edited("Mine now.")},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual((await self.store.get_section("user-a", section_id)).version, 1)
+
     async def test_every_route_needs_a_signed_in_user(self):
         document = await self.written("user-a", "Mine")
         [section] = await self.store.sections("user-a", document.id)
         for path in (
             "/documents", f"/documents/{document.id}/docx", f"/documents/{document.id}/view",
             f"/documents/{document.id}/sections/{section.id}/figures/0",
+            f"/documents/{document.id}/sections/{section.id}/edit",
         ):
             self.assertEqual((await self.get(path)).status_code, 401)
+        edit = await self.put(f"/documents/{document.id}/sections/{section.id}/body", json_body={"base_version": 1, "body": {}})
+        self.assertEqual(edit.status_code, 401)
         for path in (
             f"/documents/{document.id}/sections/{section.id}/comments",
             f"/documents/{document.id}/comments/{'cmt_' + '0' * 32}/resolve",

@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 NOT_WRITTEN = "This section has not been written."
 UNVERIFIED_NOTE = (
-    "Highlighted numbers in this section were typed by the writer, not drawn from a finding; "
+    "Highlighted numbers in this section were typed as text, not drawn from a finding; "
     "check them against the results."
 )
 EXTERNAL_FIGURE_PLACEHOLDER = "External figures are not available yet."

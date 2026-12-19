@@ -45,6 +45,15 @@ class PostgresDocumentStoreTests(DocumentStoreContract, PostgresTestCase):
         document = await self.store.create_document("user-a", "Report")
         self.assertEqual((await self.store.get_document("user-a", document.id)).title, "Report")
 
+    async def test_a_sections_table_made_before_guidance_gains_it(self):
+        document, section = await self.make_section()
+        async with self.connect() as conn:
+            await conn.execute("ALTER TABLE document_sections DROP COLUMN guidance")
+        await document_store.ensure_tables(self.connect)
+        self.assertEqual((await self.store.get_section("user-a", section.id)).guidance, "")
+        later = await self.store.add_section("user-a", document.id, key="later", title="L", guidance="Why it matters.")
+        self.assertEqual((await self.store.get_section("user-a", later.id)).guidance, "Why it matters.")
+
     async def test_deleting_a_document_removes_its_sections_and_revisions(self):
         document, section = await self.make_section()
         await self.store.add_revision("user-a", section.id, body=prose(), base_version=0, author_kind="user")

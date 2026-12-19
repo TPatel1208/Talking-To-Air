@@ -280,7 +280,9 @@ async def _write(env: RunEnv, outline: Outline, backoff: Backoff) -> Result:
     document_id = await desk.create(outline.title)
     placed: list[DeskSection] = []
     for index, section in enumerate(outline.sections, 1):
-        placed.append(await desk.add_section(document_id, key=f"s{index}", title=section.title))
+        placed.append(await desk.add_section(
+            document_id, key=f"s{index}", title=section.title, guidance=section.guidance,
+        ))
     slots = asyncio.Semaphore(MAX_PARALLEL_SECTIONS)
     # Per section index, the typed numbers its stored text has marked unverified.
     flagged: dict[int, int] = {}

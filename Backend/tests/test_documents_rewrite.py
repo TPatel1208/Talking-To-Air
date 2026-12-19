@@ -113,7 +113,9 @@ class RewriteCase(unittest.IsolatedAsyncioTestCase):
         document = await self.service.create_document(USER, "Ozone report")
         self.document_id = document.id
         self.intro = await self.service.add_section(USER, document.id, key="s1", title="Introduction")
-        self.section = await self.service.add_section(USER, document.id, key="s2", title="Ozone levels")
+        self.section = await self.service.add_section(
+            USER, document.id, key="s2", title="Ozone levels", guidance="Where and when ozone was highest.",
+        )
         self.original = await self.store.add_revision(
             USER, self.section.id, body=prose(Text(text="Ozone peaked at "), FindingRef(
                 attrs=FindingAttrs(run_id=self.run_id, name="max ozone"),
@@ -173,12 +175,22 @@ class RewriteTests(RewriteCase):
         self.assertTrue(system.endswith(REVISING))
         self.assertIn("This section: Ozone levels", prompt)
         self.assertIn("Other sections: Introduction", prompt)
+        self.assertIn("Guidance: Where and when ozone was highest.", prompt)
         current = json.dumps({"blocks": draft_blocks(self.original.body)}, ensure_ascii=False, separators=(", ", ": "))
         self.assertIn(current, prompt)
         self.assertIn("Comment:\nSay where the peak was.", prompt)
         self.assertIn("Kind of problem: missing-evidence", prompt)
         self.assertIn('The part it is about: "Ozone peaked"', prompt)
         self.assertIn(f'"run_id": "{self.run_id}"', prompt)
+
+    async def test_the_writer_is_told_which_blocks_a_person_wrote(self):
+        [written] = self.original.body.content
+        theirs = Paragraph(content=(Text(text="Staff checked the monitors by hand."),))
+        saved = await self.service.edit(USER, self.section.id, SectionBody(content=(written, theirs)), base_version=1)
+        self.assertTrue(saved.accepted, saved.failures)
+        await self.rewrite()
+        [(_, prompt)] = self.prompts
+        self.assertIn("A person wrote block(s) 2 (counted from 1); keep each word for word", prompt)
 
     async def test_runs_fetched_for_the_comment_are_written_from_and_join_the_sections_runs(self):
         fetched = await seed(self.context)

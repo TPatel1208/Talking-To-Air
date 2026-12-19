@@ -41,6 +41,8 @@ class DeskBrief:
     document_title: str
     key: str
     title: str
+    # What the section is for, from its outline; empty when none was given.
+    guidance: str
     other_titles: tuple[str, ...]
     # The version a suggestion is based on.
     version: int
@@ -48,6 +50,8 @@ class DeskBrief:
     run_ids: tuple[str, ...]
     # The current text in the draft's block shape; empty for a section never written.
     current: tuple[dict[str, Any], ...]
+    # Which blocks of ``current``, counted from 1, a person wrote.
+    persons_blocks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,8 +79,8 @@ class DocumentDesk(Protocol):
         """A new, empty document; its id."""
         ...
 
-    async def add_section(self, document_id: str, *, key: str, title: str) -> DeskSection:
-        """A new section at the end of the document."""
+    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+        """A new section at the end of the document, keeping ``guidance`` on what it is for."""
         ...
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
