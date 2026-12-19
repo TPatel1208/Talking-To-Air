@@ -95,6 +95,11 @@ class ArtifactStore:
         await artifact_repository.delete_expired_unclaimed(self.ttl_seconds)
         return self._build_reference(artifact_id, stored)
 
+    async def owned_table(self, artifact_id: str, user_id: str) -> dict[str, Any]:
+        """The whole table as ``{"title", "columns", "rows", "metadata"}``; KeyError when missing or another user's."""
+        payload = (await self._owned_artifact(artifact_id, user_id)).payload
+        return {"title": payload.title, "columns": payload.columns, "rows": payload.rows, "metadata": payload.metadata}
+
     async def get_page(
         self,
         artifact_id: str,

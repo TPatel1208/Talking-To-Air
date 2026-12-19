@@ -1336,6 +1336,24 @@ class OpenHandleNetcdfBundleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("time", out.coords)
         self.assertEqual(out["time"].values[0], np.datetime64("2024-06-01T13:30:00"))
 
+    def test_a_member_without_date_attrs_is_dated_from_its_aura_file_name(self):
+        """OMI OMNO2d members carry no date attrs; left undated, the bundle stacks its days on an unindexed
+        time dimension and every map of it fails. The first Aura date in the name is the data's; the later
+        one is when the file was made."""
+        import xarray as xr
+        from tta_backend.services.open_handle import _synthesize_member_time_coord
+
+        ds = xr.Dataset({"no2": (("lat", "lon"), [[1.0, 2.0], [3.0, 4.0]])},
+                        coords={"lat": [40.0, 41.0], "lon": [-75.0, -74.0]})
+
+        out = _synthesize_member_time_coord(
+            ds, name="528445886_OMNO2d.003_OMI-Aura_L3-OMNO2d_2023m0606_v003-2023m0706t130626_subsetted.nc4",
+        )
+        undated = _synthesize_member_time_coord(ds, name="granule_without_a_date.nc4")
+
+        self.assertEqual(str(out["time"].values[0])[:10], "2023-06-06")
+        self.assertNotIn("time", undated.dims)
+
     def test_synthesis_still_fills_a_cased_time_dim_that_carries_no_coordinate(self):
         """The existing OMI_MINDS_NO2d shape -- a differently-cased singleton
         ``Time`` dim with NO coordinate variable -- must still be renamed and
@@ -1663,7 +1681,7 @@ class BundleMemberOpenConcurrencyTests(unittest.TestCase):
         settings = Settings(granule_concurrency=3)
         with patch("tta_backend.services.open_handle.get_settings", return_value=settings), \
              patch.object(open_handle_module, "_open_netcdf", side_effect=fake_open_netcdf), \
-             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds: ds):
+             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds, **_: ds):
             results = _open_bundle_members_concurrently("/extract/dir", names, {})
 
         expected = [os.path.join("/extract/dir", n) for n in names]
@@ -1702,7 +1720,7 @@ class BundleMemberOpenConcurrencyTests(unittest.TestCase):
         settings = Settings(granule_concurrency=4)
         with patch("tta_backend.services.open_handle.get_settings", return_value=settings), \
              patch.object(open_handle_module, "_open_netcdf", side_effect=fake_open_netcdf), \
-             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds: ds):
+             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds, **_: ds):
             _open_bundle_members_concurrently("/extract/dir", names, {})
 
         self.assertEqual(peak, 1)  # never more than one thread inside _open_netcdf at a time
@@ -1723,7 +1741,7 @@ class BundleMemberOpenConcurrencyTests(unittest.TestCase):
         def fake_open_netcdf(path, chunks=None):
             return path  # instant -- isolates the "outside the lock" work below
 
-        def fake_synthesize(ds):
+        def fake_synthesize(ds, **_):
             time.sleep(0.2)
             return ds
 
@@ -1777,7 +1795,7 @@ class BundleMemberOpenConcurrencyTests(unittest.TestCase):
         settings = Settings(granule_concurrency=2)
         with patch("tta_backend.services.open_handle.get_settings", return_value=settings), \
              patch.object(open_handle_module, "_open_netcdf", side_effect=fake_open_netcdf), \
-             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds: ds):
+             patch.object(open_handle_module, "_synthesize_member_time_coord", side_effect=lambda ds, **_: ds):
             with self.assertRaises(ValueError):
                 _open_bundle_members_concurrently("/extract/dir", names, {})
 

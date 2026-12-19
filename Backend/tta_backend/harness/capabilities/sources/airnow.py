@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import email.utils
+import hashlib
 import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -54,12 +56,14 @@ from tta_backend.domain.monitors.parsing import BBOX_EXPANSIONS, MIN_BBOX_HALF, 
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, convert
 from tta_backend.harness.capabilities import failures
 from tta_backend.harness.capabilities.call import Call
+from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
-from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
-from tta_backend.harness.handles.model import Descriptor, Period
+from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry, monitors_region
+from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
+from tta_backend.harness.handles.model import Descriptor, HandleRecord, Period
 from tta_backend.harness.trace import FailureCategory
 
 _F = FailureCategory
@@ -163,10 +167,12 @@ GROUP = Group(
         "has not published yet, or when the user names AirNow; certified data comes from AQS. "
         "Pollutants are o3, pm25, pm10, no2, so2 and co.\n"
         "Only hourly needs the user's AirNow connector (airnow); find, daily and forecast need none.\n"
-        "Start with find, near an area handle or a lat/lon point: it lists active monitors from AirNow's site "
-        "list as points, nearest first, with their ids in values.monitor_ids. US monitors use the AQS id form, "
-        "so they match sources.monitors. Temporary smoke monitors (monitor_type Temporary) are included unless "
-        "include_temporary is false. Near an area it may list monitors just outside it, marked inside_area false.\n"
+        "Start with find, for an area handle or near a lat/lon point: it lists active monitors from AirNow's site "
+        "list as points, with their ids in values.monitor_ids. Near a point they are nearest first. For an area, "
+        "monitors inside it come first, spread across it when more lie inside than the limit; monitors just "
+        "outside, marked inside_area false, are listed only when too few lie inside. US monitors use the AQS id "
+        "form, so they match sources.monitors. Temporary smoke monitors (monitor_type Temporary) are included "
+        "unless include_temporary is false.\n"
         "Pass those ids (up to 10), or the points handle, to hourly or daily; each gives one series line per "
         "monitor, in the unit AQS uses, for up to 31 days. hourly gives measured 1-hour values in UTC, not the "
         "NowCast. daily gives the statistic the pollutant's standard uses, per site's local standard day; it has "
@@ -270,6 +276,33 @@ def _files(*provenances: Provenance) -> list[JsonValue]:
     return [p.lineage() for p in provenances]
 
 
+def _http_date(value: str | None) -> datetime.datetime | None:
+    """An HTTP date as an aware datetime, or None when missing or unreadable."""
+    if not value:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.UTC)
+
+
+def _daily_files(results: Sequence[FileResult[DailyRow]]) -> JsonValue:
+    """The daily files a read used, as one entry so a month's read stays small:
+    the first and last URL, the newest Last-Modified, and one SHA-256 over each
+    file's URL and SHA-256 in day order."""
+    provenances = [r.provenance for r in results]
+    digest = hashlib.sha256("\n".join(f"{p.source_url} {p.sha256}" for p in provenances).encode()).hexdigest()
+    dated = [(when, p.last_modified) for p in provenances if (when := _http_date(p.last_modified)) is not None]
+    return {
+        "daily_files": len(provenances),
+        "first_url": provenances[0].source_url,
+        "last_url": provenances[-1].source_url,
+        "newest_last_modified": max(dated)[1] if dated else None,
+        "sha256": digest,
+    }
+
+
 def _temporary_line(count: int) -> list[str]:
     return [TEMPORARY.format(n=count)] if count else []
 
@@ -345,9 +378,10 @@ async def _where(call: Call[Any]) -> _Where:
             raise failures.failure(BAD_AREA, name=_name(call)) from None
         if geometry.is_empty:
             raise failures.failure(BAD_AREA, name=_name(call))
-        west, south, east, north = facts.bounds
+        # The footprint's centroid, not the box's centre, which may lie near a neighbouring area.
+        centre = geometry.centroid
         return _Where(
-            lat=(south + north) / 2, lon=(west + east) / 2, region=facts.region(), label=facts.name,
+            lat=centre.y, lon=centre.x, region=facts.region(), label=facts.name,
             box=facts.bounds, footprint=geometry, prepared=prep(geometry),
         )
     assert p.lat is not None and p.lon is not None
@@ -377,7 +411,6 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         if row.temporary and not p.include_temporary:
             left_out.add(row.site_id)
             continue
-        # Nearest the area's centre, or the point, first.
         distance = _km(where.lat, where.lon, row.lat, row.lon)
         if row.site_id not in nearby or distance < nearby[row.site_id][0]:
             nearby[row.site_id] = (distance, row)
@@ -386,7 +419,16 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         reason = f"AirNow's site list shows no active {name} monitors in {where.label} or within {SEARCH_DEGREES:g} degrees of it."
         return CapabilityResult(status="insufficient_evidence", reason=reason)
 
-    chosen = sorted(nearby.items(), key=lambda item: (item[1][0], item[0]))[: p.limit]
+    # Nearest the area's centre, or the point, first.
+    ranked = sorted(nearby.items(), key=lambda item: (item[1][0], item[0]))
+    inside_found = sum(where.inside(row.lat, row.lon) for _, (_, row) in ranked)
+    if where.footprint is None:
+        chosen = ranked[: p.limit]
+    else:
+        chosen = area_choice(
+            ranked, p.limit, geometry=where.footprint, inside=where.inside,
+            coords=lambda item: (item[1][1].lat, item[1][1].lon),
+        )
     frame = points_frame(pd.DataFrame([
         {
             "id": sid,
@@ -409,11 +451,19 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
     record = await call.mint(
         "points", frame,
         Descriptor(
-            summary=f"{len(frame)} AirNow {name} monitors near {where.label}, nearest first",
+            summary=(
+                f"{counted(len(frame), 'AirNow ' + name + ' monitor')} near the point, nearest first" if p.area is None
+                else f"{counted(len(frame), 'AirNow ' + name + ' monitor')} for {where.label}, those inside it first"
+            ),
             quantity=f"{name} monitor locations", product=PRODUCT, region=where.region,
         ),
     )
     disclosures = [PRELIMINARY, f"Monitors are those AirNow's site list shows as active and reporting {name}."]
+    if p.area is not None and inside_found > inside:
+        disclosures.append(
+            f"{inside_found} monitors lie inside the area; the {inside} listed were chosen to spread across it, "
+            "starting from the one nearest its centre."
+        )
     if inside < len(frame):
         if p.area is not None:
             disclosures.append(
@@ -431,6 +481,7 @@ async def _find(call: Call[FindParams], *, store: StoreSource) -> CapabilityResu
         summary={
             "monitors": len(frame),
             "inside": inside,
+            "inside_found": inside_found,
             "temporary": temporary,
             "nearest_km": float(frame["distance_km"].min()),
             "farthest_km": float(frame["distance_km"].max()),
@@ -457,6 +508,8 @@ class _Monitor:
 class _Target:
     monitors: list[_Monitor]
     disclosures: list[str] = field(default_factory=list)
+    # The points handle the monitors were listed from, whose area the readings name.
+    source: HandleRecord | None = None
 
     @property
     def ids(self) -> list[str]:
@@ -464,7 +517,7 @@ class _Target:
 
     @property
     def region(self) -> JsonValue:
-        return {"monitors": list(self.ids)}
+        return monitors_region(self.ids, self.source)
 
     def temporary(self, with_data: Iterable[str]) -> int:
         shown = set(with_data)
@@ -514,7 +567,7 @@ async def _target(call: Call[ReadingsParams], key: str, sites: FileResult[SiteRo
             monitors.append(_Monitor(sid, site.lat, site.lon, site.temporary, site.gmt_offset))
         else:
             monitors.append(_Monitor(sid, lat, lon, False))
-    return _Target(monitors, disclosures)
+    return _Target(monitors, disclosures, None if p.monitors is not None else call.handle("points"))
 
 
 def _readings_summary(frame: pd.DataFrame, with_data: list[str]) -> dict[str, JsonValue]:
@@ -639,7 +692,7 @@ async def _hourly(
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"AirNow hourly {display} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"AirNow hourly {display} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{display} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=Period(start=p.start.isoformat(), end=p.end.isoformat()),
         ),
@@ -724,7 +777,8 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         f"Daily values are AirNow's {statistic} values (the {standard.statistic} the {standard.name} standard uses), "
         f"in {unit}, one per site's local standard day, stamped at midnight UTC.",
     ]
-    disclosures.extend(NOT_PUBLISHED.format(date=day.isoformat()) for day in unpublished)
+    if unpublished:
+        disclosures.append(NOT_PUBLISHED.format(date=", ".join(day.isoformat() for day in unpublished)))
     partial, changing = _unsettled_days(call, target, [day for day in days if day not in unpublished])
     disclosures.extend(PARTIAL_DAY.format(date=day.isoformat()) for day in partial)
     disclosures.extend(CHANGING_DAY.format(date=day.isoformat()) for day in changing)
@@ -735,13 +789,13 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         disclosures.append(f"{unconverted} values in a unit other than {unit} were left out.")
     disclosures.extend(_temporary_line(target.temporary(with_data)))
     disclosures.extend(_stale_sites(sites))
-    for result in read:
-        file = f"daily file for {result.rows[0].day.isoformat()}" if result.rows else "daily file"
-        disclosures.extend(_skipped(result, file))
+    skipped = sum(result.skipped_rows for result in read)
+    if skipped:
+        disclosures.append(SKIPPED_ROWS.format(n=skipped, file="daily files" if len(read) > 1 else "daily file"))
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"AirNow daily {display} {statistic} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"AirNow daily {display} {statistic} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{display} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=Period(start=p.start.isoformat(), end=p.end.isoformat()),
         ),
@@ -752,7 +806,7 @@ async def _daily(call: Call[ReadingsParams], *, store: StoreSource) -> Capabilit
         values={
             "monitor_ids": with_data,
             "statistic": statistic,
-            "files": _files(sites.provenance, *(r.provenance for r in read)),
+            "files": [*_files(sites.provenance), _daily_files(read)],
         },
         disclosures=tuple(disclosures),
     )
@@ -923,11 +977,14 @@ def make_capabilities(
     return (
         Capability(
             name="sources.airnow.find",
-            description="Find active AirNow monitors for a pollutant near an area handle or a lat/lon point, nearest first, temporary smoke monitors included.",
+            description=(
+                "Find active AirNow monitors for a pollutant in an area handle, those inside it first and spread "
+                "across it, or near a lat/lon point, nearest first; temporary smoke monitors included."
+            ),
             params=FindParams,
             output_kind="points",
             label="Finding AirNow monitors",
-            method="AirNow's site list was searched for active {pollutant} monitors, nearest first; {summary.monitors} were found.",
+            method="AirNow's site list was searched for active {pollutant} monitors; {summary.monitors} were found.",
             # A listing of monitors from a public file, so the find-data bundle has it.
             retrieves=False,
             retry_safe=True,

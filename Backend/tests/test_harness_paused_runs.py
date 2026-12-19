@@ -420,6 +420,18 @@ class ChatRequestResumeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.post(bad)).status_code, 422)
         self.assertEqual(len(self.supervisor.resumes), 1)
 
+    async def test_an_answer_to_a_dotted_step_reaches_the_turn(self):
+        run = "run_" + "b" * 32
+        accepted = await self.post({"message": "Write it", "thread_id": "thread-1",
+                                    "answer": {"run_id": run, "step": "document.outline", "value": "Write it"}})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        [given] = self.supervisor.answers
+        self.assertEqual((given.run_id, given.step, given.value), (run, "document.outline", "Write it"))
+        for step in ("document.", ".outline", "Document.outline", "document..outline"):
+            with self.subTest(step=step):
+                bad = {"message": "x", "answer": {"run_id": run, "step": step, "value": "x"}}
+                self.assertEqual((await self.post(bad)).status_code, 422)
+
     async def test_a_plain_message_gives_the_turn_neither(self):
         await self.post({"message": "hello", "thread_id": "thread-1"})
         self.assertEqual((self.supervisor.answers, self.supervisor.resumes), ([None], [None]))
@@ -434,6 +446,22 @@ class RunRowTests(unittest.TestCase):
                   started=datetime.datetime(2024, 7, 1, tzinfo=datetime.UTC), status="waiting")
         self.assertEqual(paused_runs.run_row(run, None, "ready")["ready"], False)
         self.assertIsNone(paused_runs.run_row(run, None, "ready")["reason"])
+
+    def test_a_run_that_is_not_a_workflow_lists_a_question_it_takes_an_answer_to(self):
+        from tta_backend.harness.results import Mode
+        from tta_backend.harness.trace import Run, new_run_id
+
+        run_id = new_run_id()
+        run = Run(id=run_id, user_id="u", conversation_id="c", mode=Mode.exploratory(),
+                  started=datetime.datetime(2024, 7, 1, tzinfo=datetime.UTC), status="needs_input")
+        asked = {"kind": "pick_one", "prompt": "Write the report?", "options": ["Write it"],
+                 "step": "document.outline", "run_id": run_id}
+        saved = Result(status="needs_input", mode=Mode.exploratory(), question=asked, trace_id=run_id)
+        self.assertEqual(paused_runs.run_row(run, saved, None)["question"], question_payload(asked))
+        # A question with no step and run to answer into is not offered.
+        unanswerable = Result(status="needs_input", mode=Mode.exploratory(),
+                              question={"kind": "text", "prompt": "Which?"}, trace_id=run_id)
+        self.assertIsNone(paused_runs.run_row(run, unanswerable, None)["question"])
 
 
 if __name__ == "__main__":

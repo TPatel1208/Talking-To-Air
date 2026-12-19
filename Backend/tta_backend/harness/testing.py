@@ -5,7 +5,7 @@ import datetime
 import itertools
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.exceptions import ModelRateLimitError
@@ -49,6 +49,9 @@ from tta_backend.harness.run_context import (
 from tta_backend.harness.storage import Stores, memory_stores
 from tta_backend.harness.trace import Run, new_run_id
 
+if TYPE_CHECKING:
+    from tta_backend.harness.writing.port import DocumentDesk
+
 
 class RecordingEvents:
     def __init__(self) -> None:
@@ -72,6 +75,10 @@ class RecordingEvents:
         self.texts.append(content)
 
 
+# The host's table id prefix; the harness cannot import the app's table store to read it.
+MEMORY_TABLE_PREFIX = "tbl_"
+
+
 class MemoryArtifacts:
     """Charts, tables and map media in memory, shaped as the host stores them.
 
@@ -90,6 +97,9 @@ class MemoryArtifacts:
         self.media_lands = media_lands
 
     def _mint(self, kind: str) -> str:
+        # A table id carries the app's table prefix, as the host's table store mints it.
+        if kind == "table":
+            return f"{MEMORY_TABLE_PREFIX}{len(self.stored) + 1:012x}"
         return f"{kind}-{len(self.stored) + 1}"
 
     async def store_chart(self, payload: dict[str, Any]) -> ArtifactRef:
@@ -461,9 +471,10 @@ def make_run_context(
     clock: Clock | None = None,
     stores: Stores | None = None,
     reachable: Reachable | None = None,
+    documents: DocumentDesk | None = None,
 ) -> RunContext:
     """A run context on fakes. Pass one ``stores`` to several contexts to test users against each other.
-    Every connector is reachable unless ``reachable`` says otherwise."""
+    Every connector is reachable unless ``reachable`` says otherwise; there is no document desk unless one is given."""
     return RunContext(
         identity=Identity(user_id=user_id, conversation_id=conversation_id),
         events=events or RecordingEvents(),
@@ -472,4 +483,5 @@ def make_run_context(
         storage=stores or memory_stores(),
         clock=clock or FixedClock(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
         reachable=reachable or all_reachable,
+        documents=documents,
     )

@@ -68,6 +68,9 @@ from tta_backend.services.connector_credential_service import (
 )
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
 from tta_backend.services.artifact_store import artifact_store
+from tta_backend.harness.handles.payloads import PayloadStore
+from tta_backend.documents.model import DOCUMENT_ID_PATTERN, DocumentNotFound, DocumentStore
+from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.harness.handles.model import is_derived_id
 from tta_backend.services.chart_service import ChartLink, ChartService
 from tta_backend.services.export_service import ExportService, hold_admission, materialize_first_chunk
@@ -571,7 +574,8 @@ class ChatAnswer(BaseModel):
     """An answer from the app's question control to the question a paused run waits on."""
 
     run_id: str = Field(pattern=r"^run_[0-9a-f]{32}$")
-    step: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    # Dotted, as a document's outline question (document.outline) or a workflow's input step.
+    step: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
     value: JsonValue
 
     @field_validator("value")
@@ -1588,6 +1592,58 @@ async def export_artifact_csv(artifact_id: str, request: Request) -> StreamingRe
             # reduction, so it takes no permit and needs no buffering.
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _documents_host() -> tuple[HarnessChat, DocumentStore]:
+    host = _runs_host()
+    if host.document_store is None:
+        raise HTTPException(status_code=503, detail="Documents are not available")
+    return host, host.document_store
+
+
+@app.get("/documents")
+@limiter.limit("60/minute")
+async def list_documents(request: Request) -> list[dict[str, Any]]:
+    """The caller's documents, newest first."""
+    _, store = _documents_host()
+    return [
+        {
+            "id": document.id,
+            "title": document.title,
+            "created_at": document.created_at.isoformat(),
+            "updated_at": document.updated_at.isoformat(),
+        }
+        for document in await store.list_documents(request.state.current_user.id)
+    ]
+
+
+@app.get("/documents/{document_id}/docx")
+@limiter.limit("10/minute")
+async def export_document_docx(document_id: str, request: Request) -> Response:
+    """The document as a Word file. A missing document and another user's alike are 404."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    try:
+        document = await store.get_document(user_id, document_id)
+        sections = await store.sections(user_id, document_id)
+        revisions = await store.current_revisions(user_id, document_id)
+    except DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found") from None
+    with user_id_context(user_id):
+        payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
+        reader = StoresReader(host.stores, host.chart_service, artifact_store, payloads)
+        data = await render_docx(document, sections, revisions, user_id=user_id, reader=reader)
+    filename = _safe_artifact_filename(document.title or document.id)
+    return Response(
+        content=data,
+        media_type=DOCX_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}.docx"', "Cache-Control": "no-store"},
     )
 
 

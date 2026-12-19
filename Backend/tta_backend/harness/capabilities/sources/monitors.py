@@ -26,11 +26,13 @@ from tta_backend.domain.monitors.aqs import AqsNoDataError, Fetch
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, AqsPollutant, AqsStandard, Pollutant, convert
 from tta_backend.harness.capabilities import failures
 from tta_backend.harness.capabilities.call import Call
+from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
-from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry
+from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry, monitors_region
+from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
 from tta_backend.harness.handles.model import Descriptor, Period
 from tta_backend.harness.trace import FailureCategory
 
@@ -65,9 +67,10 @@ GROUP = Group(
         "Monitors measure only those six. For anything else, such as soil moisture, aerosol optical depth "
         "or a column amount, do not call these tools, not even for a stand-in pollutant; say that no "
         "ground monitor measures it.\n"
-        "Start with find, near an area handle or a lat/lon point; it returns monitor locations as points, "
-        "nearest first, and their ids in values.monitor_ids. Near an area it may list monitors just outside "
-        "it, marked inside_area false.\n"
+        "Start with find, for an area handle or near a lat/lon point; it returns monitor locations as points "
+        "and their ids in values.monitor_ids. Near a point they are nearest first. For an area, monitors inside "
+        "it come first, spread across it when more lie inside than the limit; monitors just outside, marked "
+        "inside_area false, are listed only when too few lie inside.\n"
         "Pass those ids (up to 10), or the points handle, to readings, the summaries or exceedance_days. "
         "Summaries and exceedance_days also take an area handle directly and keep only the monitors inside it; "
         "a large area is refused, so narrow it or name the monitors.\n"
@@ -206,7 +209,7 @@ async def _target(call: Call[Any], params: _Monitors) -> _Target:
     ids = tuple(dict.fromkeys(found))
     if not ids:
         raise _bad_input()
-    target = _Target(ids[:MAX_MONITORS], None, {"monitors": list(ids[:MAX_MONITORS])})
+    target = _Target(ids[:MAX_MONITORS], None, monitors_region(ids[:MAX_MONITORS], call.handle("points")))
     if len(ids) > MAX_MONITORS:
         target.disclosures.append(
             f"The points handle lists {len(ids)} monitors; the first {MAX_MONITORS} were used."
@@ -249,12 +252,36 @@ async def _check_area_monitors(
 _Filter = tuple[Any, Any, Any, Any, Any, Any, Any, Any]
 
 
-def _filter_args(target: _Target) -> list[_Filter]:
-    """One filter per request."""
+# Listed monitors in one state are asked for together, in one byState request whose rows are then kept
+# only for them, once there are this many: EPA allows a credential few requests a minute.
+STATE_REQUEST_MIN_MONITORS = 3
+# Daily rows for a whole state over a long span can be large, so longer spans ask monitor by monitor.
+STATE_REQUEST_MAX_DAILY_DAYS = 31
+
+
+def _filter_args(
+    target: _Target, prefix: str | None = None, days: int | None = None,
+) -> list[tuple[_Filter, frozenset[str] | None]]:
+    """One filter per request, each with the site ids to keep from its rows, or None to keep them all.
+
+    Summaries (``prefix`` given) of listed monitors ask for a state at a time where enough of them share
+    one, unless they are daily rows over more than ``STATE_REQUEST_MAX_DAILY_DAYS`` days."""
     if target.bounds is not None:
         west, south, east, north = target.bounds
-        return [(None, None, None, None, south, north, west, east)]
-    return [(None, None, monitor, None, None, None, None, None) for monitor in target.monitors]
+        return [((None, None, None, None, south, north, west, east), None)]
+    by_state = prefix is not None and not (
+        prefix == "dailyData" and (days is None or days > STATE_REQUEST_MAX_DAILY_DAYS)
+    )
+    states: dict[str, list[str]] = {}
+    for monitor in target.monitors:
+        states.setdefault(monitor.split("-")[0], []).append(monitor)
+    found: list[tuple[_Filter, frozenset[str] | None]] = []
+    for state, monitors in states.items():
+        if by_state and len(monitors) >= STATE_REQUEST_MIN_MONITORS:
+            found.append(((state, None, None, None, None, None, None, None), frozenset(monitors)))
+        else:
+            found.extend(((None, None, monitor, None, None, None, None, None), None) for monitor in monitors)
+    return found
 
 
 def _fetch(call: Call[Any]) -> Fetch:
@@ -372,10 +399,11 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
     inside_of: Callable[[Any, Any], bool]
     if p.area is not None:
         area = await _area_target(call)
-        assert area.bounds is not None
+        assert area.bounds is not None and area.footprint is not None
         west, south, east, north = area.bounds
         bbox = parsing.enforce_min_bbox([south, north, west, east])
-        lat_q, lon_q = (south + north) / 2, (west + east) / 2
+        geometry = area.footprint.context
+        lat_q, lon_q = geometry.centroid.y, geometry.centroid.x
         region: JsonValue = area.region
         where = "the area"
         inside_of = area.inside
@@ -404,7 +432,14 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         sid = parsing.site_id(monitor)
         sites.setdefault(sid, monitor)
         pocs.setdefault(sid, []).append(str(monitor.get("poc", "")))
-    chosen = list(sites.items())[: p.limit]
+    inside_found = sum(inside_of(m["latitude"], m["longitude"]) for m in sites.values())
+    if p.area is None:
+        chosen = list(sites.items())[: p.limit]
+    else:
+        chosen = area_choice(
+            list(sites.items()), p.limit, geometry=geometry, inside=inside_of,
+            coords=lambda site: (float(site[1]["latitude"]), float(site[1]["longitude"])),
+        )
     frame = points_frame(pd.DataFrame([
         {
             "id": sid,
@@ -429,7 +464,10 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
     record = await call.mint(
         "points", frame,
         Descriptor(
-            summary=f"{len(frame)} EPA AQS {pollutant.name} monitors near {where}, nearest first",
+            summary=(
+                f"{counted(len(frame), 'EPA AQS ' + pollutant.name + ' monitor')} near the point, nearest first" if p.area is None
+                else f"{counted(len(frame), 'EPA AQS ' + pollutant.name + ' monitor')} for the area, those inside it first"
+            ),
             quantity=f"{pollutant.name} monitor locations", product=PRODUCT, region=region,
             period=_period(p.start, p.end),
         ),
@@ -438,6 +476,11 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         f"Monitors are those AQS lists as measuring {pollutant.name} (parameter {pollutant.param_code}) "
         f"during {_period_text(p.start, p.end)}.",
     ]
+    if p.area is not None and inside_found > inside:
+        disclosures.append(
+            f"{inside_found} monitors lie inside the area; the {inside} listed were chosen to spread across it, "
+            "starting from the one nearest its centre."
+        )
     if inside < len(frame):
         if p.area is not None:
             disclosures.append(
@@ -451,6 +494,7 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
         summary={
             "monitors": len(frame),
             "inside": inside,
+            "inside_found": inside_found,
             "nearest_km": float(frame["distance_km"].min()),
             "farthest_km": float(frame["distance_km"].max()),
             "period": {"start": p.start.isoformat(), "end": p.end.isoformat()},
@@ -462,11 +506,14 @@ async def _find(call: Call[FindParams]) -> CapabilityResult:
 
 find = Capability(
     name="sources.monitors.find",
-    description="Find EPA AQS monitors measuring a pollutant near an area handle or a lat/lon point, nearest first.",
+    description=(
+        "Find EPA AQS monitors measuring a pollutant in an area handle, those inside it first and spread across it, "
+        "or near a lat/lon point, nearest first."
+    ),
     params=FindParams,
     output_kind="points",
     label="Finding ground monitors",
-    method="EPA AQS monitors measuring {pollutant} from {start} to {end} were listed nearest first; {summary.monitors} were found.",
+    method="EPA AQS monitors measuring {pollutant} from {start} to {end} were listed; {summary.monitors} were found.",
     retrieves=True,
     retry_safe=True,
     connector=CONNECTOR,
@@ -480,7 +527,7 @@ find = Capability(
 async def _hourly_rows(fetch: Fetch, pollutant: AqsPollutant, target: _Target, spans: list[tuple[datetime.date, datetime.date]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for span_start, span_end in spans:
-        for args in _filter_args(target):
+        for args, _ in _filter_args(target):
             records, _, _ = await queries.fetch_samples(
                 fetch, pollutant.param_code, span_start.strftime("%Y%m%d"), span_end.strftime("%Y%m%d"), *args
             )
@@ -524,7 +571,8 @@ async def _summary_rows(
 ) -> _Summaries:
     raw: list[dict[str, Any]] = []
     for span_start, span_end in spans:
-        for args in _filter_args(target):
+        days = (span_end - span_start).days + 1
+        for args, keep in _filter_args(target, prefix, days):
             try:
                 records, _, _ = await queries.fetch_summary(
                     fetch, prefix, pollutant.param_code, span_start, span_end,
@@ -533,7 +581,7 @@ async def _summary_rows(
                 )
             except AqsNoDataError:
                 continue
-            raw.extend(records)
+            raw.extend(records if keep is None else (r for r in records if parsing.site_id(r) in keep))
     disclosures: list[str] = []
     if target.footprint is not None:
         outside = {parsing.site_id(r) for r in raw if not target.inside(r.get("latitude"), r.get("longitude"))}
@@ -630,7 +678,7 @@ async def _readings(call: Call[ReadingsParams]) -> CapabilityResult:
     record = await call.mint(
         "series", frame,
         Descriptor(
-            summary=f"EPA AQS {p.frequency} {pollutant.name} at {len(with_data)} monitors, {_period_text(p.start, p.end)}",
+            summary=f"EPA AQS {p.frequency} {pollutant.name} at {counted(len(with_data), 'monitor')}, {_period_text(p.start, p.end)}",
             quantity=f"{pollutant.name} concentration", unit=unit, product=PRODUCT, region=target.region,
             period=_period(p.start, p.end),
         ),
@@ -766,7 +814,7 @@ def _summary(period: Literal["daily", "quarterly", "annual"]) -> Capability[Summ
             "table", frame,
             Descriptor(
                 summary=(
-                    f"EPA AQS {period} {pollutant.name} summaries for {frame['site_id'].nunique()} monitors, "
+                    f"EPA AQS {period} {pollutant.name} summaries for {counted(frame['site_id'].nunique(), 'monitor')}, "
                     f"{_period_text(p.start, p.end)}; value is {statistic}"
                 ),
                 quantity=f"{pollutant.name} {statistic}", unit=unit, product=PRODUCT, region=target.region,
@@ -875,7 +923,8 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
         "table", frame,
         Descriptor(
             summary=(
-                f"{len(dates)} days above the {pollutant.name} {standard.averaging_period} NAAQS at {monitors} monitors, "
+                f"{counted(len(dates), 'day')} above the {pollutant.name} {standard.averaging_period} NAAQS "
+                f"at {counted(monitors, 'monitor')}, "
                 f"{_period_text(p.start, p.end)}; value is the {statistic}"
             ),
             quantity=f"{pollutant.name} {statistic}, on days above the NAAQS", unit=unit, product=PRODUCT,
@@ -911,7 +960,7 @@ exceedance_days = Capability(
     label="Finding exceedance days",
     method=(
         "Daily {pollutant} values from {start} to {end}, truncated to the standard's precision, were compared "
-        "with the {standard} level of {level} {unit}; {summary.exceedance_days} days exceeded it."
+        "with the {standard} level of {level} {unit}; {summary.exceedance_days} of the days in the period exceeded it."
     ),
     retrieves=True,
     retry_safe=True,

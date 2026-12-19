@@ -347,6 +347,80 @@ class AqsRequestCacheTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(http.calls), 1)
 
+    async def test_identical_requests_at_the_same_time_share_one_fetch(self):
+        """Steps that run together ask AQS for the same daily data at the same moment, before any answer
+        is cached; each extra copy would spend one of the few requests a minute."""
+        http = _RecordingHttp()
+        params = {"param": "88101", "bdate": "20230606", "edate": "20230608"}
+
+        with unittest.mock.patch.object(_aqs_client.httpx, "AsyncClient", http):
+            answers = await asyncio.gather(*(_aqs_get("dailyData/bySite", dict(params)) for _ in range(3)))
+
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(answers[0], answers[2])
+        self.assertEqual(_aqs_client._in_flight, {})
+
+    async def test_a_shared_failure_reaches_every_caller_and_is_forgotten(self):
+        http = _RecordingHttp({"Header": [{"status": "Failed", "error": "bad parameter"}]})
+        params = {"param": "88101", "bdate": "20230606", "edate": "20230608"}
+
+        with unittest.mock.patch.object(_aqs_client.httpx, "AsyncClient", http):
+            outcomes = await asyncio.gather(
+                *(_aqs_get("dailyData/bySite", dict(params)) for _ in range(2)), return_exceptions=True,
+            )
+
+        self.assertEqual(len(http.calls), 1)
+        self.assertTrue(all(isinstance(o, RuntimeError) for o in outcomes))
+        self.assertEqual(_aqs_client._in_flight, {})
+
+    async def test_a_caller_giving_up_leaves_the_shared_fetch_for_the_others(self):
+        gate = asyncio.Event()
+        http = _RecordingHttp()
+        real_get = http.get
+
+        async def slow_get(url, params=None):
+            await gate.wait()
+            return await real_get(url, params)
+
+        http.get = slow_get
+        params = {"param": "88101", "bdate": "20230606", "edate": "20230608"}
+        with unittest.mock.patch.object(_aqs_client.httpx, "AsyncClient", http):
+            first = asyncio.ensure_future(_aqs_get("dailyData/bySite", dict(params)))
+            second = asyncio.ensure_future(_aqs_get("dailyData/bySite", dict(params)))
+            await asyncio.sleep(0)
+            first.cancel()
+            gate.set()
+            answer = await second
+
+        self.assertEqual(answer["Data"], [{"row": 1}])
+        self.assertEqual(len(http.calls), 1)
+
+    async def test_the_cache_keeps_at_most_its_row_cap(self):
+        rows = {"Header": [{"status": "Success"}], "Data": [{"row": i} for i in range(60)]}
+        with unittest.mock.patch.object(_aqs_client, "_MAX_CACHED_ROWS", 100):
+            for n in range(3):
+                _aqs_client.remember_response("dailyData/byState", {"param": str(n), "edate": "20200107"}, rows)
+            _aqs_client.remember_response("dailyData/byState", {"param": "big", "edate": "20200107"},
+                                          {"Data": [{}] * 101})
+
+        self.assertEqual([dict(k[1])["param"] for k in _aqs_client._response_cache], ["2"])
+
+    async def test_a_future_from_another_loop_is_not_reused(self):
+        other = asyncio.new_event_loop()
+        stale = other.create_future()
+        params = {"param": "88101", "bdate": "20230606", "edate": "20230608"}
+        loop = asyncio.get_running_loop()
+        key = (id(loop), _aqs_client.credential_digest(AQS_KEY), _aqs_client._cache_key("dailyData/bySite", params))
+        _aqs_client._in_flight[key] = stale
+        http = _RecordingHttp()
+
+        with unittest.mock.patch.object(_aqs_client.httpx, "AsyncClient", http):
+            answer = await _aqs_get("dailyData/bySite", dict(params))
+
+        other.close()
+        self.assertEqual(answer["Data"], [{"row": 1}])
+        self.assertEqual(len(http.calls), 1)
+
     async def test_different_params_are_fetched_separately(self):
         http = _RecordingHttp()
 

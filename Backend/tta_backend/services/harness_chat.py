@@ -78,6 +78,9 @@ from tta_backend.config.error_templates import (
 from tta_backend.config.workflow_stages import STAGE_WORKING
 from tta_backend.domain.charts.media import carries_media, wire_media_urls
 from tta_backend.domain.earthdata.retrieval import annotate_paused
+from tta_backend.documents.desk import ServiceDesk
+from tta_backend.documents.model import DocumentStore
+from tta_backend.documents.service import DocumentService
 from tta_backend.earthdata_mcp.connection import STATE_READY
 from tta_backend.earthdata_mcp.results import CATEGORY_CONTRACT, CATEGORY_PROVIDER_UNAVAILABLE, MCPToolError
 from tta_backend.harness.capabilities.registry import CapabilityRegistry, UnknownCapability
@@ -111,7 +114,7 @@ from tta_backend.harness.workflows.loader import WorkflowCatalogue
 from tta_backend.harness.workflows.runner import EnvFactory, connect_reason
 from tta_backend.infrastructure.settings import Settings
 from tta_backend.models.artifact import ArtifactReference
-from tta_backend.models.transcript import ConnectorName, TranscriptResult, TranscriptTurn
+from tta_backend.models.transcript import ConnectorName, TranscriptDocument, TranscriptResult, TranscriptTurn
 from tta_backend.repositories import transcript_repository
 from tta_backend.services import admission, cube_cache, frame_store, overlay_store
 from tta_backend.services.artifact_registry import build_artifact_reference
@@ -721,6 +724,8 @@ class HarnessChat:
         catalogue: WorkflowCatalogue | None = None,
         payload_root: str | None = None,
         reachable: Reachable = all_reachable,
+        documents: DocumentService | None = None,
+        document_store: DocumentStore | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._reachable = reachable
@@ -736,6 +741,31 @@ class HarnessChat:
         # Where derived handles' payloads are stored, which export reads.
         self.payload_root = payload_root
         self._connectors = StoppedConnectors(capabilities, catalogue)
+        self.documents = documents
+        # The store behind ``documents``, read by the document routes.
+        self.document_store = document_store
+
+    def document_desk(self, user_id: str) -> ServiceDesk | None:
+        """The desk for ``user_id``'s documents; None when the host keeps no documents."""
+        if self.documents is None or self.document_store is None:
+            return None
+        return ServiceDesk(user_id, self.documents, self.document_store)
+
+    async def written_documents(self, user_id: str, results: Sequence[Result]) -> list[TranscriptDocument]:
+        """The documents the results wrote, in order, each with its title; ones that cannot be found are left out."""
+        desk = self.document_desk(user_id)
+        if desk is None:
+            return []
+        found: list[TranscriptDocument] = []
+        for document_id in dict.fromkeys(i for result in results for i in result.documents):
+            try:
+                title = await desk.title(document_id)
+            except Exception:
+                logger.exception("document_title_failed", extra={"_document_id": document_id})
+                continue
+            if title is not None:
+                found.append(TranscriptDocument(id=document_id, title=title))
+        return found
 
     async def stream_chat_events(
         self, message: str, thread_id: str, user_id: str, request_id: str, answer: Any = None, resume: Any = None,
@@ -770,6 +800,7 @@ class HarnessChat:
             storage=self.stores,
             clock=self._clock,
             reachable=self._reachable,
+            documents=self.document_desk(user_id),
         )
         return context, self._ports(user_id, lambda payload: None)
 
@@ -789,6 +820,7 @@ class HarnessChat:
             storage=self.stores,
             clock=self._clock,
             reachable=self._reachable,
+            documents=self.document_desk(user_id),
         )
         ports = self._ports(user_id, lambda payload: put(("job_progress", payload)))
         seen = _Seen()
@@ -860,10 +892,10 @@ class HarnessChat:
                 return
 
             recorded = True
-            summaries = await asyncio.shield(self._close_turn(message, thread_id, user_id, turn, seen))
+            summaries, documents = await asyncio.shield(self._close_turn(message, thread_id, user_id, turn, seen))
             if turn.status == "failed":
                 yield sse("error", {"detail": render_error_answer(CATEGORY_CONTRACT, "request")})
-            yield sse("done", self._done_payload(thread_id, turn, seen, summaries))
+            yield sse("done", self._done_payload(thread_id, turn, seen, summaries, documents))
             self._log_request_complete(request_id, thread_id, started)
         except (asyncio.CancelledError, GeneratorExit):
             # Stopped, or the reader went away, mid-turn: the turn is cancelled and what it sent is kept as stopped.
@@ -879,16 +911,18 @@ class HarnessChat:
 
     async def _close_turn(
         self, message: str, thread_id: str, user_id: str, turn: Turn, seen: _Seen,
-    ) -> list[TranscriptResult]:
-        """The turn's result summaries, once its transcript row is written."""
+    ) -> tuple[list[TranscriptResult], list[TranscriptDocument]]:
+        """The turn's result summaries and the documents it wrote, once its transcript row is written."""
         sources = await data_sources(self.stores.handles, user_id, turn.results)
         summaries = await result_summaries(turn.results, self.stores.traces, user_id, self._connectors)
         summaries.extend(unavailable_summaries(turn.unavailable))
+        documents = await self.written_documents(user_id, turn.results)
         await self._record(
             message, thread_id, user_id, turn.text, seen, "error" if turn.status == "failed" else "done",
             sources=sources, label=answer_mode(turn.results), results=summaries, followups=turn.followups,
+            documents=documents,
         )
-        return summaries
+        return summaries, documents
 
     async def _stopped(
         self,
@@ -963,6 +997,7 @@ class HarnessChat:
 
     def _done_payload(
         self, thread_id: str, turn: Turn, seen: _Seen, summaries: Sequence[TranscriptResult],
+        documents: Sequence[TranscriptDocument] = (),
     ) -> dict[str, Any]:
         mode = answer_mode(turn.results)
         payload: dict[str, Any] = {
@@ -973,6 +1008,8 @@ class HarnessChat:
             "results": results_view(summaries),
             "label": None if mode is None else mode.label(),
         }
+        if documents:
+            payload["documents"] = [document.view() for document in documents]
         if turn.followups:
             payload["suggested_followups"] = list(turn.followups)
         if turn.variable_choice is not None:
@@ -995,6 +1032,7 @@ class HarnessChat:
         label: Mode | None = None,
         results: Sequence[TranscriptResult] = (),
         followups: Iterable[str] = (),
+        documents: Sequence[TranscriptDocument] = (),
     ) -> None:
         """Write the turn to the transcript; a failed write is logged, since the turn has already answered."""
         try:
@@ -1002,6 +1040,7 @@ class HarnessChat:
                 thread_id=thread_id, user_id=user_id, user_text=message, answer_text=answer,
                 charts=list(seen.charts), artifacts=[ArtifactReference.model_validate(a) for a in seen.artifacts],
                 sources=list(sources), label=label, results=list(results), suggested_followups=list(followups),
+                documents=list(documents),
                 status=status,
             ))
         except Exception:
@@ -1068,6 +1107,8 @@ async def transcript_history(thread_id: str, user_id: str, chart_service: ChartS
         assistant["label"] = None if turn.label is None else turn.label.label()
         assistant["results"] = [result.view() for result in turn.results]
         assistant["suggested_followups"] = list(turn.suggested_followups)
+        if turn.documents:
+            assistant["documents"] = [document.view() for document in turn.documents]
         messages.extend((user, assistant))
     return messages
 
@@ -1096,6 +1137,9 @@ async def build_harness_chat(
     a turn reads the tools of the connection current at each call.
     """
     from tta_backend.datasets.registry import load_registry
+    from tta_backend.documents.checks import StoreReferenceReader
+    from tta_backend.documents.store import PostgresDocumentStore
+    from tta_backend.documents.store import ensure_tables as ensure_document_tables
     from tta_backend.harness.capabilities.catalogue import build_registry
     from tta_backend.harness.knowledge import load_notes
     from tta_backend.harness.storage import ensure_tables, postgres_stores
@@ -1107,6 +1151,10 @@ async def build_harness_chat(
     from tta_backend.utils.plotting import RegionResolver
 
     await ensure_tables(pg_connection)
+    await ensure_document_tables(pg_connection)
+    document_store = PostgresDocumentStore(pg_connection)
+    stores = postgres_stores(pg_connection)
+    documents = DocumentService(document_store, StoreReferenceReader.from_stores(stores, chart_service, artifact_store))
     await transcript_repository.ensure_transcript_table()
     datasets = load_registry()
     capabilities = build_registry()
@@ -1140,10 +1188,11 @@ async def build_harness_chat(
         return ConnectorCredentials(user_id, edl, aqs, airnow)
 
     return HarnessChat(
-        supervisor=supervisor, stores=postgres_stores(pg_connection), ports=ports, credentials=credentials,
+        supervisor=supervisor, stores=stores, ports=ports, credentials=credentials,
         chart_service=chart_service, chat_turn_timeout_seconds=settings.chat_turn_timeout_seconds,
         long_request_seconds=settings.long_request_seconds, capabilities=capabilities, catalogue=catalogue,
         payload_root=root, reachable=connector_reachable(mcp_manager),
+        documents=documents, document_store=document_store,
     )
 
 

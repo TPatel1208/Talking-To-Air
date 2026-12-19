@@ -13,7 +13,10 @@ from tta_backend.harness.workflows.loader import load_packs
 PACKS = Path(__file__).resolve().parent.parent / "packs"
 CAPABILITIES = build_registry()
 CATALOGUE = load_packs(PACKS, CAPABILITIES, load_registry())
-TOOLS = ("run_workflow", "resume_run", "cancel_run", "explore", "resolve_area", "search_datasets", "check_availability")
+TOOLS = (
+    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "resolve_area", "search_datasets",
+    "check_availability",
+)
 MAX_RULES_CHARS = 4000
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -74,7 +77,7 @@ class SupervisorPromptTests(unittest.TestCase):
     def test_contains_the_index(self) -> None:
         self.assertIn(self.index, self.prompt)
 
-    def test_names_the_seven_tools(self) -> None:
+    def test_names_every_tool(self) -> None:
         for tool in TOOLS:
             self.assertIn(tool, self.prompt)
 
@@ -82,6 +85,14 @@ class SupervisorPromptTests(unittest.TestCase):
         lowered = self.prompt.lower()
         for term in ("dispatch", "intent", "satellite agent", "ground agent"):
             self.assertNotIn(term, lowered)
+
+    def test_a_document_with_no_results_is_written_after_its_runs_finish(self) -> None:
+        self.assertIn("if none cover the request, run the workflows it needs first", self.prompt)
+        self.assertIn("then call it with the original request once they finish", self.prompt)
+        self.assertIn("the later turn that finishes a waiting run", self.prompt)
+
+    def test_a_written_report_is_announced_not_restated(self) -> None:
+        self.assertIn("Once a report is written, say it is ready to download; do not restate its contents.", self.prompt)
 
     def test_rules_stay_short(self) -> None:
         self.assertLess(len(self.prompt) - len(self.index), MAX_RULES_CHARS)

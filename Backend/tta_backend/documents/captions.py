@@ -1,0 +1,171 @@
+"""The lineage part of a figure or table caption: what was measured, where, when, and from what source.
+
+Built only from what a chart or table recorded (its sources' quantity,
+product and period, and the monitors or features it holds) and the area its
+handles name, as "PM2.5 daily mean at 10 monitors, New Jersey, July 15–17,
+2026. Source: EPA AQS (preliminary)." Anything not recorded is left out,
+never guessed.
+"""
+from __future__ import annotations
+
+import datetime
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
+
+from tta_backend.datasets.registry import load_registry
+from tta_backend.documents.artifacts import is_map_table
+
+# Products whose readings are preliminary by nature.
+PRELIMINARY_PRODUCTS = frozenset({"AirNow"})
+# Products whose series lines and map points are monitors.
+MONITOR_PRODUCTS = frozenset({"AirNow", "EPA AQS"})
+# A caption names at most this many quantities before leaving them out.
+_MAX_QUANTITIES = 2
+
+
+def recorded_sources(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The sources a chart (``provenance.sources``) or a table (``metadata.sources``) recorded."""
+    for holder in (payload.get("provenance"), payload.get("metadata")):
+        if isinstance(holder, Mapping) and isinstance(holder.get("sources"), list):
+            return [s for s in holder["sources"] if isinstance(s, Mapping)]
+    return []
+
+
+def source_handles(payload: Mapping[str, Any]) -> list[str]:
+    """The handles a chart or table was drawn from."""
+    found: list[str] = [str(s["handle"]) for s in recorded_sources(payload) if isinstance(s.get("handle"), str)]
+    for holder in (payload.get("provenance"), payload.get("metadata")):
+        if isinstance(holder, Mapping) and isinstance(holder.get("source_handles"), list):
+            found.extend(str(h) for h in holder["source_handles"] if isinstance(h, str))
+    return list(dict.fromkeys(found))
+
+
+def _date(value: Any) -> datetime.date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
+def date_span(periods: Iterable[Mapping[str, Any]]) -> str | None:
+    """The days the periods cover together, as "July 15, 2026", "July 15–17, 2026",
+    "June 30 – July 2, 2026" or "December 30, 2025 – January 2, 2026"."""
+    starts: list[datetime.date] = []
+    ends: list[datetime.date] = []
+    for period in periods:
+        start, end = _date(period.get("start")), _date(period.get("end"))
+        if start is None or end is None:
+            continue
+        starts.append(start)
+        ends.append(end)
+    if not starts:
+        return None
+    first, last = min(starts), max(ends)
+    if last < first:
+        first, last = last, first
+    if first == last:
+        return f"{first:%B} {first.day}, {first.year}"
+    if first.year != last.year:
+        return f"{first:%B} {first.day}, {first.year} – {last:%B} {last.day}, {last.year}"
+    if first.month != last.month:
+        return f"{first:%B} {first.day} – {last:%B} {last.day}, {last.year}"
+    return f"{first:%B} {first.day}–{last.day}, {last.year}"
+
+
+def panel_dates(payloads: Sequence[Mapping[str, Any]]) -> list[str] | None:
+    """Each payload's days, as date_span gives them and without the year when every one ends in the same
+    year; None when a payload records no days or two payloads cover the same days."""
+    spans = [date_span(s["period"] for s in recorded_sources(p) if isinstance(s.get("period"), Mapping)) for p in payloads]
+    if any(span is None for span in spans) or len(set(spans)) != len(spans):
+        return None
+    found = [span for span in spans if span is not None]
+    years = {span[-4:] for span in found}
+    if len(years) == 1 and all(span.count(", ") == 1 for span in found):
+        return [span[:-6] for span in found]
+    return found
+
+
+def product_name(product: str) -> str:
+    """A product as a caption credits it: a satellite collection by its provider and instrument when the registry has them."""
+    config = load_registry().get(product)
+    if config is None:
+        return product
+    named = " ".join(part for part in (config.provider, config.instrument) if part)
+    label = config.short_name or product
+    return f"{named} {label}".strip() if named and named not in label else label
+
+
+# Names a recorded quantity may spell in lower case, as a caption prints them.
+_NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm25": "PM2.5", "pm10": "PM10", "aod": "AOD"}
+
+
+def quantity_text(quantity: str) -> str:
+    """A recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
+    comma left out, a leading "the" after the pollutant dropped, and chemical names in capitals."""
+    text = re.split(r"[(,]", quantity, maxsplit=1)[0].replace("_", " ")
+    words = [_NAMES.get(word.lower(), word) for word in text.split()]
+    if len(words) > 2 and words[1].lower() == "the":
+        del words[1]
+    return " ".join(words)
+
+
+def _monitors(payloads: Sequence[Mapping[str, Any]], products: set[str]) -> int | None:
+    """How many monitors the payloads show, when they show monitors at all."""
+    if not products or not products <= MONITOR_PRODUCTS:
+        return None
+    sites: set[str] = set()
+    for payload in payloads:
+        if is_map_table(payload.get("metadata")):
+            sites.update(str(row.get("site_id")) for row in payload.get("rows") or [] if isinstance(row, Mapping))
+        elif payload.get("type") == "timeseries" and isinstance(payload.get("series"), list):
+            sites.update(str(line.get("label") or i) for i, line in enumerate(payload["series"]) if isinstance(line, Mapping))
+        else:
+            return None
+    return len(sites) or None
+
+
+def _features(payloads: Sequence[Mapping[str, Any]]) -> int | None:
+    if not payloads or any(p.get("type") != "polygon_map" for p in payloads):
+        return None
+    counts = [p.get("feature_count") for p in payloads]
+    return sum(c for c in counts if isinstance(c, int)) if all(isinstance(c, int) for c in counts) else None
+
+
+def lineage(
+    payloads: Sequence[Mapping[str, Any]], *, area: str | None = None, preliminary: bool = False,
+) -> str:
+    """The caption's lineage sentences for one figure (its panels together) or one table; empty when nothing was recorded.
+
+    ``area`` is the name the source handles give their area; ``preliminary``
+    says a run behind the payloads disclosed preliminary data.
+    """
+    sources = [s for payload in payloads for s in recorded_sources(payload)]
+    quantities = list(dict.fromkeys(
+        quantity_text(str(s["quantity"])) for s in sources if isinstance(s.get("quantity"), str) and s["quantity"]
+    ))
+    products = list(dict.fromkeys(str(s["product"]) for s in sources if isinstance(s.get("product"), str) and s["product"]))
+    periods = [s["period"] for s in sources if isinstance(s.get("period"), Mapping)]
+
+    what = " and ".join(quantities) if 0 < len(quantities) <= _MAX_QUANTITIES else ""
+    monitors = _monitors(payloads, set(products))
+    features = _features(payloads)
+    if monitors is not None:
+        what = f"{what} at {monitors} monitor{'s' if monitors != 1 else ''}".strip()
+    elif features is not None:
+        what = f"{what}, {features} polygon{'s' if features != 1 else ''}".strip(", ")
+    parts = [p for p in (what, area, date_span(periods)) if p]
+    sentences: list[str] = []
+    if parts:
+        first = ", ".join(parts)
+        sentences.append(first[0].upper() + first[1:] + ".")
+    if products:
+        marked = preliminary or any(p in PRELIMINARY_PRODUCTS for p in products)
+        credit = "; ".join(product_name(p) for p in products)
+        sentences.append(f"Source: {credit}{' (preliminary)' if marked else ''}.")
+    return " ".join(sentences)
+
+
+__all__ = ["date_span", "lineage", "product_name", "quantity_text", "recorded_sources", "source_handles"]

@@ -4,6 +4,8 @@ The model writes prose only. Code writes the rest, in fixed wording:
 
 - ``result_view``: the compact JSON a tool returns for a result, never its
   charts or data;
+- a question carrying a document's outline is shown with the outline's
+  title and numbered sections before the question line;
 - ``sources_line``: the line that opens an answer, naming the products
   behind the turn's result handles, EPA AQS last;
 - ``assemble``: the prose with any sources line the model wrote removed,
@@ -36,6 +38,11 @@ NOTES_HEADING = "Notes:"
 GAPS_HEADING = "Gaps:"
 NOT_DONE_HEADING = "Not finished:"
 QUESTION_LINE = "Question: {prompt}"
+OUTLINE_LINE = "Outline: {title}"
+SECTION_LINE = "{number}. {title} ({drawn})"
+NO_RESULTS = "no results"
+ONE_RESULT = "1 result"
+RESULTS = "{count} results"
 UNAVAILABLE = "{source} is unavailable right now, so nothing was started; try again in a few minutes."
 OPTIONS_LINE = "Options: {options}"
 ITEMS_LINE = "Items: {items}"
@@ -83,13 +90,15 @@ def view_of(result: Result) -> dict[str, Any]:
         view["interpretation"] = result.interpretation
     if result.followups:
         view["followups"] = list(result.followups)
+    if result.documents:
+        view["documents"] = list(result.documents)
     return view
 
 
 def result_view(result: Result) -> str:
     """What the supervisor's model sees of a result: status, mode label,
     findings, handles, chart references, the fixed reason or question,
-    interpretation and follow-ups. Disclosures and gaps are left out, since
+    interpretation, follow-ups and the ids of documents it wrote. Disclosures and gaps are left out, since
     code appends them to the answer."""
     return dumps(view_of(result))
 
@@ -191,8 +200,25 @@ def _option(value: Any) -> str:
     return text if len(text) <= _OPTION_CHARS else text[: _OPTION_CHARS - 1] + "…"
 
 
+def _drawn(count: int) -> str:
+    return NO_RESULTS if count == 0 else ONE_RESULT if count == 1 else RESULTS.format(count=count)
+
+
+def _outline_lines(outline: Any) -> list[str]:
+    """A document's outline: its title, then each section numbered with how many results it draws on."""
+    if not isinstance(outline, dict):
+        return []
+    lines = [OUTLINE_LINE.format(title=_line(str(outline.get("title") or "")))]
+    sections = [s for s in outline.get("sections") or () if isinstance(s, dict)]
+    for number, section in enumerate(sections, 1):
+        runs = section.get("run_ids")
+        count = len(runs) if isinstance(runs, list | tuple) else 0
+        lines.append(SECTION_LINE.format(number=number, title=_line(str(section.get("title") or "")), drawn=_drawn(count)))
+    return lines
+
+
 def _question_lines(question: dict[str, Any]) -> list[str]:
-    lines: list[str] = []
+    lines: list[str] = _outline_lines(question.get("outline"))
     prompt = question.get("prompt")
     if isinstance(prompt, str) and prompt.strip():
         lines.append(QUESTION_LINE.format(prompt=_line(prompt)))

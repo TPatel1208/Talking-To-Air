@@ -899,6 +899,7 @@ class PipelineVersionEnforcementTests(unittest.TestCase):
             sorted(fn.__name__ for fn in _PIPELINE_SOURCE_FUNCTIONS),
             [
                 "_apply_declared_dimension_names",
+                "_aura_name_date",
                 "_narrow_packed_dtypes",
                 "_open_netcdf",
                 "_open_netcdf_bundle",

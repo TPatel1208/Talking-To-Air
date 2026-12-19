@@ -14,6 +14,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import threading
 from typing import Any
 from urllib.parse import urlparse
@@ -625,7 +626,7 @@ def _open_bundle_members_concurrently(extract_dir: str, names: list[str], chunks
         member_path = os.path.join(extract_dir, *name.split("/"))
         with _hdf5_open_lock:
             ds = _open_netcdf(member_path, chunks=chunks)
-        return _synthesize_member_time_coord(ds)
+        return _synthesize_member_time_coord(ds, name=name)
 
     workers = min(get_settings().granule_concurrency, len(names))
     return _run_bounded_failfast(names, _open_one, workers)
@@ -1075,7 +1076,7 @@ def _order_bundle_time(ds: Any, path: str) -> Any:
     return ds.sortby("time")
 
 
-def _synthesize_member_time_coord(ds: Any) -> Any:
+def _synthesize_member_time_coord(ds: Any, *, name: str | None = None) -> Any:
     """Give a bundle member a real, indexed ``time`` coordinate before concat.
 
     Two shapes of attr-dated L3 product need this — in both, the granule's
@@ -1088,6 +1089,9 @@ def _synthesize_member_time_coord(ds: Any) -> Any:
     - no time-like dimension at all (e.g. HAQ TROPOMI monthly L3: 2-D
       lat/lon only), which gets a size-1 indexed ``time`` via expand_dims.
 
+    A member without those attrs (e.g. OMI OMNO2d, whose HDF-EOS groups carry
+    none) is dated from its file ``name`` when that carries an Aura date.
+
     Left alone, ``xr.concat(dim="time")`` fabricates a brand-new *unindexed*
     stacking dimension in both cases, and every downstream time selection
     dies inside xarray with "no associated coordinate or index" (live
@@ -1099,7 +1103,7 @@ def _synthesize_member_time_coord(ds: Any) -> Any:
 
     if "time" in ds.dims:
         return ds
-    date = ds.attrs.get("RangeBeginningDate")
+    date = ds.attrs.get("RangeBeginningDate") or _aura_name_date(name)
     if not date:
         return ds
     time_str = f"{date}T{ds.attrs.get('RangeBeginningTime', '00:00:00').rstrip('Z')}"
@@ -1122,6 +1126,17 @@ def _synthesize_member_time_coord(ds: Any) -> Any:
             ds = ds.assign_coords({"time": [timestamp]})
         return ds
     return ds.expand_dims(time=[timestamp])
+
+
+# Aura L3 file names carry the data's date as YYYYmMMDD, as in OMI-Aura_L3-OMNO2d_2023m0606_v003-2023m0706t130626;
+# the first is the data's date, a later one the file's production time.
+_AURA_NAME_DATE = re.compile(r"(?<!\d)(\d{4})m(\d{2})(\d{2})(?!\d)")
+
+
+def _aura_name_date(name: str | None) -> str | None:
+    """The data date, YYYY-MM-DD, an Aura L3 file name carries, or None."""
+    found = _AURA_NAME_DATE.search(os.path.basename(name)) if name else None
+    return f"{found.group(1)}-{found.group(2)}-{found.group(3)}" if found else None
 
 
 def _has_real_time_coord(ds: Any) -> bool:
@@ -1322,7 +1337,7 @@ def _promote_lat_lon_coords(ds: Any) -> Any:
 # test_cube_cache.py fails if those functions change and this doesn't.
 #
 # Changes that only affect how a read is chunked don't need a bump.
-OPEN_PIPELINE_VERSION = "4"
+OPEN_PIPELINE_VERSION = "5"
 
 _PIPELINE_SOURCE_FUNCTIONS = (
     _open_netcdf,
@@ -1333,6 +1348,7 @@ _PIPELINE_SOURCE_FUNCTIONS = (
     _apply_declared_dimension_names,
     _promote_lat_lon_coords,
     _synthesize_member_time_coord,
+    _aura_name_date,
     _order_bundle_time,
     _strip_concat_unsafe_coord_attrs,
 )
@@ -1346,4 +1362,4 @@ _PIPELINE_SOURCE_FUNCTIONS = (
 #
 # Cache wiring lives outside these functions (in _open_by_media_type) so
 # plumbing changes don't move this hash.
-OPEN_PIPELINE_SOURCE_FINGERPRINT = "5403d94e3685946d2085933b10ed460727f9baa6b8fd45cf1abb60e0798c6eaf"
+OPEN_PIPELINE_SOURCE_FINGERPRINT = "591a6b827c4082e599c32eee470d23d8f92e280924d4dd9e2af197a3fe00d0c4"

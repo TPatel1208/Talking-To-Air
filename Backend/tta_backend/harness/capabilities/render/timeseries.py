@@ -17,7 +17,7 @@ from pydantic import Field, JsonValue
 from tta_backend.domain.charts.timeseries import MAX_AXES, Line, axis_units, line_points, multi_series_payload
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
-from tta_backend.harness.capabilities.common import region_name
+from tta_backend.harness.capabilities.common import region_name, region_title
 from tta_backend.harness.capabilities.render.common import chart_summary, refuse, sources, store_and_emit
 from tta_backend.harness.capabilities.render.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
@@ -80,7 +80,8 @@ async def _render_timeseries(call: Call[TimeseriesParams]) -> CapabilityResult:
         return CapabilityResult(status="insufficient_evidence", reason=NO_VALUES, values={"situation": "too_little_valid"})
 
     variable = _variable(records)
-    title = p.title or (f"{variable} over {region_name(records[0])}" if variable else f"Time series over {region_name(records[0])}")
+    place = region_title(records[0])
+    title = p.title or (f"{variable} over {place}" if variable else f"Time series over {place}")
     payload = multi_series_payload(lines, title=title, variable=variable, stat="value")
     handles = list(call.input_ids())
     payload["provenance"] = {

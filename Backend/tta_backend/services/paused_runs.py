@@ -14,6 +14,7 @@ from tta_backend.harness.jobs import JobState
 from tta_backend.harness.results import Result
 from tta_backend.harness.run_context import EarthdataSession, RunContext
 from tta_backend.harness.trace import Run, RunClosed, RunNotFound
+from tta_backend.harness.workflows.answers import answerable
 from tta_backend.harness.workflows.runner import EnvFactory, RunNotResumable, paused_since
 from tta_backend.services.harness_chat import HarnessChat, question_payload
 from tta_backend.utils.streaming import user_id_context
@@ -62,7 +63,9 @@ def run_row(run: Run, saved: Result | None, state: JobState | None) -> dict[str,
         "reason": current.reason if current is not None else None,
     }
     if run.status == "needs_input":
-        row["question"] = question_payload(current.question) if current is not None and workflow else None
+        # A workflow's question, or any other run's that takes an answer, such as a document outline.
+        takes_answer = current is not None and (workflow or answerable(current.question, run.id))
+        row["question"] = question_payload(current.question) if current is not None and takes_answer else None
     else:
         # An exploration cannot be continued.
         row["ready"] = workflow and state == "ready"

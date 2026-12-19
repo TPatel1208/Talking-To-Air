@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from tta_backend.harness.results import Mode
 from tta_backend.models.artifact import ArtifactReference
-from tta_backend.models.transcript import TranscriptResult, TranscriptTurn
+from tta_backend.models.transcript import TranscriptDocument, TranscriptResult, TranscriptTurn
 from tta_backend.repositories import transcript_repository as repo
 from tests.postgres_helpers import PostgresTestCase, isolated_schema
 
@@ -60,6 +60,27 @@ class TranscriptRepositoryPostgresTests(PostgresTestCase):
         self.assertEqual(fetched.suggested_followups, ["And in July?"])
         await repo.append_turn(_turn(text="plain"))
         self.assertEqual((await repo.list_turns("t1", "u1"))[1].results, [])
+
+    async def test_documents_round_trip(self):
+        documents = [TranscriptDocument(id="doc_" + "a" * 32, title="Ozone report")]
+        stored = await repo.append_turn(_turn(documents=documents))
+        [fetched] = await repo.list_turns("t1", "u1")
+        self.assertEqual(fetched, stored)
+        self.assertEqual(fetched.documents, documents)
+        await repo.append_turn(_turn(text="plain"))
+        self.assertEqual((await repo.list_turns("t1", "u1"))[1].documents, [])
+
+    async def test_a_table_made_before_documents_were_kept_gains_them_empty(self):
+        async with repo.pg_connection() as conn:
+            await conn.execute("ALTER TABLE conversation_turns DROP COLUMN documents")
+            await conn.execute(
+                "INSERT INTO conversation_turns (user_id, thread_id, turn_index, user_text, answer_text, status) "
+                "VALUES ('u1', 't1', 0, 'old', 'answer', 'done')"
+            )
+            await conn.commit()
+        await repo.ensure_transcript_table()
+        [old] = await repo.list_turns("t1", "u1")
+        self.assertEqual(old.documents, [])
 
     async def test_a_table_made_before_results_were_kept_gains_them_empty(self):
         async with repo.pg_connection() as conn:

@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
@@ -28,12 +29,17 @@ Fetch = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 # Response cache keyed by (endpoint, sorted params), credentials excluded.
 # Values are (expires_at, payload).
 _response_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+# Requests being fetched now, by event loop, credential and request, so a caller asking for one already
+# on its way waits for it instead of spending another of the credential's few requests a minute.
+_in_flight: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] = {}
 
 # Settled measurements never change; unsettled ones lapse so data EPA
 # publishes later is fetched.
 _SETTLED_TTL_SECONDS = 7 * 24 * 60 * 60
 _UNSETTLED_TTL_SECONDS = 15 * 60
 _MAX_CACHE_ENTRIES = 256
+# A whole state's rows make one entry far larger than one monitor's, so the rows kept are capped too.
+_MAX_CACHED_ROWS = 200_000
 
 # EPA AQS allows 10 requests per minute per credential; nine leaves a margin.
 _AQS_MAX_REQUESTS_PER_WINDOW = 9
@@ -206,20 +212,31 @@ def cached_response(endpoint: str, params: dict[str, Any]) -> dict[str, Any] | N
     return None
 
 
+def _rows(data: dict[str, Any]) -> int:
+    found = data.get("Data", data.get("Body", []))
+    return len(found) if isinstance(found, list) else 0
+
+
 def remember_response(endpoint: str, params: dict[str, Any], data: dict[str, Any]) -> None:
-    """Cache a response, dropping expired entries and then the oldest when full."""
+    """Cache a response, dropping expired entries and then the oldest when it holds too many entries or
+    rows. A response larger than the row cap is not kept."""
+    rows = _rows(data)
+    if rows > _MAX_CACHED_ROWS:
+        return
     now = _now()
-    if len(_response_cache) >= _MAX_CACHE_ENTRIES:
+    held = sum(_rows(cached) for _, cached in _response_cache.values())
+    if len(_response_cache) >= _MAX_CACHE_ENTRIES or held + rows > _MAX_CACHED_ROWS:
         for key in [k for k, (expires_at, _) in _response_cache.items() if expires_at <= now]:
-            del _response_cache[key]
-        while len(_response_cache) >= _MAX_CACHE_ENTRIES:
-            del _response_cache[next(iter(_response_cache))]
+            held -= _rows(_response_cache.pop(key)[1])
+        while _response_cache and (len(_response_cache) >= _MAX_CACHE_ENTRIES or held + rows > _MAX_CACHED_ROWS):
+            held -= _rows(_response_cache.pop(next(iter(_response_cache)))[1])
     _response_cache[_cache_key(endpoint, params)] = (now + _cache_ttl_seconds(params), data)
 
 
 def reset_request_state() -> None:
     """Drop cached responses and rate-limit history."""
     _response_cache.clear()
+    _in_flight.clear()
     with _rate_limiter_registry_lock:
         _rate_limiters.clear()
 
@@ -323,10 +340,7 @@ def fetcher(credential: AqsCredential, *, transport: httpx.AsyncBaseTransport | 
     """A cached, paced fetch on ``credential`` alone. A transport failure or an
     unreadable answer raises AqsUnavailable."""
 
-    async def fetch(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
-        cached = cached_response(endpoint, params)
-        if cached is not None:
-            return cached
+    async def fetch_once(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
         try:
             data = await request(endpoint, params, credential, transport=transport)
         except (httpx.HTTPError, ValueError) as exc:
@@ -334,4 +348,30 @@ def fetcher(credential: AqsCredential, *, transport: httpx.AsyncBaseTransport | 
         remember_response(endpoint, params, data)
         return data
 
+    async def fetch(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+        cached = cached_response(endpoint, params)
+        if cached is not None:
+            return cached
+        loop = asyncio.get_running_loop()
+        key = (id(loop), credential_digest(credential.key), _cache_key(endpoint, params))
+        pending = _in_flight.get(key)
+        # A future left by a loop that closed mid-fetch, whose id this loop now reuses, is never awaited.
+        if pending is not None and (pending.done() or pending.get_loop() is not loop):
+            pending = None
+        if pending is None:
+            pending = asyncio.ensure_future(fetch_once(endpoint, params))
+            _in_flight[key] = pending
+            pending.add_done_callback(partial(_landed, key))
+        # Shielded, so one caller giving up does not cancel the request the others wait on.
+        return await asyncio.shield(pending)
+
     return fetch
+
+
+def _landed(key: tuple[Any, ...], done: asyncio.Future[dict[str, Any]]) -> None:
+    """Forget a request once it has its answer, and mark a failure seen so one nobody waited on is not
+    reported as never retrieved."""
+    if _in_flight.get(key) is done:
+        del _in_flight[key]
+    if not done.cancelled():
+        done.exception()

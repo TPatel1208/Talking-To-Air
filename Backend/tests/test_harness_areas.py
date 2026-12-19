@@ -1,10 +1,12 @@
 """sources.areas.resolve: a place in the user's words becomes an area handle, or a question."""
+import dataclasses
 import datetime
 import tempfile
 import unittest
 from typing import Annotated, Any
 
 from tta_backend.harness.capabilities import Call, Capability, CapabilityRegistry, CapabilityResult, InputEvicted, Params, handle_param, invoke
+from tta_backend.harness.capabilities.common import region_name, region_title
 from tta_backend.harness.capabilities.sources import areas
 from tta_backend.harness.handles import Descriptor
 from tta_backend.harness.run_context import PLACE_REFUSAL_CODES, MAX_FACT_CHARS, PlaceRefused
@@ -144,6 +146,27 @@ class AreasTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(geometry["type"], "Polygon")
         self.assertEqual(self.places.asked, ["New  Jersey"])
         self.assertEqual(result.method, "The area 'New  Jersey' was resolved to New Jersey.")
+
+    async def test_a_short_label_is_recorded_and_titles_use_it_while_the_name_stays_whole(self):
+        self.places.regions["nj state"] = dataclasses.replace(NJ, name="New Jersey (U.S. state)", label="New Jersey")
+
+        result = await invoke(self.env, areas.resolve, {"place": "NJ state"})
+
+        record = await self.env.resolver.get("user-a", result.handle, "polygons")
+        self.assertEqual((record.descriptor.region["name"], record.descriptor.region["label"]),
+                         ("New Jersey (U.S. state)", "New Jersey"))
+        self.assertEqual((region_title(record), region_name(record)), ("New Jersey", "New Jersey (U.S. state)"))
+        facts = areas.area_facts(record)
+        self.assertEqual((facts.name, facts.label, facts.region()["label"]), ("New Jersey (U.S. state)", "New Jersey", "New Jersey"))
+        self.assertEqual(areas.monitors_region(["34-001-0006"], record)["label"], "New Jersey")
+
+    async def test_an_area_without_a_label_records_none_and_titles_use_its_name(self):
+        result = await invoke(self.env, areas.resolve, {"place": "New Jersey"})
+
+        record = await self.env.resolver.get("user-a", result.handle, "polygons")
+        self.assertNotIn("label", record.descriptor.region)
+        self.assertNotIn("label", areas.area_facts(record).region())
+        self.assertEqual((region_title(record), region_name(record)), ("New Jersey", "New Jersey"))
 
     async def test_a_resolution_to_a_differently_named_place_is_disclosed(self):
         result = await invoke(self.env, areas.resolve, {"place": "Paris"})

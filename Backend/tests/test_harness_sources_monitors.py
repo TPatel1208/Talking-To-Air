@@ -1,4 +1,5 @@
 """The ground monitor capabilities on the framework fakes, against a fake EPA AQS."""
+import asyncio
 import dataclasses
 import datetime
 import json
@@ -13,7 +14,7 @@ import httpx
 from tta_backend.domain.monitors import aqs as aqs_client
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, Pollutant
 from tta_backend.harness.capabilities import CapabilityRegistry, invoke
-from tta_backend.harness.capabilities.sources import monitors
+from tta_backend.harness.capabilities.sources import monitor_choice, monitors
 from tta_backend.harness.handles import Descriptor, HandleRecord
 from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.storage import Stores, memory_stores
@@ -41,6 +42,37 @@ def polygon(corners: list[tuple[float, float]]) -> dict[str, Any]:
 
 # Inside the default area's box: holds SITE_A, leaves out SITE_B.
 TRIANGLE = polygon([(-118.3, 34.0), (-118.1, 34.0), (-118.3, 34.2)])
+
+
+def site(state: str, county: str, number: str, lat: float, lon: float) -> dict[str, Any]:
+    return {"state_code": state, "county_code": county, "site_number": number, "latitude": lat, "longitude": lon,
+            "local_site_name": f"{state}-{county}-{number}"}
+
+
+# A New Jersey-like area whose bounding box centre, near Trenton, is closer to the Philadelphia
+# monitors west of its boundary than to the North Jersey monitors inside it.
+JERSEY = polygon([(-75.5, 38.9), (-74.0, 38.9), (-73.9, 41.4), (-74.8, 41.4), (-74.8, 40.2)])
+JERSEY_BOUNDS = (-75.5, 38.9, -73.9, 41.4)
+TRENTON = site("34", "021", "0005", 40.22, -74.76)
+RUTGERS = site("34", "023", "0011", 40.46, -74.43)
+PINELANDS = site("34", "029", "1001", 39.90, -74.60)
+CAPE = site("34", "009", "0003", 39.10, -74.90)
+NEWARK = site("34", "013", "0003", 40.72, -74.17)
+JERSEY_CITY = site("34", "017", "1002", 40.73, -74.07)
+ELIZABETH = site("34", "039", "0004", 40.66, -74.20)
+HIGHLANDS = site("34", "027", "3001", 41.10, -74.50)
+INSIDE_JERSEY = [TRENTON, RUTGERS, PINELANDS, CAPE, NEWARK, JERSEY_CITY, ELIZABETH, HIGHLANDS]
+NORTHEAST_PHILADELPHIA = site("42", "101", "0024", 40.08, -75.01)
+PHILADELPHIA = site("42", "101", "0004", 39.96, -75.15)
+BRISTOL = site("42", "017", "0012", 40.11, -74.88)
+BUCKS = site("42", "017", "0013", 40.25, -74.95)
+NORRISTOWN = site("42", "091", "0013", 40.12, -75.35)
+CHESTER = site("42", "045", "0002", 39.84, -75.40)
+OUTSIDE_JERSEY = [NORTHEAST_PHILADELPHIA, PHILADELPHIA, BRISTOL, BUCKS, NORRISTOWN, CHESTER]
+
+
+def ids(*sites: dict[str, Any]) -> list[str]:
+    return [f"{s['state_code']}-{s['county_code']}-{s['site_number']}" for s in sites]
 
 
 def monitor_row(site: dict[str, Any], poc: int = 1) -> dict[str, Any]:
@@ -92,6 +124,8 @@ class FakeAqs:
     @staticmethod
     def _matches(row: dict[str, Any], how: str, q: httpx.QueryParams) -> bool:
         if how == "bySite" and (row["state_code"], row["county_code"], row["site_number"]) != (q["state"], q["county"], q["site"]):
+            return False
+        if how == "byState" and row["state_code"] != q["state"]:
             return False
         if how == "byBox" and not (float(q["minlat"]) <= row["latitude"] <= float(q["maxlat"])
                                    and float(q["minlon"]) <= row["longitude"] <= float(q["maxlon"])):
@@ -228,6 +262,48 @@ class FindTests(_MonitorCase):
                          {"06-037-1103": True, "06-037-2005": False, "06-071-0001": False})
         self.assertEqual(result.summary["inside"], 1)
 
+    async def jersey(self) -> HandleRecord:
+        self.aqs.rows["monitors"] = [monitor_row(s) for s in [*OUTSIDE_JERSEY, *INSIDE_JERSEY]]
+        return await self.area(bounds=JERSEY_BOUNDS, geometry=JERSEY)
+
+    async def test_monitors_inside_a_large_area_come_before_closer_ones_across_its_border(self):
+        area = await self.jersey()
+
+        result = await invoke(self.env, monitors.find, {"pollutant": "pm25", "area": area.id,
+                                                        "start": "2024-06-01", "end": "2024-06-30"})
+
+        frame = await self.env.resolver.open("user-a", result.handle, "points")
+        self.assertEqual(list(frame["inside_area"]), [True] * 8 + [False] * 2)
+        self.assertEqual(sorted(frame["id"][:8]), sorted(ids(*INSIDE_JERSEY)))
+        # The two filling the list are the ones nearest the boundary.
+        self.assertEqual(list(frame["id"][8:]), ids(BRISTOL, NORTHEAST_PHILADELPHIA))
+        self.assertEqual((result.summary["inside"], result.summary["inside_found"]), (8, 8))
+        self.assertIn("2 of the 10 monitors lie outside the area's boundary; they are listed as nearby monitors "
+                      "with inside_area false.", result.disclosures)
+        self.assertFalse(any("chosen to spread" in d for d in result.disclosures))
+
+    async def test_more_monitors_inside_an_area_than_the_limit_are_spread_across_it(self):
+        area = await self.jersey()
+
+        result = await invoke(self.env, monitors.find, {"pollutant": "pm25", "area": area.id, "limit": 5,
+                                                        "start": "2024-06-01", "end": "2024-06-30"})
+
+        frame = await self.env.resolver.open("user-a", result.handle, "points")
+        self.assertTrue(frame["inside_area"].all())
+        # Picked from the monitor nearest the centre, then the farthest each time; listed nearest the centre first.
+        self.assertEqual(list(frame["id"]), ids(PINELANDS, RUTGERS, JERSEY_CITY, CAPE, HIGHLANDS))
+        self.assertEqual(list(frame["distance_km"]), sorted(frame["distance_km"]))
+        self.assertEqual((result.summary["inside"], result.summary["inside_found"]), (5, 8))
+        self.assertIn("8 monitors lie inside the area; the 5 listed were chosen to spread across it, starting from "
+                      "the one nearest its centre.", result.disclosures)
+        self.assertFalse(any("outside the area's boundary" in d for d in result.disclosures))
+
+    def test_co_located_sites_are_each_picked_once(self):
+        same = [(sid, {"latitude": 40.0, "longitude": -74.0}) for sid in ("a", "b", "c")]
+
+        coords = lambda site: (site[1]["latitude"], site[1]["longitude"])  # noqa: E731
+        self.assertEqual(monitor_choice.spread(same, 2, coords), same[:2])
+
     async def test_no_monitors_is_insufficient_evidence_with_fixed_wording(self):
         self.aqs.rows["monitors"] = []
 
@@ -282,6 +358,39 @@ class ReadingsTests(_MonitorCase):
         record = await self.stores.handles.get("user-a", result.handle)
         # Made from literal monitor ids alone, so it has no parents.
         self.assertEqual((record.parents, record.operation), ((), "sources.monitors.readings"))
+
+    async def test_readings_from_monitors_found_in_an_area_name_the_area(self):
+        area = await self.area()
+        found = await invoke(self.env, monitors.find, {"pollutant": "o3", "area": area.id, "limit": 2,
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+
+        result = await invoke(self.env, monitors.readings, {"pollutant": "o3", "points": found.handle,
+                                                            "start": "2024-06-01", "end": "2024-06-02"})
+
+        region = (await self.stores.handles.get("user-a", result.handle)).descriptor.region
+        self.assertEqual((region["name"], region["area"]), ("Los Angeles", area.id))
+        self.assertEqual(len(region["monitors"]), 2)
+        self.assertNotIn("bounds", region)
+
+    async def test_readings_from_monitors_found_near_a_point_name_no_area(self):
+        found = await invoke(self.env, monitors.find, {"pollutant": "o3", "lat": 34.07, "lon": -118.22, "limit": 2,
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+
+        result = await invoke(self.env, monitors.readings, {"pollutant": "o3", "points": found.handle,
+                                                            "start": "2024-06-01", "end": "2024-06-02"})
+
+        descriptor = (await self.stores.handles.get("user-a", result.handle)).descriptor
+        self.assertEqual(descriptor.region, {"monitors": ["06-037-1103", "06-037-2005"]})
+        self.assertIn(" at 2 monitors, ", descriptor.summary)
+
+    async def test_one_monitor_and_one_day_are_counted_in_the_singular(self):
+        self.aqs.rows["dailyData"] = [daily_row(SITE_A, "2024-06-01", 0.075), daily_row(SITE_A, "2024-06-02", 0.065)]
+
+        result = await invoke(self.env, monitors.exceedance_days, {"pollutant": "o3", "monitors": ["06-037-1103"],
+                                                                   "start": "2024-06-01", "end": "2024-06-02"})
+
+        summary = (await self.stores.handles.get("user-a", result.handle)).descriptor.summary
+        self.assertTrue(summary.startswith("1 day above the Ozone 8-hour NAAQS at 1 monitor, "), summary)
 
     async def test_daily_readings_from_a_points_handle_use_the_standard_statistic(self):
         found = await invoke(self.env, monitors.find, {"pollutant": "o3", "lat": 34.07, "lon": -118.22, "limit": 2,
@@ -382,6 +491,46 @@ class ReadingsTests(_MonitorCase):
 
 
 class SummaryTests(_MonitorCase):
+    def three_in_one_state(self) -> list[str]:
+        """Rows for SITE_A, SITE_B and a third Los Angeles site, plus a fourth nobody lists."""
+        third, unlisted = site("06", "037", "4002", 34.0, -118.0), site("06", "037", "9999", 34.1, -118.1)
+        self.aqs.rows["dailyData"] = [daily_row(s, day, 0.06) for s in (SITE_A, SITE_B, third, unlisted)
+                                      for day in ("2024-06-01", "2024-06-02")]
+        return ["06-037-1103", "06-037-2005", "06-037-4002"]
+
+    async def test_three_listed_monitors_in_one_state_are_asked_for_in_one_request(self):
+        ids = self.three_in_one_state()
+
+        result = await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids,
+                                                                "start": "2024-06-01", "end": "2024-06-02"})
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/byState"])
+        self.assertEqual(self.aqs.requests[0].url.params["state"], "06")
+        frame = await self.env.resolver.open("user-a", result.handle, "table")
+        self.assertEqual(sorted(set(frame["site_id"])), ids)
+
+    async def test_fewer_monitors_or_a_long_daily_span_are_asked_for_one_by_one(self):
+        ids = self.three_in_one_state()
+
+        await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids[:2],
+                                                       "start": "2024-06-01", "end": "2024-06-02"})
+        await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ids,
+                                                       "start": "2024-05-01", "end": "2024-06-02"})
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/bySite"] * 5)
+
+    async def test_steps_run_together_share_their_identical_requests(self):
+        ids = self.three_in_one_state()
+        params = {"pollutant": "o3", "monitors": ids, "start": "2024-06-01", "end": "2024-06-02"}
+
+        await asyncio.gather(
+            invoke(self.env, monitors.daily_summary, dict(params)),
+            invoke(self.env, monitors.exceedance_days, dict(params)),
+            invoke(self.env, monitors.readings, dict(params)),
+        )
+
+        self.assertEqual(self.aqs.endpoints(), ["dailyData/byState"])
+
     async def test_daily_summary_is_a_flat_table_for_the_default_standard(self):
         result = await invoke(self.env, monitors.daily_summary, {"pollutant": "o3", "monitors": ["06-037-1103"],
                                                                  "start": "2024-06-01", "end": "2024-06-02"})
@@ -509,7 +658,7 @@ class ExceedanceTests(_MonitorCase):
         self.assertEqual(result.values["standard"], "Ozone 8-hour NAAQS (Ozone 8-hour 2015)")
         self.assertEqual((result.values["level"], result.values["days"]), (0.07, ["2024-06-01"]))
         self.assertTrue(any(d.startswith("Applied the Ozone 8-hour NAAQS of 0.07 ppm") for d in result.disclosures))
-        self.assertIn("level of 0.07 ppm; 1 days exceeded it", result.method)
+        self.assertIn("level of 0.07 ppm; 1 of the days in the period exceeded it", result.method)
         self.assertTrue(any(d.startswith("Daily values were truncated to the standard's reporting precision (3 decimals")
                             for d in result.disclosures))
 

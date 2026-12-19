@@ -8,10 +8,11 @@ from pydantic import Field, JsonValue, model_validator
 
 from tta_backend.datasets.cadence import CADENCES
 from tta_backend.domain.analysis.comparison import field_summary
+from tta_backend.domain.analysis.lines import MAX_DAY_COLUMNS, line_summaries
 from tta_backend.domain.analysis.reduction import reduce_over_time, regional_series
 from tta_backend.domain.analysis.statistics import grid_statistic, series_statistic
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import number, plain, region_name
+from tta_backend.harness.capabilities.common import number, plain, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.operations.common import (
     derived,
@@ -26,7 +27,7 @@ from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import series_frame
 from tta_backend.harness.handles.payloads import ScalarInput
 
-__all__ = ["CAPABILITIES", "GROUP", "aggregate_time", "regional_series_capability", "statistic"]
+__all__ = ["CAPABILITIES", "GROUP", "aggregate_time", "line_summary", "regional_series_capability", "statistic"]
 
 ReductionStat = Literal["mean", "median", "max", "min", "std"]
 Statistic = Literal["mean", "median", "max", "min", "std", "percentile"]
@@ -104,7 +105,7 @@ async def _regional_series(call: Call[RegionalSeriesParams]) -> CapabilityResult
     if frame.empty:
         return insufficient(grid.record.descriptor.summary)
     source = grid.record
-    name = region_name(source)
+    name = region_title(source)
     frame["series"] = name
     frame = series_frame(frame)
     record = await call.mint(
@@ -208,4 +209,59 @@ statistic = Capability(
 )
 
 
-CAPABILITIES: tuple[Capability[Any], ...] = (aggregate_time, regional_series_capability, statistic)
+# line_summary
+
+
+class LineSummaryParams(Params):
+    data: Annotated[str, handle_param("series"), Field(description="A series handle, such as monitor readings.")]
+
+
+async def _line_summary(call: Call[LineSummaryParams]) -> CapabilityResult:
+    source = call.handle("data")
+    series = await open_series_input(call, "data", None)
+    table, by_day = await call.compute(line_summaries, series.frame)
+    if table.empty:
+        return insufficient(source.descriptor.summary)
+    record = await call.mint(
+        "table", table,
+        derived(source, f"Each line of {source.descriptor.summary}: minimum, mean and maximum"),
+    )
+    top = table.iloc[0]
+    highest_mean = table.loc[table["mean"].idxmax()]
+    days = [c for c in table.columns if c not in ("series", "min", "mean", "max", "count")]
+    summary: dict[str, JsonValue] = {
+        "lines": len(table),
+        "max": number(top["max"]),
+        "max_line": str(top["series"]),
+        "highest_mean": number(highest_mean["mean"]),
+        "highest_mean_line": str(highest_mean["series"]),
+        "lowest_mean": number(table["mean"].min()),
+        "day_columns": len(days),
+    }
+    columns = (
+        "each day's value is a column" if by_day
+        else f"no day columns were made: a line has more than one value a day, or there are more than {MAX_DAY_COLUMNS} days"
+    )
+    return call.done(record, summary=summary, values={"columns": columns})
+
+
+line_summary = Capability(
+    name="operations.line_summary",
+    description=(
+        "A table of one row per line of a series (one per monitor for monitor readings): the minimum, mean and maximum "
+        "of its values and their count, highest maximum first, with each day's value as a column when the series has "
+        f"one value a day over at most {MAX_DAY_COLUMNS} days."
+    ),
+    params=LineSummaryParams,
+    output_kind="table",
+    label="Summarising each line",
+    method=(
+        "The minimum, mean and maximum of each line's valid values were computed for {summary.lines} lines; {columns}."
+    ),
+    retrieves=False,
+    retry_safe=True,
+    run=_line_summary,
+)
+
+
+CAPABILITIES: tuple[Capability[Any], ...] = (aggregate_time, regional_series_capability, statistic, line_summary)

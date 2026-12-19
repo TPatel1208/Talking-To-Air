@@ -5,6 +5,10 @@ runs from the trace, their saved results and the handle registry, all as the
 context's user, so it cannot disagree with them and never shows another
 user's runs. ``render_ledger`` turns it into compact plain text for a model.
 
+A document run is listed among the runs not done while it waits on its
+outline, with advice on answering it; documents the conversation's runs
+wrote are listed with the titles the context's document desk gives them.
+
 Everything is kept oldest first: runs in the order they started, and within
 a run in the order its steps were recorded, so the text changes only when
 something new happens. Every line that names a run or a handle carries its
@@ -13,6 +17,7 @@ id, since the supervisor passes ids on.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +29,9 @@ from tta_backend.harness.results import Finding, Result
 from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.trace import Run, RunStatus, TraceEntry
 from tta_backend.harness.workflows.answers import answerable
+from tta_backend.harness.writing.evidence import is_document_entries
+
+logger = logging.getLogger(__name__)
 
 RESOLVE = "sources.areas.resolve"
 FIND_MONITORS = "sources.monitors.find"
@@ -54,6 +62,12 @@ ANSWER_ADVICE = (
     "It waits on step {step} ({kind}): when the user answers, call resume_run({run_id}, answer) with {shape} as "
     "the answer; cancel_run({run_id}) drops it."
 )
+DOCUMENT_ADVICE = (
+    "It is a report waiting on the user's reply to its outline: call resume_run({run_id}, \"{write}\") when they "
+    "confirm it, or resume_run({run_id}, answer) with the changes they ask for in their words; "
+    "cancel_run({run_id}) drops it."
+)
+UNTITLED = "untitled"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,6 +156,7 @@ class LedgerOpenRun:
 
     ``job_state`` is set for a waiting run only. ``workflow`` says whether it
     is a workflow run, which can be resumed, or an exploration, which cannot.
+    ``document`` marks a document run, which is resumed with the reply to its outline.
     """
 
     run_id: str
@@ -152,6 +167,16 @@ class LedgerOpenRun:
     question: dict[str, Any] | None
     job_state: JobState | None = None
     has_result: bool = True
+    document: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class LedgerDocument:
+    """A document a run wrote; ``title`` is None when the desk gave none."""
+
+    id: str
+    title: str | None
+    run_id: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,11 +189,12 @@ class Ledger:
     charts: tuple[LedgerChart, ...] = ()
     findings: tuple[LedgerFindings, ...] = ()
     open_runs: tuple[LedgerOpenRun, ...] = ()
+    documents: tuple[LedgerDocument, ...] = ()
 
     def is_empty(self) -> bool:
         return not (
             self.areas or self.products or self.monitors or self.handles or self.charts or self.findings
-            or self.open_runs
+            or self.open_runs or self.documents
         )
 
 
@@ -209,6 +235,7 @@ class _Builder:
     def __init__(self, context: RunContext, job_states: Mapping[str, JobState]) -> None:
         self.user_id = context.identity.user_id
         self.storage = context.storage
+        self.desk = context.documents
         self.job_states = job_states
         self.areas: dict[str, LedgerArea] = {}
         self.products: dict[tuple[str, str], list[str]] = {}
@@ -217,6 +244,8 @@ class _Builder:
         self.charts: dict[str, LedgerChart] = {}
         self.findings: list[LedgerFindings] = []
         self.open_runs: list[LedgerOpenRun] = []
+        # Each document id with the run that wrote it.
+        self.documents: dict[str, str] = {}
         self._records: dict[str, HandleRecord | None] = {}
 
     async def _record(self, handle_id: str) -> HandleRecord | None:
@@ -326,8 +355,10 @@ class _Builder:
                     title=_text(summary.get("title")), handles=shown,
                 )
 
-    async def _result(self, run: Run, result: Result | None) -> None:
+    async def _result(self, run: Run, result: Result | None, *, document: bool = False) -> None:
         if result is not None:
+            for document_id in result.documents:
+                self.documents.setdefault(document_id, run.id)
             for handle in result.handles:
                 await self._handle(handle, run.id)
             for ref in result.charts:
@@ -349,16 +380,28 @@ class _Builder:
             question=current.question if current is not None else None,
             job_state=self.job_states.get(run.id, "unknown") if run.status == "waiting" else None,
             has_result=result is not None,
+            document=document,
         ))
+
+    async def _title(self, document_id: str) -> str | None:
+        if self.desk is None:
+            return None
+        try:
+            return await self.desk.title(document_id)
+        except Exception as exc:
+            # The document is still listed, by id.
+            logger.warning("a document's title could not be read: %s", type(exc).__name__)
+            return None
 
     async def build(self, conversation_id: str) -> Ledger:
         traces = self.storage.traces
         runs = await traces.list_runs(self.user_id, conversation_id)
         saved = await self.storage.results.for_runs(self.user_id, [run.id for run in runs])
         for run in runs:
-            for entry in await traces.entries(self.user_id, run.id):
+            entries = await traces.entries(self.user_id, run.id)
+            for entry in entries:
                 await self._entry(entry, run.id)
-            await self._result(run, saved.get(run.id))
+            await self._result(run, saved.get(run.id), document=is_document_entries(entries))
         return Ledger(
             conversation_id=conversation_id,
             areas=tuple(self.areas.values()),
@@ -372,6 +415,10 @@ class _Builder:
             charts=tuple(self.charts.values()),
             findings=tuple(self.findings),
             open_runs=tuple(self.open_runs),
+            documents=tuple(
+                [LedgerDocument(id=document_id, title=await self._title(document_id), run_id=run_id)
+                 for document_id, run_id in self.documents.items()]
+            ),
         )
 
 
@@ -515,31 +562,63 @@ def _waiting_advice(run: LedgerOpenRun) -> str:
     return f"{jobs} An exploration cannot be resumed; asking the same question again collects the saved job."
 
 
+def _outline_text(question: dict[str, Any]) -> list[str]:
+    """A document run's outline: its title and each section with the runs it draws on."""
+    outline = question.get("outline")
+    if not isinstance(outline, dict):
+        return []
+    sections = [s for s in outline.get("sections") or () if isinstance(s, dict)]
+    said = []
+    for number, section in enumerate(sections, 1):
+        runs = [r for r in section.get("run_ids") or () if isinstance(r, str)]
+        drawn = f" (runs {', '.join(runs)})" if runs else " (no runs)"
+        said.append(f"{number}. {_line(str(section.get('title') or ''), _WORDING_CHARS)}{drawn}")
+    title = _line(str(outline.get("title") or ""), _WORDING_CHARS)
+    return [f'Outline "{title}": ' + "; ".join(said)]
+
+
 def _answer_advice(run: LedgerOpenRun) -> str | None:
-    """How to answer a workflow run paused on a question; None for any other run."""
+    """How to answer a workflow or document run paused on a question; None for any other run."""
     question = run.question
-    if run.status != "needs_input" or not run.workflow or question is None or not answerable(question, run.run_id):
+    resumable = run.workflow or run.document
+    if run.status != "needs_input" or not resumable or question is None or not answerable(question, run.run_id):
         return None
+    if run.document:
+        return DOCUMENT_ADVICE.format(run_id=run.run_id, write=_write_option(question))
     kind = str(question["kind"])
     return ANSWER_ADVICE.format(
         step=_line(str(question["step"]), _WORDING_CHARS), kind=kind, run_id=run.run_id, shape=ANSWER_SHAPES[kind],
     )
 
 
+def _write_option(question: dict[str, Any]) -> str:
+    options = question.get("options")
+    first = options[0] if isinstance(options, list) and options else None
+    return _line(first, _OPTION_CHARS) if isinstance(first, str) else ""
+
+
 def _open_line(run: LedgerOpenRun) -> str:
-    said = [f"- {run.run_id} {run.status}, {_line(run.mode_label)}:"]
+    kind = " document run" if run.document else ""
+    said = [f"- {run.run_id} {run.status}, {_line(run.mode_label)}{kind}:"]
     if run.reason:
         said.append(_line(run.reason))
     elif not run.has_result:
         said.append(NO_RESULT)
     if run.question:
         said.extend(_question_text(run.question, run.reason))
+        if run.document:
+            said.extend(_outline_text(run.question))
     if run.status == "waiting":
         said.append(_waiting_advice(run))
     advice = _answer_advice(run)
     if advice is not None:
         said.append(advice)
     return " ".join(said)
+
+
+def _document_line(document: LedgerDocument) -> str:
+    title = f'"{_line(document.title, _WORDING_CHARS)}"' if document.title else UNTITLED
+    return f"- {document.id}: {title} (run {document.run_id})"
 
 
 def _findings_count_line(group: LedgerFindings) -> str:
@@ -589,6 +668,9 @@ def render_ledger(ledger: Ledger, *, max_handles: int = 30, max_finding_runs: in
                 continue
             lines.append(f"- {group.run_id}, {_line(group.mode_label)}:")
             lines.extend(_finding_line(finding) for finding in group.findings)
+    if ledger.documents:
+        lines.append("Documents written:")
+        lines.extend(_document_line(document) for document in ledger.documents)
     if ledger.open_runs:
         lines.append("Runs not done:")
         lines.extend(_open_line(run) for run in ledger.open_runs)

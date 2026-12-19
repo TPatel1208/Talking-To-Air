@@ -17,6 +17,7 @@ from tta_backend.harness.trace import FailureCategory, StepFailure, StepRecorder
 
 if TYPE_CHECKING:
     from tta_backend.harness.models import ModelChoice, ModelRole, Models
+    from tta_backend.harness.writing.port import DocumentDesk
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,8 @@ def source_name(connector: str) -> str:
 @dataclass(frozen=True)
 class RunContext:
     """``reachable`` says whether a connector's service is up; work that needs
-    one that is not is refused before any run starts."""
+    one that is not is refused before any run starts. ``documents`` is the
+    host's document desk, None for a host that keeps no documents."""
 
     identity: Identity
     events: Events
@@ -148,6 +150,7 @@ class RunContext:
     storage: Stores
     clock: Clock
     reachable: Reachable = all_reachable
+    documents: DocumentDesk | None = None
 
 
 class EarthdataSession(Protocol):
@@ -220,12 +223,15 @@ class AnsweredRequests:
 class Region:
     """A place resolved to a footprint: its name, (west, south, east, north)
     bounds and GeoJSON geometry. ``region_type`` says what kind of footprint
-    it is, such as polygon, bounding_box or point_buffer."""
+    it is, such as polygon, bounding_box or point_buffer. ``label`` is a
+    shorter name for titles, such as "New Jersey" for "New Jersey (U.S. state)",
+    when there is one."""
 
     name: str
     bounds: tuple[float, float, float, float]
     geometry: dict[str, Any]
     region_type: str | None = None
+    label: str | None = None
 
 
 PlaceRefusalCode = Literal[

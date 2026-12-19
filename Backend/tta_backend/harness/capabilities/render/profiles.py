@@ -13,7 +13,7 @@ from pydantic import Field, JsonValue
 from tta_backend.domain.charts.profile import PROFILE_COLUMNS, profile_export, profile_from_table, profile_payload
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
-from tta_backend.harness.capabilities.common import region_name
+from tta_backend.harness.capabilities.common import region_name, region_title
 from tta_backend.harness.capabilities.render.common import chart_summary, refuse, sources, store_and_emit
 from tta_backend.harness.capabilities.render.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
@@ -41,7 +41,7 @@ async def _render_profile(call: Call[ProfileParams]) -> CapabilityResult:
 
     variable = record.descriptor.quantity or ""
     place = region_name(record)
-    title = p.title or f"{variable or 'Value'} vertical profile over {place}"
+    title = p.title or f"{variable or 'Value'} vertical profile over {region_title(record)}"
     payload = profile_payload(
         profile, title=title, variable=variable, units=record.descriptor.unit or "",
         masking=record.descriptor.masking,

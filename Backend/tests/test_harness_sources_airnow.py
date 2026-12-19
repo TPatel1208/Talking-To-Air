@@ -21,7 +21,7 @@ from tta_backend.harness.capabilities import CapabilityRegistry, invoke
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.render import timeseries
 from tta_backend.harness.capabilities.operations import events
-from tta_backend.harness.capabilities.sources import airnow
+from tta_backend.harness.capabilities.sources import airnow, monitor_choice
 from tta_backend.harness.handles import Descriptor, HandleRecord
 from tta_backend.harness.knowledge import load_notes
 from tta_backend.harness.knowledge.notes import SOURCE_PRODUCTS
@@ -29,7 +29,7 @@ from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.specialists.bundles import BUNDLES
 from tta_backend.harness.storage import memory_stores
 from tta_backend.harness.testing import FixedClock, StaticCredentials, make_run_context, make_run_env
-from tta_backend.harness.trace import FailureCategory, StepFailure
+from tta_backend.harness.trace import MAX_JSON_BYTES, FailureCategory, StepFailure, serialize_json
 
 FIXTURES = Path(__file__).parent / "fixtures" / "airnow"
 PACKS = Path(__file__).resolve().parent.parent / "packs"
@@ -53,6 +53,34 @@ TEMPORARY_DAILY = (
 
 def polygon(corners: list[tuple[float, float]]) -> dict[str, Any]:
     return {"type": "Polygon", "coordinates": [[list(c) for c in [*corners, corners[0]]]]}
+
+
+def site_line(aqsid: str, lat: float, lon: float, *, parameter: str = "PM2.5") -> str:
+    """One active permanent monitor in the site list's layout."""
+    return (f"{aqsid}|{aqsid}|840{aqsid}|{parameter}|Permanent|{aqsid[5:]}|Site {aqsid}|Active|AG1|Agency|R2|"
+            f"{lat}|{lon}||-5.00|US|||{aqsid[:2]}|ST|{aqsid[2:5]}|COUNTY")
+
+
+def site_ids(*aqsids: str) -> list[str]:
+    return [f"{a[:2]}-{a[2:5]}-{a[5:]}" for a in aqsids]
+
+
+# A New Jersey-like area whose bounding box centre, near Trenton, is closer to the Philadelphia
+# monitors west of its boundary than to the North Jersey monitors inside it.
+JERSEY = polygon([(-75.5, 38.9), (-74.0, 38.9), (-73.9, 41.4), (-74.8, 41.4), (-74.8, 40.2)])
+JERSEY_BOUNDS = (-75.5, 38.9, -73.9, 41.4)
+TRENTON, RUTGERS, PINELANDS, CAPE = "340210005", "340230011", "340291001", "340090003"
+NEWARK_NJ, JERSEY_CITY, ELIZABETH, HIGHLANDS = "340130003", "340171002", "340390004", "340273001"
+NORTHEAST_PHILADELPHIA, PHILADELPHIA, BRISTOL = "421010024", "421010004", "420170012"
+BUCKS, NORRISTOWN, CHESTER = "420170013", "420910013", "420450002"
+JERSEY_SITES = {
+    TRENTON: (40.22, -74.76), RUTGERS: (40.46, -74.43), PINELANDS: (39.90, -74.60), CAPE: (39.10, -74.90),
+    NEWARK_NJ: (40.72, -74.17), JERSEY_CITY: (40.73, -74.07), ELIZABETH: (40.66, -74.20), HIGHLANDS: (41.10, -74.50),
+}
+PENNSYLVANIA_SITES = {
+    NORTHEAST_PHILADELPHIA: (40.08, -75.01), PHILADELPHIA: (39.96, -75.15), BRISTOL: (40.11, -74.88),
+    BUCKS: (40.25, -74.95), NORRISTOWN: (40.12, -75.35), CHESTER: (39.84, -75.40),
+}
 
 
 def hourly_row(code: str, hour: int, raw: float, *, parameter: str = "PM2.5", unit: str = "UG/M3",
@@ -145,9 +173,10 @@ class _AirNowCase(unittest.IsolatedAsyncioTestCase):
         context = make_run_context(stores=self.stores, credentials=credentials, clock=FixedClock(now))
         return await make_run_env(self._tmp.name, context=context)
 
-    async def area(self, bounds: tuple[float, float, float, float] = (-74.3, 40.5, -73.7, 40.95)) -> HandleRecord:
+    async def area(self, bounds: tuple[float, float, float, float] = (-74.3, 40.5, -73.7, 40.95),
+                   geometry: dict[str, Any] | None = None) -> HandleRecord:
         west, south, east, north = bounds
-        geometry = polygon([(west, south), (east, south), (east, north), (west, north)])
+        geometry = geometry or polygon([(west, south), (east, south), (east, north), (west, north)])
         return await self.env.resolver.mint(
             user_id=self.env.context.identity.user_id, conversation_id="conv-1", kind="polygons",
             data={"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geometry, "properties": {}}]},
@@ -218,6 +247,79 @@ class FindTests(_AirNowCase):
         record = await self.stores.handles.get("user-a", result.handle)
         self.assertEqual(record.parents, (area.id,))
         self.assertEqual(record.descriptor.region["name"], "New York")
+
+    async def jersey(self) -> HandleRecord:
+        header = SITES.split(b"\n", 1)[0].decode().strip()
+        lines = [site_line(aqsid, lat, lon) for aqsid, (lat, lon) in {**PENNSYLVANIA_SITES, **JERSEY_SITES}.items()]
+        self.files.files[airnow_files.SITE_LIST_URL] = "\n".join([header, *lines, ""]).encode()
+        return await self.area(JERSEY_BOUNDS, geometry=JERSEY)
+
+    async def test_readings_from_monitors_found_in_an_area_name_the_area(self):
+        area = await self.area()
+        found = await self.call(self.find, {"pollutant": "o3", "area": area.id, "limit": 2})
+
+        result = await self.call(self.hourly, {"pollutant": "o3", "points": found.handle,
+                                              "start": "2026-11-25", "end": "2026-11-25"})
+
+        record = await self.stores.handles.get("user-a", result.handle)
+        region = record.descriptor.region
+        self.assertEqual((region["name"], region["area"]), ("New York", area.id))
+        self.assertNotIn("bounds", region)
+
+    async def test_readings_from_listed_monitor_ids_name_no_area(self):
+        result = await self.call(self.hourly, {"pollutant": "o3", "monitors": [NEWARK],
+                                              "start": "2026-11-25", "end": "2026-11-25"})
+
+        record = await self.stores.handles.get("user-a", result.handle)
+        self.assertEqual(record.descriptor.region, {"monitors": [NEWARK]})
+        self.assertIn(" at 1 monitor, ", record.descriptor.summary)
+
+    async def test_monitors_inside_a_large_area_come_before_closer_ones_across_its_border(self):
+        area = await self.jersey()
+
+        result = await self.call(self.find, {"pollutant": "pm25", "area": area.id})
+
+        frame = await self.frame(result)
+        self.assertEqual(list(frame["inside_area"]), [True] * 8 + [False] * 2)
+        self.assertEqual(sorted(frame["id"][:8]), sorted(site_ids(*JERSEY_SITES)))
+        self.assertEqual(list(frame["distance_km"][:8]), sorted(frame["distance_km"][:8]))
+        # The two filling the list are the ones nearest the boundary.
+        self.assertEqual(list(frame["id"][8:]), site_ids(BRISTOL, NORTHEAST_PHILADELPHIA))
+        self.assertEqual((result.summary["inside"], result.summary["inside_found"]), (8, 8))
+        self.assertIn("2 of the 10 monitors lie outside the area's boundary; they are listed as nearby monitors "
+                      "with inside_area false.", result.disclosures)
+        self.assertFalse(any("chosen to spread" in d for d in result.disclosures))
+        record = await self.stores.handles.get("user-a", result.handle)
+        self.assertEqual(record.descriptor.summary, "10 AirNow PM2.5 monitors for New York, those inside it first")
+
+    async def test_more_monitors_inside_an_area_than_the_limit_are_spread_across_it(self):
+        area = await self.jersey()
+
+        result = await self.call(self.find, {"pollutant": "pm25", "area": area.id, "limit": 5})
+
+        frame = await self.frame(result)
+        self.assertTrue(frame["inside_area"].all())
+        # Picked from the monitor nearest the centre, then the farthest each time; listed nearest the centre first.
+        self.assertEqual(list(frame["id"]), site_ids(PINELANDS, RUTGERS, JERSEY_CITY, CAPE, HIGHLANDS))
+        self.assertEqual(list(frame["distance_km"]), sorted(frame["distance_km"]))
+        self.assertEqual((result.summary["inside"], result.summary["inside_found"]), (5, 8))
+        self.assertIn("8 monitors lie inside the area; the 5 listed were chosen to spread across it, starting from "
+                      "the one nearest its centre.", result.disclosures)
+        self.assertFalse(any("outside the area's boundary" in d for d in result.disclosures))
+
+    async def test_a_point_search_still_takes_the_nearest_monitors(self):
+        await self.jersey()
+
+        result = await self.call(self.find, {"pollutant": "pm25", "lat": 40.15, "lon": -74.7, "limit": 3})
+
+        frame = await self.frame(result)
+        self.assertEqual(list(frame["id"]), site_ids(TRENTON, BRISTOL, BUCKS))
+        self.assertFalse(any("chosen to spread" in d for d in result.disclosures))
+
+    def test_co_located_monitors_are_each_picked_once(self):
+        same = [("a", 40.0, -74.0), ("b", 40.0, -74.0), ("c", 40.0, -74.0)]
+
+        self.assertEqual(monitor_choice.spread(same, 2, lambda m: (m[1], m[2])), same[:2])
 
     async def test_temporary_monitors_are_flagged_and_can_be_left_out(self):
         idaho = {"pollutant": "pm25", "lat": 44.0, "lon": -115.5}
@@ -500,9 +602,35 @@ class DailyTests(_AirNowCase):
         self.assertEqual(result.disclosures[0], airnow.PRELIMINARY)
         self.assertIn("one per site's local standard day, stamped at midnight UTC", result.disclosures[1])
         self.assertIn("OZONE-8HR", result.method)
-        lineage = self.lineage_of(result, airnow_files.daily_url(datetime.date(2026, 11, 25)))
-        self.assertEqual(lineage["last_modified"], LAST_MODIFIED)
+        daily = result.values["files"][1]
+        self.assertEqual((daily["daily_files"], daily["newest_last_modified"]), (1, LAST_MODIFIED))
+        self.assertEqual(daily["first_url"], airnow_files.daily_url(datetime.date(2026, 11, 25)))
+        self.assertEqual(len(daily["sha256"]), 64)
         self.assertEqual(self.api.requests, [])
+
+    async def test_a_31_day_read_stays_within_the_trace_limit(self):
+        start = datetime.date(2026, 10, 27)
+        days = [start + timedelta(days=n) for n in range(31)]
+        unreadable = b"\nnot-a-date|340130017|Newark|OZONE-8HR|PPM|0.02|8|NJ DEP|20|0|40.72|-74.19|840340130017\n"
+        for day in days:
+            body = DAILY.replace(b"11/25/26", day.strftime("%m/%d/%y").encode()) + unreadable
+            self.files.files[airnow_files.daily_url(day)] = body
+        monitors = [NEWARK, BAYONNE, "36-005-0110", *(f"36-005-{n:04d}" for n in range(900, 907))]
+
+        result = await self.call(
+            self.daily, self.params(monitors=monitors, start=days[0].isoformat(), end=days[-1].isoformat()),
+        )
+
+        self.assertEqual(result.status, "done")
+        self.assertLessEqual(len(serialize_json(result.recorded(), "result").encode()), MAX_JSON_BYTES)
+        frame = await self.frame(result)
+        self.assertEqual(frame["time"].nunique(), 31)
+        site_list, daily = result.values["files"]
+        self.assertEqual(site_list["source_url"], airnow_files.SITE_LIST_URL)
+        self.assertEqual(daily["daily_files"], 31)
+        self.assertEqual((daily["first_url"], daily["last_url"]),
+                         (airnow_files.daily_url(days[0]), airnow_files.daily_url(days[-1])))
+        self.assertIn("31 unreadable rows in AirNow's daily files were skipped.", result.disclosures)
 
     async def test_pm25_and_co_take_their_statistics(self):
         pm = await self.call(self.daily, self.params(pollutant="pm25", monitors=[NEWARK]))
