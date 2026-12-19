@@ -62,7 +62,8 @@ def conflict_args(**overrides: Any) -> dict[str, Any]:
     """A conflict as the model sends it, unchecked."""
     values = {
         "section": "intro", "quote": "on June 7", "other_section": "results", "other_quote": "on June 6",
-        "reason": "The two sections give different arrival dates.", "fix": "section",
+        "reason": "The two sections give different arrival dates.", "fix": "section", "same_subject": True,
+        "certain": True,
     }
     return {**values, **overrides}
 
@@ -113,6 +114,8 @@ class PromptTests(unittest.TestCase):
             "Statements about different dates, periods, places or events do not conflict",
             "a date inside a stated range does not conflict with that range",
             "If your reason would say they may not conflict, leave the pair out",
+            "same_subject: true only when both statements are about the same date or period",
+            "certain: true only when the two definitely cannot both be true", "A pair with either false is not a conflict",
         ):
             self.assertIn(wording, SYSTEM)
 
@@ -278,6 +281,47 @@ class CheckTests(unittest.TestCase):
             fix="unsure",
         )
         self.assertEqual(sort_out(answer(given), [plumes]), ([], {0: "same_statement"}))
+
+    def test_a_pair_the_reviewer_says_is_about_different_things_or_may_both_be_true_is_left_out(self):
+        given = answer(conflict(same_subject=False), conflict(quote="Smoke reached", certain=False), conflict(quote="New Jersey"))
+        found, left_out = sort_out(given, sections())
+        self.assertEqual([f.quote for f in found], ["New Jersey"])
+        self.assertEqual(left_out, {0: "not_a_conflict", 1: "not_a_conflict"})
+
+    def test_an_earlier_pair_quoted_differently_counts_as_raised_before(self):
+        earlier = OpenConflict(key="intro", quote="New Jersey on June 7.", other_key="results", other_quote="on June 6")
+        again = [
+            conflict(quote="on June 7", other_quote="Jersey on June 6"),
+            conflict(section="results", quote="reached New Jersey on June 6", other_section="intro", other_quote="June 7"),
+        ]
+        found, left_out = sort_out(answer(*again), sections(), raised_pairs=[earlier])
+        self.assertEqual((found, left_out), ([], {0: "raised_before", 1: "raised_before"}))
+        # A quote elsewhere on either side is a new pair.
+        other = conflict(quote="Smoke reached", other_quote="on June 6")
+        self.assertEqual(len(sort_out(answer(other), sections(), raised_pairs=[earlier])[0]), 1)
+        # The same sections the other way round only match when each side's quote overlaps its own.
+        mixed = conflict(section="results", quote="on June 6", other_section="intro", other_quote="The episode")
+        self.assertEqual(len(sort_out(answer(mixed), sections(), raised_pairs=[earlier])[0]), 1)
+
+    def test_an_earlier_pair_within_one_section_quoted_differently_counts_as_raised_before(self):
+        earlier = OpenConflict(key="intro", quote="on June 7", other_key="intro", other_quote="lasted three days")
+        again = conflict(quote="episode lasted", other_section="intro", other_quote="New Jersey on June 7")
+        self.assertEqual(sort_out(answer(again), sections(), raised_pairs=[earlier]), ([], {0: "raised_before"}))
+
+    def test_a_live_answer_re_raising_a_pair_without_its_full_stop_is_left_out(self):
+        exceed = ReviewedSection(key="s6", title="Exceedance", changed=False, blocks=(
+            "During July 16–20, 2026, 3 days saw exceedances of the 24-hour standard. In total, 23 monitor-days recorded "
+            "concentrations above the standard. The highest value recorded was 95.8 ug/m3.",
+        ))
+        readings = ReviewedSection(key="s1", title="Readings", changed=False, blocks=(
+            "The mean PM2.5 concentration across the measurement locations was 100.0 ug/m3, with the highest single "
+            "reading reaching 187.1 ug/m3.",
+        ))
+        earlier = OpenConflict(key="s6", quote=exceed.blocks[0], other_key="s1", other_quote=readings.blocks[0][:-1])
+        again = conflict(
+            section="s6", quote=exceed.blocks[0][:-1], other_section="s1", other_quote=readings.blocks[0][:-1], fix="unsure",
+        )
+        self.assertEqual(sort_out(answer(again), [exceed, readings], raised_pairs=[earlier]), ([], {0: "raised_before"}))
 
     def test_sorting_out_says_why_each_one_left_out_was(self):
         given = answer(

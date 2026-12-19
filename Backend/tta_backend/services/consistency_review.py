@@ -26,7 +26,7 @@ import dataclasses
 import datetime
 import logging
 import weakref
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from tta_backend.documents.model import (
@@ -334,6 +334,7 @@ class ReviewJobs:
         reviewed = _reviewed(printed, next((r for r in reversed(earlier) if r.status == "done"), None))
         raised = {c.fingerprint for r in earlier for c in r.conflicts}
         still_open = _open_conflicts(earlier, await store.comments(user_id, document_id), printed)
+        raised_pairs = _earlier_pairs(earlier, printed)
 
         run_id = new_run_id()
         # Saved first, so a review cancelled meanwhile never opens a run that nothing finishes.
@@ -342,7 +343,9 @@ class ReviewJobs:
             id=run_id, user_id=user_id, conversation_id=context.identity.conversation_id, mode=MODE,
             started=context.clock.now(),
         ))
-        answer = await self._ask(context, build_env, run_id, document.title, document_id, reviewed, still_open, raised)
+        answer = await self._ask(
+            context, build_env, run_id, document.title, document_id, reviewed, still_open, raised, raised_pairs,
+        )
         if answer is None:
             await store.update_review(user_id, job.id, "failed", reason=REVIEWER_FAILED)
             return
@@ -384,6 +387,7 @@ class ReviewJobs:
     async def _ask(
         self, context: RunContext, build_env: EnvFactory, run_id: str, title: str, document_id: str,
         reviewed: Sequence[ReviewedSection], still_open: Sequence[OpenConflict], raised: Collection[str],
+        raised_pairs: Sequence[OpenConflict],
     ) -> Reviewed | None:
         """The reviewer's answer, its call recorded in the run ``run_id``; None when no model gave one."""
         answered: list[Reviewed] = []
@@ -394,7 +398,8 @@ class ReviewJobs:
                 f"Reviewing document: {title}", stage=REVIEW_STAGE, detail={"document_id": document_id}, run_id=run_id,
             )
             answer = await find_conflicts(
-                env, title, reviewed, open_conflicts=still_open, raised=raised, backoff=self._backoff,
+                env, title, reviewed, open_conflicts=still_open, raised=raised, raised_pairs=raised_pairs,
+                backoff=self._backoff,
             )
             if answer is None:
                 return await _finish(context, _ended(run_id, "failed", REVIEWER_FAILED))
@@ -439,12 +444,21 @@ def _open_conflicts(
     open_ids = {
         c.id for c in comments if c.author_kind == "reviewer" and c.category == "inconsistent" and c.status == "open"
     }
+    return _earlier_pairs(earlier, printed, lambda c: c.comment_id in open_ids)
+
+
+def _earlier_pairs(
+    earlier: Sequence[ReviewJob], printed: Sequence[PrintedSection],
+    keep: Callable[[ReviewConflict], bool] = lambda c: True,
+) -> list[OpenConflict]:
+    """Conflicts earlier reviews raised that ``keep`` takes, newest first, each once; those on a section no longer
+    printed are left out."""
     keys = {p.section_id: p.key for p in printed}
     out: list[OpenConflict] = []
     seen: set[str] = set()
     for review in reversed(earlier):
         for c in review.conflicts:
-            if c.comment_id not in open_ids or c.fingerprint in seen:
+            if c.fingerprint in seen or not keep(c):
                 continue
             key, other_key = keys.get(c.section_id), keys.get(c.other_section_id)
             if key is None or other_key is None:

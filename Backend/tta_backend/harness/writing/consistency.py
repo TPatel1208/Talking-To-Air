@@ -37,8 +37,12 @@ MAX_REASON_CHARS = 500
 MAX_OPEN = 20
 
 # Why a conflict of the answer was left out: a key naming no section read, a quote not word for word in one
-# block, two quotes overlapping in one block of one section, a repeat within the answer, raised by an earlier review, or past the cap.
-LeftOut = Literal["unknown_section", "quote_not_found", "same_statement", "repeat", "raised_before", "over_limit"]
+# block, two quotes overlapping in one block of one section, the reviewer saying the statements are about
+# different things or may both be true, a repeat within the answer, raised by an earlier review (the same quotes,
+# or quotes overlapping them), or past the cap.
+LeftOut = Literal[
+    "unknown_section", "quote_not_found", "same_statement", "not_a_conflict", "repeat", "raised_before", "over_limit",
+]
 
 Fix = Literal["section", "other_section", "unsure"]
 
@@ -60,6 +64,10 @@ class Conflict(_Model):
     other_quote: str = Field(min_length=1, max_length=MAX_QUOTE_CHARS)
     reason: str = Field(min_length=1, max_length=MAX_REASON_CHARS)
     fix: Fix
+    # Both statements are about the same date or period, place and event.
+    same_subject: bool
+    # The two statements definitely cannot both be true.
+    certain: bool
 
 
 class Conflicts(_Model):
@@ -92,6 +100,9 @@ SYSTEM = (
     "- section and other_section are the sections' keys; reason is one sentence on why both cannot be true. When "
     "both statements are in one section, give its key as both, quoting each statement separately; two quotes "
     "that share words are one statement, not a conflict.\n"
+    "- same_subject: true only when both statements are about the same date or period, the same place and the same "
+    "event. certain: true only when the two definitely cannot both be true. A pair with either false is not a "
+    "conflict; leave it out.\n"
     "- fix names the side that should change: \"section\" or \"other_section\". Prefer the side not changed since "
     "the last review, unless the findings show the changed side is wrong. Give \"unsure\" when you cannot tell.\n"
     "- Do not report a disagreement listed under \"Already raised\", even quoted differently; report it only if "
@@ -102,7 +113,8 @@ SYSTEM = (
 )
 CORRECTION = (
     f"That answer did not fit the shape. Call {REVIEWER_TOOL} once with conflicts: a list of objects with section, "
-    "quote, other_section, other_quote, reason and fix (\"section\", \"other_section\" or \"unsure\")."
+    "quote, other_section, other_quote, reason, fix (\"section\", \"other_section\" or \"unsure\"), same_subject "
+    "(true or false) and certain (true or false)."
 )
 
 
@@ -122,7 +134,7 @@ class ReviewedSection:
 
 @dataclass(frozen=True)
 class OpenConflict:
-    """A conflict an earlier review raised whose comment is still open, by section key."""
+    """A conflict an earlier review raised, by section key."""
 
     key: str
     quote: str
@@ -165,7 +177,8 @@ class Reviewed:
 
 async def find_conflicts(
     env: RunEnv, document_title: str, sections: Sequence[ReviewedSection], *,
-    open_conflicts: Sequence[OpenConflict] = (), raised: Collection[str] = (), backoff: Backoff = DEFAULT_BACKOFF,
+    open_conflicts: Sequence[OpenConflict] = (), raised: Collection[str] = (),
+    raised_pairs: Sequence[OpenConflict] = (), backoff: Backoff = DEFAULT_BACKOFF,
 ) -> Reviewed | None:
     """The reviewer's answer sorted by ``sort_out``, or None when no model gave one; ``open_conflicts`` are not to
     be raised again. The call is an ``agent`` entry of step ``REVIEW_STEP`` whose result holds every conflict the
@@ -186,7 +199,7 @@ async def find_conflicts(
                 category, wording = MODEL_FAILED if asked.outcome == "model_failed" else MODEL_ANSWER_INVALID
                 raise StepFailure(category, wording.format(name="the reviewer"), result=usage)
             answer = Conflicts.model_validate(asked.answer)
-            kept_found, left_out = sort_out(answer, sections, raised)
+            kept_found, left_out = sort_out(answer, sections, raised, raised_pairs=raised_pairs)
             scope.result = {
                 "conflicts": len(answer.conflicts), "kept": len(kept_found),
                 "answer": [
@@ -204,9 +217,12 @@ def normalised(text: str) -> str:
     return " ".join(text.split())
 
 
-def _recordable(conflict: Conflict) -> dict[str, str]:
+def _recordable(conflict: Conflict) -> dict[str, Any]:
     """A conflict as the trace keeps it, without the NUL a trace cannot store."""
-    return {name: value.replace("\x00", "") for name, value in conflict.model_dump().items()}
+    return {
+        name: value.replace("\x00", "") if isinstance(value, str) else value
+        for name, value in conflict.model_dump().items()
+    }
 
 
 def _storable(text: str) -> str:
@@ -273,12 +289,14 @@ class Found:
 
 def sort_out(
     answer: Conflicts, sections: Sequence[ReviewedSection], raised: Collection[str] = (), *,
-    limit: int | None = MAX_KEPT,
+    raised_pairs: Sequence[OpenConflict] = (), limit: int | None = MAX_KEPT,
 ) -> tuple[list[Found], dict[int, LeftOut]]:
     """The answer's conflicts kept, in the reviewer's order, and why each other one was left out, by its index.
     Kept: both keys name sections read, each quote lies inside one block of its section, two quotes in one
-    section do not overlap in one block, not a repeat within the answer, not ``raised`` by an earlier review, and
-    among the first ``limit`` (None: no limit)."""
+    section do not overlap in one block, the reviewer says both are about the same thing and cannot both be true,
+    not a repeat within the answer, not raised by an earlier review (its fingerprint among ``raised``, or each
+    quote overlapping the matching quote of one of ``raised_pairs``), and among the first ``limit`` (None: no
+    limit)."""
     by_key = {s.key: s for s in sections}
     found: list[Found] = []
     left_out: dict[int, LeftOut] = {}
@@ -296,12 +314,15 @@ def sort_out(
         if one.key == other.key and block == other_block and _overlap(normalised(one.blocks[block]), quote, other_quote):
             left_out[index] = "same_statement"
             continue
+        if not (conflict.same_subject and conflict.certain):
+            left_out[index] = "not_a_conflict"
+            continue
         mark = fingerprint(one.key, conflict.quote, other.key, conflict.other_quote)
         if mark in seen:
             left_out[index] = "repeat"
             continue
         seen.add(mark)
-        if mark in raised:
+        if mark in raised or any(_covers(by_key, pair, one.key, quote, other.key, other_quote) for pair in raised_pairs):
             left_out[index] = "raised_before"
             continue
         if limit is not None and len(found) >= limit:
@@ -319,6 +340,27 @@ def _overlap(text: str, quote: str, other_quote: str) -> bool:
     """Whether the two quotes, where each first appears in ``text``, share any of it."""
     start, other_start = text.find(quote), text.find(other_quote)
     return start < other_start + len(other_quote) and other_start < start + len(quote)
+
+
+def _same_spot(section: ReviewedSection, quote: str, other_quote: str) -> bool:
+    """Whether the two quotes lie in one block of ``section`` and share any of it."""
+    block, other_block = locate(section.blocks, quote), locate(section.blocks, other_quote)
+    if block is None or block != other_block:
+        return False
+    return _overlap(normalised(section.blocks[block]), normalised(quote), normalised(other_quote))
+
+
+def _covers(
+    by_key: Mapping[str, ReviewedSection], pair: OpenConflict, key: str, quote: str, other_key: str, other_quote: str,
+) -> bool:
+    """Whether an earlier ``pair`` is this conflict quoted differently: the same two sections, each quote overlapping
+    the earlier one on its side, whichever side is first."""
+    for (k1, q1), (k2, q2) in (((key, quote), (other_key, other_quote)), ((other_key, other_quote), (key, quote))):
+        if (pair.key, pair.other_key) == (k1, k2) and _same_spot(by_key[k1], pair.quote, q1) and _same_spot(
+            by_key[k2], pair.other_quote, q2,
+        ):
+            return True
+    return False
 
 
 def checked(answer: Conflicts, sections: Sequence[ReviewedSection]) -> list[Found]:

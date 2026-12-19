@@ -53,7 +53,7 @@ def body(text: str, *, edited: bool = False) -> SectionBody:
 def conflict(**overrides: Any) -> dict[str, Any]:
     values = {
         "section": "intro", "quote": "on June 7", "other_section": "results", "other_quote": "on June 6",
-        "reason": REASON, "fix": "section",
+        "reason": REASON, "fix": "section", "same_subject": True, "certain": True,
     }
     return {**values, **overrides}
 
@@ -269,9 +269,10 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_fix_that_cannot_start_leaves_the_comment_with_a_note(self):
         for refusal, quote, note in (
+            # Quotes apart from each other, so no review takes one for a pair raised before.
             (section_rewrite.RewriteRefusedNow("Not now."), "New Jersey on June 7", "No fix was drafted: Not now."),
-            (section_rewrite.RewriteUnavailable(), "Smoke reached New", consistency_review.FIX_FAILED_NOTE),
-            (section_rewrite.CommentGone(), "reached New", consistency_review.FIX_FAILED_NOTE),
+            (section_rewrite.RewriteUnavailable(), "Smoke", consistency_review.FIX_FAILED_NOTE),
+            (section_rewrite.CommentGone(), "reached", consistency_review.FIX_FAILED_NOTE),
         ):
             with self.subTest(refusal=refusal):
                 self.rewrites.refusal = refusal
@@ -341,6 +342,19 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             done.reason, "2 disagreements were left for the next review, which raises at most 5 at a time.",
         )
+
+    async def test_a_pair_raised_before_and_quoted_differently_is_not_raised_again(self):
+        await self.review(answer(conflict(fix="unsure")))
+        done = await self.review(answer(conflict(quote="Jersey on June 7", other_quote="June 6", fix="unsure")))
+        self.assertEqual((done.status, done.conflicts), ("done", ()))
+        self.assertEqual(done.reason, "1 disagreement was already raised by an earlier review.")
+        self.assertEqual(len(await self.comments()), 2)
+
+    async def test_a_pair_the_reviewer_does_not_call_a_conflict_raises_nothing(self):
+        done = await self.review(answer(conflict(same_subject=False), conflict(certain=False)))
+        self.assertEqual((done.status, done.conflicts, done.reason, await self.comments()), ("done", (), None, []))
+        entries = await self.chat.stores.traces.entries(USER, done.run_id)
+        self.assertEqual([c["outcome"] for c in entries[0].result["answer"]], ["not_a_conflict", "not_a_conflict"])
 
     async def test_bad_conflicts_are_dropped(self):
         done = await self.review(answer(
