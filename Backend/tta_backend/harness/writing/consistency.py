@@ -37,7 +37,7 @@ MAX_REASON_CHARS = 500
 MAX_OPEN = 20
 
 # Why a conflict of the answer was left out: a key naming no section read, a quote not word for word in one
-# block, both quotes the same statement, a repeat within the answer, raised by an earlier review, or past the cap.
+# block, two quotes overlapping in one block of one section, a repeat within the answer, raised by an earlier review, or past the cap.
 LeftOut = Literal["unknown_section", "quote_not_found", "same_statement", "repeat", "raised_before", "over_limit"]
 
 Fix = Literal["section", "other_section", "unsure"]
@@ -84,10 +84,14 @@ SYSTEM = (
     "- Look for: dates, event names, sites, pollutants, whether something exceeded a standard, counts, method "
     "wording, and a conclusion that no longer matches a finding.\n"
     "- Do not judge whether the science is right. Do not report wording or style.\n"
+    "- Statements about different dates, periods, places or events do not conflict, even in one report; a date "
+    "inside a stated range does not conflict with that range. Report only statements about the same thing that "
+    "cannot both be true. If your reason would say they may not conflict, leave the pair out.\n"
     "- Quote each side word for word from one numbered block of its section, without the block number; keep the "
     "quote short, but long enough to show the disagreement.\n"
     "- section and other_section are the sections' keys; reason is one sentence on why both cannot be true. When "
-    "both statements are in one section, give its key as both, quoting each statement.\n"
+    "both statements are in one section, give its key as both, quoting each statement separately; two quotes "
+    "that share words are one statement, not a conflict.\n"
     "- fix names the side that should change: \"section\" or \"other_section\". Prefer the side not changed since "
     "the last review, unless the findings show the changed side is wrong. Give \"unsure\" when you cannot tell.\n"
     "- Do not report a disagreement listed under \"Already raised\", even quoted differently; report it only if "
@@ -273,7 +277,7 @@ def sort_out(
 ) -> tuple[list[Found], dict[int, LeftOut]]:
     """The answer's conflicts kept, in the reviewer's order, and why each other one was left out, by its index.
     Kept: both keys name sections read, each quote lies inside one block of its section, two quotes in one
-    section are different statements, not a repeat within the answer, not ``raised`` by an earlier review, and
+    section do not overlap in one block, not a repeat within the answer, not ``raised`` by an earlier review, and
     among the first ``limit`` (None: no limit)."""
     by_key = {s.key: s for s in sections}
     found: list[Found] = []
@@ -289,7 +293,7 @@ def sort_out(
             left_out[index] = "quote_not_found"
             continue
         quote, other_quote = normalised(conflict.quote), normalised(conflict.other_quote)
-        if one.key == other.key and (quote in other_quote or other_quote in quote):
+        if one.key == other.key and block == other_block and _overlap(normalised(one.blocks[block]), quote, other_quote):
             left_out[index] = "same_statement"
             continue
         mark = fingerprint(one.key, conflict.quote, other.key, conflict.other_quote)
@@ -309,6 +313,12 @@ def sort_out(
             reason=_storable(conflict.reason), fix=conflict.fix, fingerprint=mark,
         ))
     return found, left_out
+
+
+def _overlap(text: str, quote: str, other_quote: str) -> bool:
+    """Whether the two quotes, where each first appears in ``text``, share any of it."""
+    start, other_start = text.find(quote), text.find(other_quote)
+    return start < other_start + len(other_quote) and other_start < start + len(quote)
 
 
 def checked(answer: Conflicts, sections: Sequence[ReviewedSection]) -> list[Found]:

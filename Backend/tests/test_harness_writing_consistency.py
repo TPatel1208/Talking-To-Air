@@ -108,7 +108,11 @@ class PromptTests(unittest.TestCase):
             "Prefer the side not changed since the last review, unless the findings show the changed side is wrong",
             '"unsure" when you cannot tell', f"at most {MAX_CONFLICTS}", "calling Conflicts once",
             'Do not report a disagreement listed under "Already raised", even quoted differently',
-            "in two different sections, or within one section", "give its key as both, quoting each statement",
+            "in two different sections, or within one section", "give its key as both, quoting each statement separately",
+            "two quotes that share words are one statement, not a conflict",
+            "Statements about different dates, periods, places or events do not conflict",
+            "a date inside a stated range does not conflict with that range",
+            "If your reason would say they may not conflict, leave the pair out",
         ):
             self.assertIn(wording, SYSTEM)
 
@@ -250,6 +254,30 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((found.section, found.block, found.other_section, found.other_block), ("intro", 0, "intro", 1))
         # The same statement, or one inside the other, is not two.
         self.assertEqual(checked(answer(conflict(other_section="intro", other_quote="June 7")), sections()), [])
+
+    def test_two_quotes_overlapping_in_one_block_of_a_section_are_one_statement(self):
+        overlapping = conflict(quote="reached New Jersey on June 7", other_section="intro", other_quote="Smoke reached New Jersey")
+        found, left_out = sort_out(answer(overlapping), sections())
+        self.assertEqual((found, left_out), ([], {0: "same_statement"}))
+        # Apart in one block, they are two statements.
+        apart = conflict(quote="on June 7", other_section="intro", other_quote="Smoke reached")
+        [kept_one] = checked(answer(apart), sections())
+        self.assertEqual((kept_one.block, kept_one.other_block), (0, 0))
+        # The same words in two sections are not one statement.
+        self.assertEqual(len(checked(answer(conflict(quote="Smoke reached", other_quote="Smoke reached")), sections())), 1)
+
+    def test_a_live_answer_quoting_one_sentence_twice_is_left_out(self):
+        plumes = ReviewedSection(key="s4", title="Smoke Plume Extent", changed=False, blocks=(
+            "NOAA HMS satellite data for June 7, 2023 show smoke plumes over New Jersey. The analysis detected 6 plumes "
+            "over the state, comprising light:2, medium:2, heavy:2 of light, medium, and heavy density.",
+        ))
+        given = conflict(
+            section="s4", quote="The analysis detected 6 plumes over the state, comprising light:2, medium:2, heavy:2",
+            other_section="s4",
+            other_quote="NOAA HMS satellite data for June 7, 2023 show smoke plumes over New Jersey. The analysis detected 6 plumes over the state",
+            fix="unsure",
+        )
+        self.assertEqual(sort_out(answer(given), [plumes]), ([], {0: "same_statement"}))
 
     def test_sorting_out_says_why_each_one_left_out_was(self):
         given = answer(
