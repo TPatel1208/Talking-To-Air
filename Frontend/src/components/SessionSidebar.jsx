@@ -6,6 +6,7 @@ import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
 import { filterSessions, sessionTitle } from '../utils/sessionSearch.js'
 import { outputsOf, outputLabel, canDownloadCsv } from '../utils/outputList.js'
+import { activateOnKey } from '../utils/keyboard.js'
 
 function downloadBlob(filename, blob) {
   const url = URL.createObjectURL(blob)
@@ -75,7 +76,12 @@ function OutputRow({ item, active, onClick }) {
 
   return (
     <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={active}
+      aria-label={`Open ${title}`}
       onClick={onClick}
+      onKeyDown={activateOnKey(onClick)}
       style={{
         display: 'flex', alignItems: 'center', gap: '9px',
         padding: '9px 10px', borderRadius: '8px', cursor: 'pointer',
@@ -364,21 +370,23 @@ export default function SessionSidebar({
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1px', marginBottom: '16px' }}>
         {NAV.map(({ key, label, icon }) => (
-          <div
+          <button
             key={key}
+            type="button"
+            aria-pressed={nav === key}
             onClick={() => setNav(key)}
             style={{
               display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 10px', borderRadius: '7px',
-              fontSize: '13px', fontWeight: nav === key ? 700 : 600,
+              fontSize: '13px', fontWeight: nav === key ? 700 : 600, fontFamily: 'inherit', textAlign: 'left',
               color: nav === key ? 'var(--text-primary)' : 'var(--text-secondary)',
-              background: nav === key ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer',
+              background: nav === key ? 'var(--bg-secondary)' : 'transparent', cursor: 'pointer', border: 'none',
             }}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" style={{ flexShrink: 0 }}>
               {icon}
             </svg>
             {label}
-          </div>
+          </button>
         ))}
       </div>
 

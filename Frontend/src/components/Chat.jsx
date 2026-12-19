@@ -19,6 +19,7 @@ import { answerBadge, modeBadge } from '../utils/resultMode'
 import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
 import { isGroundMapArtifact } from '../utils/groundMap.js'
+import { activateOnKey } from '../utils/keyboard.js'
 
 // Messages and the composer share one centred column.
 const CHAT_COLUMN_MAX_WIDTH = 760
@@ -52,7 +53,13 @@ function OutputCard({ item, active, inert, slotBadge, onClick }) {
   const { title, subtitle } = outputLabel(item)
   return (
     <div
+      role="button"
+      tabIndex={inert ? -1 : 0}
+      aria-disabled={inert || undefined}
+      aria-pressed={Boolean(active)}
+      aria-label={`Open ${title}`}
       onClick={inert ? undefined : onClick}
+      onKeyDown={activateOnKey(inert ? null : onClick)}
       style={{
         display: 'flex', gap: '11px', alignItems: 'center',
         border: `1px solid ${active || slotBadge ? 'var(--teal)' : 'var(--border)'}`,

@@ -214,7 +214,8 @@ function SessionExpiredModal({ onSignIn }) {
   )
 }
 
-function AuthenticatedApp({ user, onLogout }) {
+// Exported for component tests, which render it with its data hooks stubbed.
+export function AuthenticatedApp({ user, onLogout }) {
   const {
     jobs,
     error: jobsError,
