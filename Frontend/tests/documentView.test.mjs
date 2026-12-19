@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  COMMENT_CATEGORIES,
   addComment,
+  cancelReview,
+  normalizeReview,
+  reviewDisagreements,
+  reviewSummary,
+  startReview,
   answerRewrite,
   cancelRewrite,
   categoryLabel,
@@ -138,8 +144,8 @@ test('a section keeps its comments and suggestions and drops what is malformed',
     }],
   }).sections
   assert.deepEqual(section.comments, [
-    { id: 'c1', body: 'Too thin.', quote: 'peak', category: 'missing-evidence', status: 'open', createdAt: 'x' },
-    { id: 'c2', body: 'Done.', quote: null, category: null, status: 'resolved', createdAt: '' },
+    { id: 'c1', body: 'Too thin.', quote: 'peak', category: 'missing-evidence', status: 'open', byReviewer: false, createdAt: 'x' },
+    { id: 'c2', body: 'Done.', quote: null, category: null, status: 'resolved', byReviewer: false, createdAt: '' },
   ])
   assert.equal(section.suggestions.length, 1)
   const [suggestion] = section.suggestions
@@ -200,4 +206,68 @@ test('a section keeps its latest rewrite; the page reloads itself only while one
   assert.equal(rewriteRunning(view), true)
   assert.match(rewriteStatusText(view.sections[0].rewrite), /^Waiting on downloads for 1 run…/)
   assert.equal(rewriteStatusText(done), '')
+})
+
+const conflictRaw = (overrides = {}) => ({
+  section_id: 's1', other_section_id: 's2', quote: 'on June 7', other_quote: 'on June 6',
+  reason: 'Different arrival dates.', comment_id: 'c1', rewrite_id: 'rwr_1', note: null, ...overrides,
+})
+
+test('a review keeps its status and conflicts and drops what is malformed', () => {
+  const view = normalizeDocumentView({ id: 'd', sections: [], review: {
+    id: 'rvw_1', status: 'reviewing', reason: '', conflicts: [conflictRaw(), { quote: 'no section' }, null],
+  } })
+  assert.deepEqual(view.review, {
+    id: 'rvw_1', status: 'reviewing', active: true, reason: null,
+    conflicts: [{
+      sectionId: 's1', otherSectionId: 's2', quote: 'on June 7', otherQuote: 'on June 6', reason: 'Different arrival dates.',
+      commentId: 'c1', rewriteId: 'rwr_1', note: null,
+    }],
+  })
+  assert.equal(normalizeDocumentView({ sections: [] }).review, null)
+  assert.equal(normalizeReview({ id: 'rvw_1', status: 'thinking' }), null)
+  assert.equal(normalizeReview({ id: 'rvw_1', status: 'done' }).active, false)
+})
+
+test('a disagreement raised on both its sections counts once', () => {
+  const review = normalizeReview({ id: 'rvw_1', status: 'done', conflicts: [
+    conflictRaw({ note: 'Not sure' }),
+    conflictRaw({ section_id: 's2', other_section_id: 's1', quote: 'on June 6', other_quote: 'on June 7', note: 'Not sure' }),
+    conflictRaw({ quote: 'PM2.5 exceeded', other_quote: 'stayed below' }),
+  ] })
+  assert.equal(reviewDisagreements(review).length, 2)
+  assert.equal(reviewSummary(review), "Review found 2 disagreements; the reviewer's comments are on the sections below.")
+})
+
+test('the review summary says how it went', () => {
+  const summary = (status, extra = {}) => reviewSummary(normalizeReview({ id: 'rvw_1', status, ...extra }))
+  assert.match(summary('reviewing'), /^Reviewing the sections/)
+  assert.equal(summary('done'), 'Review finished: no statements disagree.')
+  assert.equal(summary('done', { conflicts: [conflictRaw()] }), "Review found 1 disagreement; the reviewer's comments are on the sections below.")
+  assert.equal(summary('failed', { reason: 'The reviewer could not be reached.' }), 'The reviewer could not be reached.')
+  assert.equal(summary('cancelled'), 'Review stopped. Any comments it left stay.')
+  assert.equal(reviewSummary(null), '')
+})
+
+test('reviewer comments are marked and labelled, and people cannot pick the review category', () => {
+  const [section] = normalizeDocumentView({ sections: [{ id: 's', comments: [
+    { id: 'c1', body: 'Disagrees.', category: 'inconsistent', author_kind: 'reviewer', status: 'open' },
+  ] }] }).sections
+  assert.equal(section.comments[0].byReviewer, true)
+  assert.equal(section.comments[0].category, 'inconsistent')
+  assert.equal(categoryLabel('inconsistent'), 'Disagrees with another section')
+  assert.ok(!COMMENT_CATEGORIES.some(([value]) => value === 'inconsistent'))
+})
+
+test('a review is started and stopped at its routes', async () => {
+  const sent = []
+  const fetcher = async (url, options) => {
+    sent.push([url, options?.method])
+    if (url.endsWith('/review')) return reply({ detail: 'This document already has a review under way.' }, { ok: false, status: 409 })
+    return reply({ id: 'rvw_1', status: 'cancelled', conflicts: [] })
+  }
+  await assert.rejects(startReview({ apiBase: '/api', documentId: 'd 1', fetcher }), /already has a review under way/)
+  const stopped = await cancelReview({ apiBase: '/api', documentId: 'd 1', reviewId: 'rvw_1', fetcher })
+  assert.equal(stopped.status, 'cancelled')
+  assert.deepEqual(sent, [['/api/documents/d%201/review', 'POST'], ['/api/documents/d%201/reviews/rvw_1/cancel', 'POST']])
 })

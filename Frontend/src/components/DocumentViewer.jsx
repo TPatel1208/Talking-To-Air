@@ -6,9 +6,11 @@ import { fetchDocumentDocx } from '../utils/documentDownload.js'
 import {
   COMMENT_CATEGORIES,
   FIGURE_LOAD_MARGIN,
+  REVIEW_POLL_MS,
   REWRITE_POLL_MS,
   addComment,
   answerRewrite,
+  cancelReview,
   cancelRewrite,
   categoryLabel,
   decideSuggestion,
@@ -16,9 +18,12 @@ import {
   fetchDocumentView,
   findingSource,
   resolveComment,
+  reviewDisagreements,
+  reviewSummary,
   rewriteFromComment,
   rewriteRunning,
   rewriteStatusText,
+  startReview,
   updatedLabel,
 } from '../utils/documentView.js'
 import { saveBlob } from '../utils/saveBlob.js'
@@ -316,6 +321,7 @@ function CommentItem({ documentId, sectionId, comment, rewriting, onChanged }) {
   const resolved = comment.status === 'resolved'
   return (
     <div style={{ padding: '6px 0', borderTop: '1px solid #E1E4E8', opacity: resolved ? 0.7 : 1 }}>
+      {comment.byReviewer && <span style={{ ...chipStyle, background: '#DDF4FF', color: '#0a3069' }}>Reviewer</span>}
       {comment.category && <span style={chipStyle}>{categoryLabel(comment.category)}</span>}
       {resolved && <span style={chipStyle}>Resolved</span>}
       {comment.quote && <div style={quoteStyle}>“{comment.quote}”</div>}
@@ -508,7 +514,7 @@ function DocumentSection({ documentId, section, scrollRoot, note, onChanged, loa
   const [savedVersion, setSavedVersion] = useState(0)
   const reloading = !editing && loading && savedVersion > (section.version ?? 0)
   return (
-    <section style={{ marginBottom: '22px' }}>
+    <section id={sectionAnchor(section.id)} style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
         <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
         {editing
@@ -550,6 +556,95 @@ function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
   )
 }
 
+function sectionAnchor(sectionId) {
+  return `document-section-${sectionId}`
+}
+
+function SectionLink({ section }) {
+  if (!section) return <span>a removed section</span>
+  return (
+    <button
+      type="button" onClick={() => document.getElementById(sectionAnchor(section.id))?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+      style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', fontWeight: 700, color: '#0f766e', cursor: 'pointer' }}
+    >{section.number} {section.title}</button>
+  )
+}
+
+// The latest consistency review: under way with Stop, or how it ended and the disagreements it found.
+function ReviewBanner({ view, onChanged, onDismiss }) {
+  const review = view.review
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const sections = Object.fromEntries(view.sections.map(s => [s.id, s]))
+  const found = review.status === 'done' ? reviewDisagreements(review) : []
+
+  async function stop() {
+    setBusy(true)
+    setError(null)
+    try {
+      await cancelReview({ apiBase: API_BASE, documentId: view.id, reviewId: review.id, fetcher: apiFetch })
+      onChanged()
+    } catch (failure) {
+      setError(failure.message || 'Stopping the review failed')
+    }
+    setBusy(false)
+  }
+
+  const failed = review.status === 'failed'
+  return (
+    <div role={failed ? 'alert' : 'status'} style={{
+      ...(review.active || found.length ? suggestionStyle : reviewStyle), maxWidth: '780px', margin: '0 auto 12px', boxSizing: 'border-box',
+      color: failed ? 'var(--error)' : undefined,
+    }}>
+      <div style={{ ...rowStyle, marginTop: 0, alignItems: 'flex-start' }}>
+        <span style={{ flex: 1, minWidth: 0 }}>{reviewSummary(review)}</span>
+        {review.active
+          ? <button type="button" onClick={stop} disabled={busy} style={smallButtonStyle}>{busy ? 'Stopping…' : 'Stop'}</button>
+          : <button type="button" onClick={onDismiss} aria-label="Hide the review" title="Hide" style={{ ...smallButtonStyle, border: 'none', background: 'none' }}>✕</button>}
+      </div>
+      {review.status === 'done' && review.reason && <div style={{ marginTop: '4px', color: '#57606a' }}>{review.reason}</div>}
+      {found.length > 0 && (
+        <ul style={{ margin: '8px 0 0', paddingLeft: '18px' }}>
+          {found.map((c, i) => (
+            <li key={i} style={{ marginTop: i ? '6px' : 0 }}>
+              <SectionLink section={sections[c.sectionId]} /> says “{c.quote}”; <SectionLink section={sections[c.otherSectionId]} /> says “{c.otherQuote}”.
+              {c.reason && <span style={{ color: '#57606a' }}> {c.reason}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+    </div>
+  )
+}
+
+// Starts a review of every section for statements that disagree; its progress shows in the banner.
+function ReviewButton({ documentId, review, disabled, onStarted }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  async function start() {
+    setBusy(true)
+    setError(null)
+    try {
+      await startReview({ apiBase: API_BASE, documentId, fetcher: apiFetch })
+      onStarted()
+    } catch (failure) {
+      setError(failure.message || 'Starting the review failed')
+    }
+    setBusy(false)
+  }
+  const active = !!review?.active
+  return (
+    <>
+      {error && <span role="alert" style={{ fontSize: '11px', color: 'var(--error)', maxWidth: '320px' }}>{error}</span>}
+      <button
+        type="button" onClick={start} disabled={disabled || busy || active} style={smallButtonStyle}
+        title="Check every section for statements that disagree with another section"
+      >{busy ? 'Starting…' : active ? 'Reviewing…' : 'Review'}</button>
+    </>
+  )
+}
+
 function DownloadButton({ documentId, title }) {
   const [state, setState] = useState('')
   async function download() {
@@ -572,7 +667,8 @@ function DownloadButton({ documentId, title }) {
   )
 }
 
-/* A document in the centre pane: a bar with Refresh and Download Word over the scrolling page, where each section
+/* A document in the centre pane: a bar with Refresh, Review and Download Word over the scrolling page. Review checks
+   the sections for statements that disagree, leaving reviewer comments and drafting fixes; each section
    takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
    when a run has a question), and shows suggested rewrites to accept or reject. */
 export default function DocumentViewer({ documentId, title }) {
@@ -597,14 +693,18 @@ export default function DocumentViewer({ documentId, title }) {
   }, [documentId, key])
 
   const view = loaded.view?.id === documentId ? loaded.view : null
+  const reviewing = !loading && !!view?.review?.active
   const running = !loading && rewriteRunning(view)
+  // The review whose banner the person hid; a newer review shows again.
+  const [hiddenReview, setHiddenReview] = useState(null)
+  const review = view?.review && view.review.id !== hiddenReview ? view.review : null
 
-  // While a rewrite works on its own, the page reloads every so often to show how it is going.
+  // While a review or rewrite works on its own, the page reloads every so often to show how it is going.
   useEffect(() => {
-    if (!running) return undefined
-    const timer = setTimeout(() => setNonce(n => n + 1), REWRITE_POLL_MS)
+    if (!running && !reviewing) return undefined
+    const timer = setTimeout(() => setNonce(n => n + 1), reviewing ? REVIEW_POLL_MS : REWRITE_POLL_MS)
     return () => clearTimeout(timer)
-  }, [running, key])
+  }, [running, reviewing, key])
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -616,10 +716,14 @@ export default function DocumentViewer({ documentId, title }) {
           {loading ? 'Loading…' : updatedLabel(view?.updatedAt)}
         </span>
         <button type="button" onClick={() => setNonce(n => n + 1)} disabled={loading} style={smallButtonStyle}>Refresh</button>
+        <ReviewButton documentId={documentId} review={view?.review} disabled={!view} onStarted={() => setNonce(n => n + 1)} />
         <DownloadButton documentId={documentId} title={view?.title || title} />
       </div>
       <div ref={scrollRoot} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '22px', background: 'var(--bg-secondary)' }}>
         {loaded.error && !loading && <div role="alert" style={{ ...noticeStyle, maxWidth: '780px', margin: '0 auto 12px' }}>{loaded.error}</div>}
+        {view && review && (
+          <ReviewBanner key={review.id} view={view} onChanged={() => setNonce(n => n + 1)} onDismiss={() => setHiddenReview(review.id)} />
+        )}
         {view && <DocumentBody view={view} scrollRoot={scrollRoot} notes={notes} onChanged={changed} loading={loading} />}
       </div>
     </div>

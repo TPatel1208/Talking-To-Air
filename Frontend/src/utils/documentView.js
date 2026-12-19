@@ -97,7 +97,9 @@ export const COMMENT_CATEGORIES = [
   ['wording', 'Wording'],
   ['other', 'Other'],
 ]
-const CATEGORY_LABELS = Object.fromEntries(COMMENT_CATEGORIES)
+// Only a review raises this one, so it is not offered when a person comments.
+const REVIEW_CATEGORY = ['inconsistent', 'Disagrees with another section']
+const CATEGORY_LABELS = Object.fromEntries([...COMMENT_CATEGORIES, REVIEW_CATEGORY])
 
 export function categoryLabel(category) {
   return CATEGORY_LABELS[category] || ''
@@ -110,6 +112,7 @@ function normalizeComment(comment) {
     quote: typeof comment.quote === 'string' && comment.quote ? comment.quote : null,
     category: CATEGORY_LABELS[comment.category] ? comment.category : null,
     status: comment.status === 'resolved' ? 'resolved' : 'open',
+    byReviewer: comment.author_kind === 'reviewer',
     createdAt: text(comment.created_at),
   }
 }
@@ -166,6 +169,56 @@ export function rewriteStatusText(rewrite) {
   }
 }
 
+const REVIEW_STATUSES = ['reviewing', 'done', 'failed', 'cancelled']
+const orNull = value => (typeof value === 'string' && value ? value : null)
+
+// The document's latest consistency review, or null.
+export function normalizeReview(raw) {
+  if (!withId(raw) || !REVIEW_STATUSES.includes(raw.status)) return null
+  return {
+    id: raw.id,
+    status: raw.status,
+    active: raw.status === 'reviewing',
+    reason: orNull(raw.reason),
+    conflicts: list(raw.conflicts).filter(c => c && typeof c.section_id === 'string').map(c => ({
+      sectionId: c.section_id,
+      otherSectionId: text(c.other_section_id),
+      quote: text(c.quote),
+      otherQuote: text(c.other_quote),
+      reason: text(c.reason),
+      commentId: orNull(c.comment_id),
+      rewriteId: orNull(c.rewrite_id),
+      note: orNull(c.note),
+    })),
+  }
+}
+
+// How often the page reloads while a review is under way; it is one model call, so it ends within a minute or two.
+export const REVIEW_POLL_MS = 5000
+
+// The review's disagreements, each once: one the reviewer could not settle is raised on both of its sections.
+export function reviewDisagreements(review) {
+  const seen = new Set()
+  return list(review?.conflicts).filter(c => {
+    const sides = [[c.sectionId, c.quote], [c.otherSectionId, c.otherQuote]].map(side => JSON.stringify(side)).sort()
+    const key = sides.join('|')
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+// The line the review banner leads with.
+export function reviewSummary(review) {
+  if (!review) return ''
+  if (review.status === 'reviewing') return 'Reviewing the sections for statements that disagree… this takes a minute or two; you can leave this page.'
+  if (review.status === 'cancelled') return 'Review stopped. Any comments it left stay.'
+  if (review.status === 'failed') return review.reason || 'The review failed.'
+  const count = reviewDisagreements(review).length
+  if (count === 0) return 'Review finished: no statements disagree.'
+  return `Review found ${count === 1 ? '1 disagreement' : `${count} disagreements`}; the reviewer's comments are on the sections below.`
+}
+
 // The /view response as the viewer renders it; anything malformed is dropped.
 export function normalizeDocumentView(raw) {
   return {
@@ -184,6 +237,7 @@ export function normalizeDocumentView(raw) {
       suggestions: list(section.suggestions).filter(withId).map(normalizeSuggestion),
       rewrite: normalizeRewrite(section.rewrite),
     })),
+    review: normalizeReview(raw?.review),
   }
 }
 
@@ -254,6 +308,16 @@ export async function cancelRewrite({ apiBase, documentId, rewriteId, fetcher })
 export async function decideSuggestion({ apiBase, documentId, suggestionId, accept, fetcher }) {
   const url = `${documentPath(apiBase, documentId)}/suggestions/${encodeURIComponent(suggestionId)}/${accept ? 'accept' : 'reject'}`
   return fetchJson(fetcher, url, accept ? 'Accepting the suggestion' : 'Rejecting the suggestion', post())
+}
+
+// Starts a consistency review in the background; the review as normalizeReview gives it.
+export async function startReview({ apiBase, documentId, fetcher }) {
+  return normalizeReview(await fetchJson(fetcher, `${documentPath(apiBase, documentId)}/review`, 'Starting the review', post()))
+}
+
+export async function cancelReview({ apiBase, documentId, reviewId, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/reviews/${encodeURIComponent(reviewId)}/cancel`
+  return normalizeReview(await fetchJson(fetcher, url, 'Stopping the review', post()))
 }
 
 // The user's documents, newest first, as {id, title, updatedAt} rows.
