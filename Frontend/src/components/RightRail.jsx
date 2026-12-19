@@ -1,3 +1,5 @@
+import { RIGHT_RAIL_WIDTH } from '../utils/columnWidths.js'
+
 // The folded right panel: one icon per tab, each opening the panel on that tab.
 const RAIL_ITEMS = [
   {
@@ -22,7 +24,6 @@ const RAIL_ITEMS = [
   },
 ]
 
-const RIGHT_RAIL_WIDTH = 44
 
 export default function RightRail({ onSelectTab, hasRunningJobs = false }) {
   return (

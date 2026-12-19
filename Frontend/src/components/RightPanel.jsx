@@ -1,3 +1,4 @@
+import { RIGHT_PANEL_WIDTH } from '../utils/columnWidths.js'
 import DiscoveryPane from './DiscoveryPane'
 import JobsPanel from './JobsPanel'
 import DiscoverJobsControl from './DiscoverJobsControl'
@@ -27,7 +28,7 @@ export default function RightPanel({
 
   return (
     <div style={{
-      width:         '308px',
+      width:         `${RIGHT_PANEL_WIDTH}px`,
       flexShrink:    0,
       borderLeft:    '1px solid var(--border)',
       background:    isActive ? 'var(--bg-card)' : 'var(--bg-primary)',

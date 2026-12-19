@@ -1,3 +1,4 @@
+import { SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH } from '../utils/columnWidths.js'
 import { useMemo, useState } from 'react'
 import ConnectorsPanel from './ConnectorsPanel'
 import DocumentsPanel from './DocumentsPanel.jsx'
@@ -199,7 +200,7 @@ export default function SessionSidebar({
   if (collapsed) {
     return (
       <div style={{
-        width:         '60px',
+        width:         `${SIDEBAR_COLLAPSED_WIDTH}px`,
         flexShrink:    0,
         background:    'var(--bg-card)',
         borderRight:   '1px solid var(--border)',
@@ -324,7 +325,7 @@ export default function SessionSidebar({
 
   return (
     <div style={{
-      width:         '232px',
+      width:         `${SIDEBAR_WIDTH}px`,
       flexShrink:    0,
       background:    'var(--bg-card)',
       borderRight:   '1px solid var(--border)',

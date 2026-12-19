@@ -99,13 +99,13 @@ const FINISHED = 'finished'
 const NON_CALL_STAGES = new Set(['working', 'queued', 'running', FINISHED, 'explore'])
 
 // Whether a status frame's stage names a tool call.
-export function isCallStage(stage) {
+function isCallStage(stage) {
   return typeof stage === 'string' && stage !== ''
     && !NON_CALL_STAGES.has(stage) && !stage.startsWith(WORKFLOW_PREFIX)
 }
 
 // A readable label for a call's stage, falling back to its last name segment.
-export function callLabel(stage) {
+function callLabel(stage) {
   return stageLabel(stage) || humanize(String(stage || '').split('.').pop()) || String(stage || '')
 }
 

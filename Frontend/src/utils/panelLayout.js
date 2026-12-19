@@ -1,13 +1,8 @@
-// The widths below which the output column stops being able to answer honestly.
+// The widths below which the output panel stops being able to answer honestly.
+// With no floor, a narrow viewport squeezes the panel (and its map) to 0 px,
+// since the sidebar and the right panel are fixed-width.
 //
-// Measured live at a 556 px viewport with the sessions, chat and jobs panels
-// open: the output panel rendered 0 px wide and was pushed off-screen at
-// left: 634, and `.maplibregl-map` measured 0 px with it. The three side panels
-// are all fixed-width and `flexShrink: 0` (232 + 380 + 308 = 920 px), so the
-// output panel is the ONLY child that can absorb a narrow viewport -- and with
-// `minWidth: 0` it absorbed all of it.
-//
-// These are floors, not sizes. Above them the panel flexes as it always did.
+// These are floors, not sizes. Above them the panel flexes.
 
 // The scrub track's own floor. Below this an interactive control cannot
 // honestly answer: 260 px over a 49-stop axis is 5.3 px per stop, which is the

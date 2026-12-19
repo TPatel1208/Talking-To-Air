@@ -29,11 +29,11 @@ import {
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { chatPath, documentPath, parseAppPath } from './utils/appRoutes'
+import { CHAT_MIN_WIDTH, paneFitsBeside } from './utils/columnWidths'
 import { API_BASE } from './config.js'
 import { windowPhrase } from './utils/dateWindow.js'
 
 // The chat column's floor; the artifact pane and side panels take the rest.
-const CHAT_MIN_WIDTH = 360
 
 // There is deliberately no token key here. supabase-js owns session
 // persistence and refresh; a second copy of the token in our own
@@ -323,11 +323,16 @@ export function AuthenticatedApp({ user, onLogout }) {
   // in response happens before this one is committed -- no cascading render,
   // and no frame painted with the stale focus.
   const [prevLoading, setPrevLoading] = useState(loading)
+  // Whether the pane's current output came from a settling turn, not the user.
+  const [focusFromTurn, setFocusFromTurn] = useState(false)
   if (prevLoading !== loading) {
     const settledFocus = turnCompletionFocus(prevLoading, loading, messages)
     setPrevLoading(loading)
     // A null result means "leave focus alone" -- see turnFocus.js.
-    if (settledFocus) setFocusedOutput(settledFocus)
+    if (settledFocus) {
+      setFocusedOutput(settledFocus)
+      setFocusFromTurn(true)
+    }
   }
 
   // Compare mode: off | choosing-count | active. Pure in-memory state,
@@ -417,13 +422,27 @@ export function AuthenticatedApp({ user, onLogout }) {
 
   // The artifact pane shows beside the chat while an output is focused or compare is on.
   // Opening it folds the right panel to its rail (see rightSideLayout.js); closing it drops Widen.
+  // Opened by the user in a window too narrow for the chat and the pane side by
+  // side, it opens widened. One a turn opened stays beside the chat, which
+  // holds the reply. Resizing alone never changes either.
   const paneOpen = isPaneOpen(focusedOutput, compareMode)
-  const [paneWidened, setPaneWidened] = useState(false)
+  const opensWidened = (rightTab) => !paneFitsBeside({
+    rowWidth: window.innerWidth,
+    sidebarCollapsed: sessionsCollapsed,
+    rightPanelOpen: rightTab !== null,
+  })
+  const [paneWidened, setPaneWidened] = useState(() => paneOpen && opensWidened(rightTabWhenPaneOpens(rightPanelTab)))
   const [prevPaneOpen, setPrevPaneOpen] = useState(paneOpen)
   if (prevPaneOpen !== paneOpen) {
     setPrevPaneOpen(paneOpen)
-    if (paneOpen) setRightPanelTab(tab => rightTabWhenPaneOpens(tab))
-    else setPaneWidened(false)
+    if (paneOpen) {
+      const rightTab = rightTabWhenPaneOpens(rightPanelTab)
+      setRightPanelTab(rightTab)
+      if (!focusFromTurn && opensWidened(rightTab)) setPaneWidened(true)
+    } else {
+      setPaneWidened(false)
+      setFocusFromTurn(false)
+    }
   }
   const togglePaneWidened = useCallback(() => setPaneWidened(v => !v), [])
 
@@ -517,11 +536,10 @@ export function AuthenticatedApp({ user, onLogout }) {
 
   return (
     // Horizontally scrollable, not clipped. The sidebar, the chat's floor, the
-    // pane's floor and the right panel are all fixed, so a narrow viewport has
-    // genuinely more content than width; scrolling keeps every column
-    // reachable, where `overflow: hidden` would make one invisible. Nothing
-    // auto-collapses at a breakpoint, so the layout only moves when the user
-    // moves it.
+    // pane's floor and the right panel are all fixed, so a narrow viewport can
+    // have more content than width; scrolling keeps every column reachable,
+    // where `overflow: hidden` would make one invisible. Nothing collapses at a
+    // breakpoint: the layout only moves when the user opens or toggles something.
     <div style={{
       display:    'flex',
       height:     '100%',

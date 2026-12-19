@@ -9,6 +9,7 @@ const fixtures = vi.hoisted(() => {
   const table = { id: 'a1', type: 'table', title: 'Monitor readings, Houston', columns: [], rows: [] }
   return {
     table,
+    loading: false,
     switchSession: vi.fn(),
     newSession: vi.fn(),
     documents: [{ id: 'd1', title: 'July NO2 report', updated_at: '2026-12-01T00:00:00Z' }],
@@ -22,7 +23,7 @@ const fixtures = vi.hoisted(() => {
 vi.mock('../../src/hooks/useChat', () => ({
   useChat: () => ({
     messages: fixtures.messages,
-    loading: false,
+    loading: fixtures.loading,
     error: null,
     historyError: null,
     threadId: 't1',
@@ -85,6 +86,7 @@ function renderShell(path = '/chat/t1') {
 const currentPath = () => screen.getByRole('status', { name: 'Current path' }).textContent
 
 beforeEach(() => {
+  fixtures.loading = false
   window.localStorage.clear()
   fixtures.switchSession.mockClear()
   fixtures.newSession.mockClear()
@@ -265,5 +267,46 @@ describe('history', () => {
     await act(() => navigateTo(-1))
     expect(currentPath()).toBe('/chat/t1')
     expect(pane()).not.toBeInTheDocument()
+  })
+})
+
+describe('narrow window', () => {
+  // Too narrow for the sidebar, the chat and the pane side by side.
+  const narrow = () => vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(800)
+
+  it('an output the user opens takes the centre, and Narrow brings the chat back', async () => {
+    narrow()
+    const user = renderShell()
+    await user.click(screen.getByRole('button', { name: 'Open Monitor readings, Houston' }))
+    expect(pane()).toBeInTheDocument()
+    expect(composer()).not.toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Narrow panel' }))
+    expect(composer()).toBeVisible()
+  })
+
+  it('an output a finishing turn opens stays beside the chat', () => {
+    narrow()
+    fixtures.loading = true
+    const onLogout = vi.fn()
+    const app = () => (
+      <MemoryRouter initialEntries={['/chat/t1']}>
+        <AuthenticatedApp user={{ email: 'tester@example.test' }} onLogout={onLogout} />
+      </MemoryRouter>
+    )
+    const { rerender } = render(app())
+    expect(pane()).not.toBeInTheDocument()
+
+    fixtures.loading = false
+    rerender(app())
+    expect(pane()).toBeInTheDocument()
+    expect(composer()).toBeVisible()
+  })
+
+  it('a wide window keeps the chat beside the pane', async () => {
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1440)
+    const user = renderShell()
+    await user.click(screen.getByRole('button', { name: 'Open Monitor readings, Houston' }))
+    expect(composer()).toBeVisible()
   })
 })

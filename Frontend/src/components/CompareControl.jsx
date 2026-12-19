@@ -21,8 +21,8 @@ const cancelChooserStyle = {
 }
 
 // Compare control: idle "Compare" button -> inline 2/3/4 chooser ->
-// active status + exit. Lives in the output panel header regardless of
-// which body is currently rendered (empty state, single output, or grid).
+// active status + exit. Sits in the chat header while the artifact pane is
+// closed, and in the pane's header while it is open.
 export default function CompareControl({ compareMode, compareCount, filledCount, onStart, onCancelChoosing, onPickCount, onExit }) {
   if (compareMode === 'choosing-count') {
     return (
