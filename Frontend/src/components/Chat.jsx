@@ -7,7 +7,7 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { starterMessage } from '../utils/starterPrompts'
 import CardPreview from './CardPreview.jsx'
-import { compactDateRange } from '../utils/displayFormat.js'
+import { outputLabel } from '../utils/outputList.js'
 import { compareBadgeLabel, isChartComparable, isSelectionFull, slotIndexOf } from '../utils/compareMode'
 import { reachableArtifacts } from '../utils/artifactReachability'
 import VariableChoicePicker from './VariableChoicePicker'
@@ -18,35 +18,16 @@ import DocumentActions from './DocumentActions'
 import { answerBadge, modeBadge } from '../utils/resultMode'
 import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
-import { isGroundMapArtifact } from '../utils/groundMap.js'
+import { visiblePrompts } from '../utils/answeredPrompts.js'
 import { activateOnKey } from '../utils/keyboard.js'
+import AgentSteps from './AgentSteps.jsx'
+import { liveActivity } from '../utils/agentActivity.js'
 
 // Messages and the composer share one centred column.
 const CHAT_COLUMN_MAX_WIDTH = 760
 
-const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', table: 'Table' }
-
-function outputLabel(item) {
-  if (item.kind === 'chart') {
-    const chart = item.data
-    const p = chart.provenance || {}
-    const dateRange = compactDateRange(p.start_date, p.end_date)
-    return {
-      title: chart.title || p.variable || chart.variable || 'Output',
-      subtitle: [p.region_name, dateRange].filter(Boolean).join(' · '),
-    }
-  }
-  const artifact = item.data
-  const rowCount = artifact.rows?.length || artifact.row_count
-  let subtitle = TYPE_LABEL[artifact.type] || artifact.type
-  if (rowCount) {
-    subtitle = isGroundMapArtifact(artifact) ? `Map · ${rowCount} monitors` : `Table · ${rowCount} rows`
-  }
-  return { title: artifact.title || 'Output', subtitle }
-}
-
-/* ── Compact output card — click opens the full view in the central
-    OutputPanel, or (while compare mode is active) toggles slot membership.
+/* ── Compact output card — click opens the full view in the artifact
+    pane, or (while compare mode is active) toggles slot membership.
     `inert` cards (wrong chart type while comparing) are dimmed and
     unclickable; `slotBadge` shows which comparison slot a card occupies. ── */
 function OutputCard({ item, active, inert, slotBadge, onClick }) {
@@ -121,29 +102,33 @@ function LoadingMessage({ statusMessage, workflowStage, startedAt }) {
         </svg>
       </div>
 
-      <div style={{
-        maxWidth: '78%', padding: '10px 14px',
-        borderRadius: '14px 14px 14px 4px',
-        background: 'var(--bg-card)', border: '1px solid var(--border)',
-        fontSize: '13px', lineHeight: '1.6', minWidth: '72px',
-      }}>
-        {hasWorkflowStrip ? (
-          <WorkflowStrip workflowStage={workflowStage} startedAt={startedAt} />
-        ) : cleanStatusMessage(statusMessage) ? (
-          <div style={{ color: 'var(--text-muted)', fontSize: '12px', lineHeight: 1.45 }}>
-            {cleanStatusMessage(statusMessage)}
-          </div>
-        ) : (
-          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-            {[0, 1, 2].map(i => (
-              <div key={i} style={{
-                width: '5px', height: '5px', borderRadius: '50%',
-                background: 'var(--text-muted)',
-                animation: `wm-bounce 1.2s ease-in-out ${i * 0.2}s infinite`,
-              }}/>
-            ))}
-          </div>
-        )}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '78%', minWidth: 0 }}>
+        <div style={{
+          padding: '10px 14px',
+          borderRadius: '14px 14px 14px 4px',
+          background: 'var(--bg-card)', border: '1px solid var(--border)',
+          fontSize: '13px', lineHeight: '1.6', minWidth: '72px', alignSelf: 'flex-start',
+        }}>
+          {hasWorkflowStrip ? (
+            <WorkflowStrip workflowStage={workflowStage} startedAt={startedAt} />
+          ) : cleanStatusMessage(statusMessage) ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '12px', lineHeight: 1.45 }}>
+              {cleanStatusMessage(statusMessage)}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+              {[0, 1, 2].map(i => (
+                <div key={i} style={{
+                  width: '5px', height: '5px', borderRadius: '50%',
+                  background: 'var(--text-muted)',
+                  animation: `wm-bounce 1.2s ease-in-out ${i * 0.2}s infinite`,
+                }}/>
+              ))}
+            </div>
+          )}
+        </div>
+        {/* The tool calls so far, listed as they happen. */}
+        <AgentSteps activity={workflowStage ? liveActivity(workflowStage) : undefined} live />
       </div>
     </div>
   )
@@ -210,6 +195,7 @@ function MessageBubble({
   onReloadSession, onOpenConnectors,
 }) {
   const isUser = msg.role === 'user'
+  const prompts = visiblePrompts(msg, isLatest)
   const comparing = compareMode === 'active'
 
   const handleChartCardClick = (chart) => {
@@ -266,6 +252,9 @@ function MessageBubble({
       {/* Bubble content */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxWidth: '78%', minWidth: 0 }}>
         {!isUser && !msg.isLoading && <ModeBadge badge={answerBadge(msg)} />}
+
+        {/* What the agent did for this reply, one dropdown per run. */}
+        {!isUser && !msg.isLoading && <AgentSteps activity={msg.activity} />}
 
         {(msg.content || isUser) && (
           <div
@@ -411,23 +400,24 @@ function MessageBubble({
           />
         )}
 
+        {/* Prompts belong to the newest reply only: once a later message
+            exists they are answered or stale, and leave the transcript. A
+            reloaded conversation answers a waiting question from the runs panel. */}
         {/* The deterministic variable-choice picker — shown when the
             resolver couldn't confidently choose. Clicking a candidate sends
             its reconstructed prompt through the same path as a typed message. */}
-        {!isUser && !msg.isLoading && !(isLatest && msg.question) && (
+        {prompts.variableChoice && (
           <VariableChoicePicker variableChoice={msg.variableChoice} onSend={onFollowupClick} />
         )}
 
-        {/* The question a paused run waits on, answered directly into the
-            run. Only the newest message offers it: an older one is stale,
-            and a reloaded conversation answers from the runs panel. */}
-        {!isUser && !msg.isLoading && isLatest && msg.question && (
+        {/* The question a paused run waits on, answered directly into the run. */}
+        {prompts.question && (
           <QuestionPicker question={msg.question} onAnswer={onAnswer} />
         )}
 
         {/* Follow-up suggestions grounded in this turn's answer —
             clicking one sends it through the same path as typing. */}
-        {!isUser && !msg.isLoading && (
+        {prompts.followups && (
           <FollowupChips suggestions={msg.suggestedFollowups} onSend={onFollowupClick} />
         )}
       </div>

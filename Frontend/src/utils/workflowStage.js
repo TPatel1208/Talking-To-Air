@@ -4,7 +4,8 @@
 // bit of state the strip renders: current stage, its human label, an
 // optional detail (granule count / percent), whether the strip is active,
 // and the stage a failure happened at (frozen once set, until the next
-// turn's 'done'/new message resets it).
+// turn's 'done'/new message resets it). The turn, each run and each lane
+// also keep an ordered history of the tool calls they made (`calls`).
 
 export const INITIAL_WORKFLOW_STATE = {
   stage: null,
@@ -20,6 +21,10 @@ export const INITIAL_WORKFLOW_STATE = {
   // One row per workflow run or exploration task, keyed by run_id, in order
   // of first appearance.
   runs: [],
+  // The turn's own tool calls, in order (see recordCall for a call's shape).
+  calls: [],
+  // Each lane's tool calls, keyed by lane id, kept beside the lane rows.
+  laneCalls: {},
 }
 
 const STAGE_LABELS = {
@@ -65,7 +70,7 @@ const STAGE_LABELS = {
 
 const WORKFLOW_PREFIX = 'workflow.'
 
-function humanize(name) {
+export function humanize(name) {
   const text = String(name || '').replace(/[_-]+/g, ' ').trim()
   return text ? text.charAt(0).toUpperCase() + text.slice(1) : ''
 }
@@ -89,12 +94,89 @@ export function runIdOf(data) {
 
 const FINISHED = 'finished'
 
-function updateRun(runs, data) {
+// Heartbeats and run announcements: they say a row is alive or name it, not
+// which tool it is calling.
+const NON_CALL_STAGES = new Set(['working', 'queued', 'running', FINISHED, 'explore'])
+
+// Whether a status frame's stage names a tool call.
+export function isCallStage(stage) {
+  return typeof stage === 'string' && stage !== ''
+    && !NON_CALL_STAGES.has(stage) && !stage.startsWith(WORKFLOW_PREFIX)
+}
+
+// A readable label for a call's stage, falling back to its last name segment.
+export function callLabel(stage) {
+  return stageLabel(stage) || humanize(String(stage || '').split('.').pop()) || String(stage || '')
+}
+
+function numericDetail(detail) {
+  if (typeof detail === 'number' && Number.isFinite(detail)) return detail
+  const progress = detail && typeof detail === 'object' ? detail.progress : null
+  return typeof progress === 'number' && Number.isFinite(progress) ? progress : null
+}
+
+// A `finished` frame reports failure in detail.status, or for lanes in its message.
+function finishedFailed(data) {
+  const status = data?.detail && typeof data.detail === 'object' ? data.detail.status : null
+  if (typeof status === 'string') return status === 'failed'
+  return typeof data?.message === 'string' && /^failed\b/i.test(data.message.trim())
+}
+
+function closeCall(call, status, now) {
+  return call.status === 'running' ? { ...call, status, endedAt: now } : call
+}
+
+// The calls with any still running closed as `status` at `now`.
+export function closeRunningCalls(calls, status, now) {
+  return (calls || []).map(call => closeCall(call, status, now))
+}
+
+function replaceLast(calls, call) {
+  return [...calls.slice(0, -1), call]
+}
+
+// Folds one status frame into a row's ordered call history. A call is
+// { stage, label, message, detail, step, status, startedAt, endedAt }:
+// status is running | done | failed, detail a number or null, step the
+// workflow step it ran under or null, times in ms (endedAt null while
+// running). A new call starts when the stage (or workflow step) changes and
+// the previous one closes as done; heartbeat frames are skipped.
+function recordCall(calls = [], data, now) {
+  const stage = data?.stage
+  const last = calls[calls.length - 1]
+  const running = last?.status === 'running' ? last : null
+  if (stage === FINISHED) {
+    return running ? replaceLast(calls, closeCall(running, finishedFailed(data) ? 'failed' : 'done', now)) : calls
+  }
+  if (stage != null && !isCallStage(stage)) return calls
+  const message = cleanStatusMessage(data?.message)
+  const detail = numericDetail(data?.detail)
+  const step = data?.detail && typeof data.detail.step === 'string' ? data.detail.step : null
+  if (running && (stage == null || stage === running.stage) && (step == null || step === running.step)) {
+    return replaceLast(calls, { ...running, message: message || running.message, detail: detail ?? running.detail })
+  }
+  if (stage == null) return calls
+  const closed = running ? replaceLast(calls, closeCall(running, 'done', now)) : calls
+  return [...closed, {
+    stage, label: callLabel(stage), message, detail, step,
+    status: 'running', startedAt: now, endedAt: null,
+  }]
+}
+
+// Sets the running call's progress from a job_progress frame.
+function progressCall(calls = [], progress) {
+  const last = calls[calls.length - 1]
+  return last?.status === 'running' ? replaceLast(calls, { ...last, detail: progress }) : calls
+}
+
+function updateRun(runs, data, now) {
   const runId = runIdOf(data)
   const existing = runs.find(row => row.runId === runId)
   const row = existing || {
     runId, kind: 'task', name: null, version: null, mode: null, objective: null,
     steps: [], step: null, stage: null, message: '', done: false,
+    // The run's tool calls in order; `steps` holds the workflow's declared step names.
+    calls: [],
     // Set while an exploration task waits for a free slot.
     queued: false,
     // The order the run started in, once it has; a queued task has not.
@@ -103,7 +185,7 @@ function updateRun(runs, data) {
     status: null,
   }
   const detail = data.detail && typeof data.detail === 'object' ? data.detail : {}
-  const next = { ...row }
+  const next = { ...row, calls: recordCall(row.calls, data, now) }
   if (data.stage === FINISHED) {
     // The run's closing frame: the row is done and keeps what it was last doing.
     next.done = true
@@ -186,11 +268,26 @@ export function cleanStatusMessage(msg) {
     .trim()
 }
 
-export function applyWorkflowEvent(state, event, data) {
+// Every running call, on the turn, its runs and its lanes, closed as failed.
+function failRunningCalls(state, now) {
+  const laneCalls = {}
+  for (const [lane, calls] of Object.entries(state.laneCalls || {})) {
+    laneCalls[lane] = closeRunningCalls(calls, 'failed', now)
+  }
+  return {
+    ...state,
+    calls: closeRunningCalls(state.calls, 'failed', now),
+    runs: (state.runs || []).map(row => ({ ...row, calls: closeRunningCalls(row.calls, 'failed', now) })),
+    laneCalls,
+  }
+}
+
+// `now` stamps the calls a frame starts or ends; tests pass a fixed clock.
+export function applyWorkflowEvent(state, event, data, now = Date.now()) {
   switch (event) {
     case 'status': {
       if (runIdOf(data) && !data?.lane) {
-        return { ...state, runs: updateRun(state.runs || [], data), active: true }
+        return { ...state, runs: updateRun(state.runs || [], data, now), active: true }
       }
       if (data?.lane) {
         const lanes = updateLane(state.lanes || [], data, row => ({
@@ -201,7 +298,11 @@ export function applyWorkflowEvent(state, event, data) {
           // "Done" or "Failed"); the row stays, so the other lanes still read.
           done: data.stage === 'finished' || row.done,
         }))
-        return { ...state, lanes, active: true }
+        const laneCalls = {
+          ...(state.laneCalls || {}),
+          [data.lane]: recordCall(state.laneCalls?.[data.lane], data, now),
+        }
+        return { ...state, lanes, laneCalls, active: true }
       }
       const message = cleanStatusMessage(data?.message ?? state.label)
       const stage = data?.stage ?? state.stage
@@ -210,14 +311,26 @@ export function applyWorkflowEvent(state, event, data) {
       const detail = stage === 'working'
         ? null
         : (rawDetail != null ? rawDetail : (isNewStage ? null : state.detail))
-      return { ...state, stage, label: message, detail, active: true }
+      return { ...state, stage, label: message, detail, calls: recordCall(state.calls, data, now), active: true }
     }
     case 'job_progress': {
       if (data?.lane && typeof data.progress === 'number') {
-        return { ...state, lanes: updateLane(state.lanes || [], data, () => ({ detail: data.progress })), active: true }
+        const laneCalls = {
+          ...(state.laneCalls || {}),
+          [data.lane]: progressCall(state.laneCalls?.[data.lane], data.progress),
+        }
+        const lanes = updateLane(state.lanes || [], data, () => ({ detail: data.progress }))
+        return { ...state, lanes, laneCalls, active: true }
       }
       if (data && typeof data.progress === 'number') {
-        return { ...state, detail: data.progress, active: true }
+        const runId = runIdOf(data)
+        if (runId && (state.runs || []).some(row => row.runId === runId)) {
+          const runs = state.runs.map(row => (
+            row.runId === runId ? { ...row, calls: progressCall(row.calls, data.progress) } : row
+          ))
+          return { ...state, runs, detail: data.progress, active: true }
+        }
+        return { ...state, detail: data.progress, calls: progressCall(state.calls, data.progress), active: true }
       }
       return state
     }
@@ -228,18 +341,19 @@ export function applyWorkflowEvent(state, event, data) {
       // `active: false` is what the strip actually reads to hide itself.
       return { ...state, active: false }
     case 'error': {
+      const failed = failRunningCalls(state, now)
       // On a laned turn the single-strip stage is only the outer heartbeat;
       // what failed is the lane still running.
       const running = (state.lanes || []).find(row => !row.done)
       if (running) {
-        return { ...state, failedStage: running.stage, failedLane: running.label, active: false }
+        return { ...failed, failedStage: running.stage, failedLane: running.label, active: false }
       }
       const runningRun = failedRun(state.runs || [], data)
       if (runningRun) {
         const { title } = runRowView({ ...runningRun, done: false, queued: false })
-        return { ...state, failedStage: runningRun.stage, failedLane: title, active: false }
+        return { ...failed, failedStage: runningRun.stage, failedLane: title, active: false }
       }
-      return { ...state, failedStage: state.stage, active: false }
+      return { ...failed, failedStage: state.stage, active: false }
     }
     case 'done':
       return { ...INITIAL_WORKFLOW_STATE }

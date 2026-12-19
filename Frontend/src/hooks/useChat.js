@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { createSseParser } from '../utils/sseParser'
 import { applyWorkflowEvent, INITIAL_WORKFLOW_STATE } from '../utils/workflowStage'
+import { activitySnapshot } from '../utils/agentActivity.js'
 import { extractSuggestedFollowups } from '../utils/followups'
 import { hydrateHistoryMessage, normalizeResults } from '../utils/resultMode'
 import { extractVariableChoice } from '../utils/variableChoice'
@@ -234,6 +235,7 @@ export function useChat(onJobProgress) {
             isLoading: false,
             isCancelled: true,
             statusMessage: '',
+            activity: activitySnapshot(msg.workflowStage, 'stopped'),
           }
         : msg
     )))
@@ -458,6 +460,9 @@ export function useChat(onJobProgress) {
           // directly. null when the turn left no run waiting on one.
           question: extractQuestion(data),
           statusMessage: '',
+          // The tool calls the turn made stay on the message after the live
+          // state resets.
+          activity: activitySnapshot(msg.workflowStage, 'done'),
           workflowStage: INITIAL_WORKFLOW_STATE,
           isLoading: false,
         }))
@@ -475,7 +480,10 @@ export function useChat(onJobProgress) {
         // a stopped turn's charts are persisted, and an interrupted
         // one's partial text is still the most it managed to say.
         if (ctx.threadId) clearTurnRecord(window.localStorage, ctx.threadId)
-        queueAssistantUpdate(streamId, msg => terminalMessagePatch(event, data, msg))
+        queueAssistantUpdate(streamId, msg => ({
+          ...terminalMessagePatch(event, data, msg),
+          activity: activitySnapshot(msg.workflowStage, event),
+        }))
       } else if (event === 'error') {
         // The turn's own report of how it failed, and it arrived -- so the
         // reader's catch must not mistake it for the transport going away.
@@ -508,6 +516,8 @@ export function useChat(onJobProgress) {
       isConnectionLost: true,
       isLoading: false,
       statusMessage: '',
+      // The turn is likely still running, so its open call is not marked failed.
+      activity: activitySnapshot(prevMsg.workflowStage, 'interrupted') ?? prevMsg.activity,
       workflowStage: applyWorkflowEvent(prevMsg.workflowStage || INITIAL_WORKFLOW_STATE, 'error', {}),
     }))
   }, [queueAssistantUpdate])
@@ -871,6 +881,7 @@ export function useChat(onJobProgress) {
         isError: true,
         isLoading: false,
         statusMessage: '',
+        activity: activitySnapshot(prevMsg.workflowStage, 'error') ?? prevMsg.activity,
         // The strip shows which stage failed, so the error
         // answer has visible context instead of the progress trail just
         // vanishing.
