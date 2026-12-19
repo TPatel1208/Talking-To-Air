@@ -1,4 +1,4 @@
-"""The document routes: the user's list and the Word download, scoped to the caller."""
+"""The document routes: the user's list, the view, its figures and the Word download, scoped to the caller."""
 import io
 import os
 import sys
@@ -89,9 +89,42 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 404)
         self.assertEqual(other.json(), missing.json())
 
-    async def test_both_routes_need_a_signed_in_user(self):
+    async def test_the_view_shows_the_callers_document_and_hides_anothers(self):
+        document = await self.written("user-a", "Ozone report")
+        response = await self.get(f"/documents/{document.id}/view", self.mine)
+        self.assertEqual(response.status_code, 200)
+        shown = response.json()
+        self.assertEqual((shown["id"], shown["title"]), (document.id, "Ozone report"))
+        [overview] = shown["sections"]
+        self.assertEqual((overview["number"], overview["title"], overview["written"]), (1, "Overview", True))
+        self.assertEqual(overview["blocks"][0]["content"][0]["text"], "Ozone stayed in the good range.")
+        other = await self.get(f"/documents/{document.id}/view", self.theirs)
+        malformed = await self.get("/documents/not-an-id/view", self.mine)
+        self.assertEqual((other.status_code, malformed.status_code), (404, 404))
+
+    async def test_a_figure_that_is_not_there_is_404(self):
         document = await self.written("user-a", "Mine")
-        for path in ("/documents", f"/documents/{document.id}/docx"):
+        [section] = await self.store.sections("user-a", document.id)
+        for path in (
+            f"/documents/{document.id}/sections/{section.id}/figures/0",
+            f"/documents/{document.id}/sections/not-a-section/figures/0",
+            f"/documents/{document.id}/sections/{section.id}/figures/-1",
+        ):
+            response = await self.get(path, self.mine)
+            self.assertEqual(response.status_code, 404, path)
+        stale = await self.get(f"/documents/{document.id}/sections/{section.id}/figures/0?version=7", self.mine)
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("refresh", stale.json()["detail"])
+        theirs = await self.get(f"/documents/{document.id}/sections/{section.id}/figures/0", self.theirs)
+        self.assertEqual(theirs.json(), {"detail": "Document not found"})
+
+    async def test_every_route_needs_a_signed_in_user(self):
+        document = await self.written("user-a", "Mine")
+        [section] = await self.store.sections("user-a", document.id)
+        for path in (
+            "/documents", f"/documents/{document.id}/docx", f"/documents/{document.id}/view",
+            f"/documents/{document.id}/sections/{section.id}/figures/0",
+        ):
             self.assertEqual((await self.get(path)).status_code, 401)
 
     async def test_a_host_without_documents_answers_503(self):

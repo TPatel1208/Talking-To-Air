@@ -69,8 +69,17 @@ from tta_backend.services.connector_credential_service import (
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
 from tta_backend.services.artifact_store import artifact_store
 from tta_backend.harness.handles.payloads import PayloadStore
-from tta_backend.documents.model import DOCUMENT_ID_PATTERN, DocumentNotFound, DocumentStore
+from tta_backend.documents.model import (
+    DOCUMENT_ID_PATTERN,
+    SECTION_ID_PATTERN,
+    Document,
+    DocumentNotFound,
+    DocumentStore,
+    Revision,
+    Section,
+)
 from tta_backend.documents.render_docx import StoresReader, render_docx
+from tta_backend.documents.view import FigureCache, StaleFigure, document_view, figure_view
 from tta_backend.harness.handles.model import is_derived_id
 from tta_backend.services.chart_service import ChartLink, ChartService
 from tta_backend.services.export_service import ExportService, hold_admission, materialize_first_chunk
@@ -1621,24 +1630,76 @@ async def list_documents(request: Request) -> list[dict[str, Any]]:
     ]
 
 
+# Figures the document view drew, shared by every user's requests and keyed by user.
+_document_figures = FigureCache()
+
+
+async def _document_parts(
+    store: DocumentStore, user_id: str, document_id: str,
+) -> tuple[Document, list[Section], dict[str, Revision]]:
+    """The document, its sections and their current revisions; 404 for a missing document and another user's alike."""
+    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    try:
+        return (
+            await store.get_document(user_id, document_id),
+            await store.sections(user_id, document_id),
+            await store.current_revisions(user_id, document_id),
+        )
+    except DocumentNotFound:
+        raise HTTPException(status_code=404, detail="Document not found") from None
+
+
+def _document_reader(host: HarnessChat) -> StoresReader:
+    payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
+    return StoresReader(host.stores, host.chart_service, artifact_store, payloads)
+
+
+@app.get("/documents/{document_id}/view")
+@limiter.limit("60/minute")
+async def view_document(document_id: str, request: Request) -> dict[str, Any]:
+    """The document as the app shows it, figures without their pictures."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    document, sections, revisions = await _document_parts(store, user_id, document_id)
+    with user_id_context(user_id):
+        return await document_view(document, sections, revisions, user_id=user_id, reader=_document_reader(host))
+
+
+@app.get("/documents/{document_id}/sections/{section_id}/figures/{index}")
+@limiter.limit("240/minute")
+async def view_document_figure(
+    document_id: str, section_id: str, index: int, request: Request, version: int | None = None,
+) -> dict[str, Any]:
+    """One figure of a section's current text, its panels drawn for the screen; 409 when ``version`` is not the
+    section's current version, as after the section was rewritten since the page loaded."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    if not SECTION_ID_PATTERN.fullmatch(section_id):
+        raise HTTPException(status_code=404, detail="Figure not found")
+    _, sections, revisions = await _document_parts(store, user_id, document_id)
+    try:
+        with user_id_context(user_id):
+            found = await figure_view(
+                sections, revisions, section_id, index, user_id=user_id, reader=_document_reader(host),
+                cache=_document_figures, version=version,
+            )
+    except StaleFigure:
+        raise HTTPException(status_code=409, detail="This section has changed since the page loaded; refresh to see it.") from None
+    if found is None:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    return found
+
+
 @app.get("/documents/{document_id}/docx")
 @limiter.limit("10/minute")
 async def export_document_docx(document_id: str, request: Request) -> Response:
     """The document as a Word file. A missing document and another user's alike are 404."""
     host, store = _documents_host()
     user_id = request.state.current_user.id
-    if not DOCUMENT_ID_PATTERN.fullmatch(document_id):
-        raise HTTPException(status_code=404, detail="Document not found")
-    try:
-        document = await store.get_document(user_id, document_id)
-        sections = await store.sections(user_id, document_id)
-        revisions = await store.current_revisions(user_id, document_id)
-    except DocumentNotFound:
-        raise HTTPException(status_code=404, detail="Document not found") from None
+    document, sections, revisions = await _document_parts(store, user_id, document_id)
     with user_id_context(user_id):
-        payloads = PayloadStore(host.payload_root) if host.payload_root is not None else None
-        reader = StoresReader(host.stores, host.chart_service, artifact_store, payloads)
-        data = await render_docx(document, sections, revisions, user_id=user_id, reader=reader)
+        data = await render_docx(document, sections, revisions, user_id=user_id, reader=_document_reader(host))
     filename = _safe_artifact_filename(document.title or document.id)
     return Response(
         content=data,
