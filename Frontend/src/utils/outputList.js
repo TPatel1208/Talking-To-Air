@@ -1,5 +1,6 @@
 // The outputs of a chat, for the Artifacts tab.
 import { reachableArtifacts } from './artifactReachability.js'
+import { harnessRunOf } from './chartExport.js'
 import { compactDateRange } from './displayFormat.js'
 import { isGroundMapArtifact } from './groundMap.js'
 
@@ -83,4 +84,17 @@ export function outputLabel(item) {
 // Whether the row offers a CSV download.
 export function canDownloadCsv(item) {
   return item.kind === 'artifact' ? item.data?.id != null : chartKey(item.data) != null
+}
+
+// The download of the result that made an output (a chart or a table), from a
+// reply's downloadableResults; null when that result has none.
+export function downloadForOutput(downloads, output) {
+  const runId = harnessRunOf(output)
+  return runId ? (downloads || []).find(item => item.runId === runId) ?? null : null
+}
+
+// The downloads no output card of the reply carries, listed under it instead.
+export function downloadsWithoutCard(downloads, outputs) {
+  const carried = new Set((outputs || []).map(harnessRunOf).filter(Boolean))
+  return (downloads || []).filter(item => !carried.has(item.runId))
 }

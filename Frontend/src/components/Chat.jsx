@@ -7,15 +7,15 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { starterMessage } from '../utils/starterPrompts'
 import CardPreview from './CardPreview.jsx'
-import { outputLabel } from '../utils/outputList.js'
+import { downloadForOutput, outputLabel } from '../utils/outputList.js'
 import { compareBadgeLabel, isChartComparable, isSelectionFull, slotIndexOf } from '../utils/compareMode'
 import { reachableArtifacts } from '../utils/artifactReachability'
 import VariableChoicePicker from './VariableChoicePicker'
 import QuestionPicker from './QuestionPicker'
 import ModeBadge from './ModeBadge'
-import ResultActions from './ResultActions'
+import ResultActions, { OutputDownloadRow } from './ResultActions'
 import DocumentActions from './DocumentActions'
-import { answerBadge, modeBadge } from '../utils/resultMode'
+import { answerBadge, downloadableResults, modeBadge } from '../utils/resultMode'
 import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
 import { visiblePrompts } from '../utils/answeredPrompts.js'
@@ -84,6 +84,13 @@ function OutputCard({ item, active, inert, slotBadge, onClick }) {
       </div>
     </div>
   )
+}
+
+// A card with its result's download beside it, when that result has one.
+function WithDownload({ downloads, kind, output, children }) {
+  const item = downloadForOutput(downloads, output)
+  if (!item) return children
+  return <OutputDownloadRow item={item} title={outputLabel({ kind, data: output }).title}>{children}</OutputDownloadRow>
 }
 
 /* ── Loading indicator ── */
@@ -196,6 +203,8 @@ function MessageBubble({
 }) {
   const isUser = msg.role === 'user'
   const prompts = visiblePrompts(msg, isLatest)
+  // Each finished result's download, shown beside the card it made.
+  const downloads = downloadableResults(msg.results)
   const comparing = compareMode === 'active'
 
   const handleChartCardClick = (chart) => {
@@ -366,30 +375,36 @@ function MessageBubble({
         {!isUser && (msg.charts?.length > 0 || reachableArtifacts(msg).length > 0) && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
             {msg.charts?.map((chart, i) => (
-              <OutputCard
-                key={`chart-${i}`}
-                item={{ kind: 'chart', data: chart }}
-                active={!comparing && focusedOutput?.kind === 'chart' && focusedOutput.data === chart}
-                inert={comparing && !isChartComparable(chart, compareSelection)}
-                slotBadge={comparing ? compareBadgeLabel(compareSelection, chart) : null}
-                onClick={() => handleChartCardClick(chart)}
-              />
+              <WithDownload key={`chart-${i}`} downloads={downloads} kind="chart" output={chart}>
+                <OutputCard
+                  item={{ kind: 'chart', data: chart }}
+                  active={!comparing && focusedOutput?.kind === 'chart' && focusedOutput.data === chart}
+                  inert={comparing && !isChartComparable(chart, compareSelection)}
+                  slotBadge={comparing ? compareBadgeLabel(compareSelection, chart) : null}
+                  onClick={() => handleChartCardClick(chart)}
+                />
+              </WithDownload>
             ))}
             {reachableArtifacts(msg).map((artifact, i) => (
-              <OutputCard
-                key={artifact.id || `artifact-${i}`}
-                item={{ kind: 'artifact', data: artifact }}
-                active={!comparing && focusedOutput?.kind === 'artifact' && focusedOutput.data === artifact}
-                inert={comparing && !isChartComparable(artifact, compareSelection)}
-                slotBadge={comparing ? compareBadgeLabel(compareSelection, artifact) : null}
-                onClick={() => handleArtifactCardClick(artifact)}
-              />
+              <WithDownload key={artifact.id || `artifact-${i}`} downloads={downloads} kind="artifact" output={artifact}>
+                <OutputCard
+                  item={{ kind: 'artifact', data: artifact }}
+                  active={!comparing && focusedOutput?.kind === 'artifact' && focusedOutput.data === artifact}
+                  inert={comparing && !isChartComparable(artifact, compareSelection)}
+                  slotBadge={comparing ? compareBadgeLabel(compareSelection, artifact) : null}
+                  onClick={() => handleArtifactCardClick(artifact)}
+                />
+              </WithDownload>
             ))}
           </div>
         )}
 
         {!isUser && !msg.isLoading && (
-          <ResultActions results={msg.results} onOpenConnectors={onOpenConnectors} />
+          <ResultActions
+            results={msg.results}
+            onOpenConnectors={onOpenConnectors}
+            carriedOutputs={[...(msg.charts || []), ...reachableArtifacts(msg)]}
+          />
         )}
 
         {!isUser && !msg.isLoading && (
