@@ -213,6 +213,43 @@ class RewriteJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done.status, done.run_ids), ("done", ()))
         self.assertEqual(self.rewrite.await_args.args[2].run_ids, ())
 
+    async def test_a_rewrite_without_fetching_goes_straight_to_the_writer(self):
+        gate = asyncio.Event()
+        writing_seen: list[str] = []
+
+        async def write(context: Any, build_env: Any, ask: Any) -> Rewritten:
+            writing_seen.append((await self.store.get_rewrite(USER, job.id)).status)
+            await gate.wait()
+            return self.made
+
+        self.rewrite.side_effect = write
+        job = await self.jobs.start(USER, self.document.id, self.comment.id, fetch=False)
+        self.assertEqual(job.status, "writing")
+        self.assertEqual((await self.store.get_rewrite(USER, job.id)).status, "writing")
+        gate.set()
+        done = await self.settled(job.id)
+
+        self.assertEqual((done.status, done.suggestion_id, done.reason, done.run_ids), ("done", self.made.suggestion_id, None, ()))
+        self.assertEqual(writing_seen, ["writing"])
+        self.assertEqual(self.supervisor.messages, [])
+        context, _, ask = self.rewrite.await_args.args
+        self.assertEqual((context.identity.conversation_id, ask.comment_id, ask.comment), (CONVERSATION, self.comment.id, self.comment.body))
+        self.assertEqual((ask.run_ids, ask.unavailable), ((), ()))
+
+    async def test_a_rewrite_without_fetching_needs_no_supervisor_that_fetches(self):
+        self.chat.supervisor = object()
+        job = await self.jobs.start(USER, self.document.id, self.comment.id, fetch=False)
+        self.assertEqual((await self.settled(job.id)).status, "done")
+        with self.assertRaises(section_rewrite.RewriteUnavailable):
+            await self.jobs.start(USER, self.document.id, self.comment.id)
+
+    async def test_a_writer_that_makes_no_suggestion_without_fetching_fails_with_its_reason(self):
+        self.rewrite.return_value = Rewritten(run_id="run_" + "1" * 32, suggestion_id=None, reason="Refused twice.")
+        job = await self.jobs.start(USER, self.document.id, self.comment.id, fetch=False)
+        done = await self.settled(job.id)
+        self.assertEqual((done.status, done.reason), ("failed", "Refused twice."))
+        self.assertEqual(self.supervisor.messages, [])
+
     async def test_an_agent_that_fails_is_noted_and_the_section_still_rewritten(self):
         self.supervisor.turn_status = "failed"
         job = await self.jobs.start(USER, self.document.id, self.comment.id)

@@ -9,12 +9,14 @@ import dataclasses
 import datetime
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, get_args
 
+import psycopg.errors
 from psycopg.types.json import Jsonb
 
 from tta_backend.documents.model import (
+    ACTIVE_REVIEW,
     ACTIVE_REWRITE,
     MAX_COMMENT_CHARS,
     MAX_QUOTE_CHARS,
@@ -29,6 +31,12 @@ from tta_backend.documents.model import (
     NotASuggestion,
     Revision,
     RevisionNotFound,
+    ReviewBusy,
+    ReviewClosed,
+    ReviewConflict,
+    ReviewJob,
+    ReviewNotFound,
+    ReviewStatus,
     RewriteBusy,
     RewriteClosed,
     RewriteJob,
@@ -43,6 +51,7 @@ from tta_backend.documents.model import (
     SuggestionStale,
     new_comment_id,
     new_document_id,
+    new_review_id,
     new_revision_id,
     new_rewrite_id,
     new_section_id,
@@ -154,6 +163,43 @@ def _copied(job: RewriteJob) -> RewriteJob:
     return dataclasses.replace(job, question=json.loads(json.dumps(job.question)) if job.question is not None else None)
 
 
+_REVIEW_STATUSES = frozenset(get_args(ReviewStatus))
+_MAX_REVIEW_REASON_CHARS = 4000
+_CONFLICT_FIELDS = tuple(f.name for f in dataclasses.fields(ReviewConflict))
+
+
+def _check_review(
+    status: str, run_id: str | None, versions: Mapping[str, int] | None, conflicts: Sequence[ReviewConflict] | None,
+    reason: str | None,
+) -> None:
+    if status not in _REVIEW_STATUSES:
+        raise ValueError(f"unknown review status: {status!r}")
+    if reason is not None and len(reason) > _MAX_REVIEW_REASON_CHARS:
+        raise ValueError(f"a review's reason holds at most {_MAX_REVIEW_REASON_CHARS} characters")
+    for value in (versions or {}).values():
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("a review's versions are whole numbers")
+    for conflict in conflicts or ():
+        if not isinstance(conflict, ReviewConflict):
+            raise ValueError("a review's conflicts are ReviewConflict values")
+        _check_text(*(getattr(conflict, name) for name in _CONFLICT_FIELDS))
+    _check_text(reason, run_id, *(versions or {}))
+
+
+def _conflict_from_json(data: Mapping[str, Any]) -> ReviewConflict:
+    return ReviewConflict(**{name: data[name] for name in _CONFLICT_FIELDS if name in data})
+
+
+def _review_copy(
+    job: ReviewJob, *, versions: Mapping[str, int] | None = None, conflicts: Sequence[ReviewConflict] | None = None,
+) -> ReviewJob:
+    """The job with its own copy of ``versions`` and the conflicts, so a caller never aliases what is stored."""
+    return dataclasses.replace(
+        job, versions=dict(job.versions if versions is None else versions),
+        conflicts=tuple(job.conflicts if conflicts is None else conflicts),
+    )
+
+
 def _status_for(body: SectionBody, current: SectionStatus) -> SectionStatus:
     """``gap`` for a body that is only gaps, else ``draft``; an empty body is a draft; excluded stays excluded."""
     if current == "excluded":
@@ -179,6 +225,7 @@ class InMemoryDocumentStore:
         # Comments and rewrites in the order they were added.
         self._comments: dict[str, Comment] = {}
         self._rewrites: dict[str, RewriteJob] = {}
+        self._reviews: dict[str, ReviewJob] = {}
 
     def _document(self, user_id: str, document_id: str) -> Document:
         document = self._documents.get(document_id)
@@ -458,6 +505,62 @@ class InMemoryDocumentStore:
             )
         return len(stopped)
 
+    def _review(self, user_id: str, review_id: str) -> ReviewJob:
+        job = self._reviews.get(review_id)
+        if job is None or job.user_id != user_id:
+            raise ReviewNotFound(review_id)
+        try:
+            self._document(user_id, job.document_id)
+        except DocumentNotFound:
+            raise ReviewNotFound(review_id) from None
+        return _review_copy(job)
+
+    async def start_review(self, user_id: str, document_id: str) -> ReviewJob:
+        self._document(user_id, document_id)
+        if any(j.document_id == document_id and j.status in ACTIVE_REVIEW for j in self._reviews.values()):
+            raise ReviewBusy(document_id)
+        now = _now()
+        job = ReviewJob(
+            id=new_review_id(), document_id=document_id, user_id=user_id, status="reviewing",
+            started_at=now, updated_at=now,
+        )
+        self._reviews[job.id] = job
+        return _review_copy(job)
+
+    async def get_review(self, user_id: str, review_id: str) -> ReviewJob:
+        return self._review(user_id, review_id)
+
+    async def reviews(self, user_id: str, document_id: str) -> list[ReviewJob]:
+        self._document(user_id, document_id)
+        return [_review_copy(j) for j in self._reviews.values() if j.document_id == document_id]
+
+    async def update_review(
+        self, user_id: str, review_id: str, status: ReviewStatus, *, run_id: str | None = None,
+        versions: Mapping[str, int] | None = None, conflicts: Sequence[ReviewConflict] | None = None,
+        reason: str | None = None, expect: ReviewStatus | None = None,
+    ) -> ReviewJob:
+        _check_review(status, run_id, versions, conflicts, reason)
+        job = self._review(user_id, review_id)
+        if job.status not in ACTIVE_REVIEW or (expect is not None and job.status != expect):
+            raise ReviewClosed(review_id, job.status)
+        updated = dataclasses.replace(
+            _review_copy(job, versions=versions, conflicts=conflicts), status=status,
+            run_id=job.run_id if run_id is None else run_id, reason=reason, updated_at=_now(),
+        )
+        self._reviews[review_id] = updated
+        return _review_copy(updated)
+
+    async def touch_review(self, user_id: str, review_id: str) -> None:
+        job = self._review(user_id, review_id)
+        if job.status in ACTIVE_REVIEW:
+            self._reviews[review_id] = dataclasses.replace(job, updated_at=_now())
+
+    async def stop_stale_reviews(self, reason: str, *, before: datetime.datetime) -> int:
+        stopped = [j for j in self._reviews.values() if j.status in ACTIVE_REVIEW and j.updated_at < before]
+        for job in stopped:
+            self._reviews[job.id] = dataclasses.replace(job, status="failed", reason=reason, updated_at=_now())
+        return len(stopped)
+
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         _check_text(run_id)
         section = self._section(user_id, section_id)
@@ -550,8 +653,7 @@ _TABLES = (
         quote TEXT,
         author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'reviewer')),
         user_id TEXT NOT NULL,
-        category TEXT CHECK (category IN
-            ('wrong-number', 'wrong-method', 'missing-evidence', 'wording', 'other')),
+        category TEXT,
         body TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
         resolved_by_revision TEXT,
@@ -559,6 +661,21 @@ _TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS section_comments_by_section ON section_comments (section_id, seq)",
+    # Databases made before a category existed hold the shorter list, so the constraint is replaced when it lacks one.
+    f"""
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'section_comments'::regclass AND conname = 'section_comments_category_check'
+              AND pg_get_constraintdef(oid) LIKE '%inconsistent%'
+        ) THEN
+            ALTER TABLE section_comments DROP CONSTRAINT IF EXISTS section_comments_category_check;
+            ALTER TABLE section_comments ADD CONSTRAINT section_comments_category_check
+                CHECK (category IN ({", ".join(f"'{c}'" for c in sorted(get_args(CommentCategory)))}));
+        END IF;
+    END $$
+    """,
     """
     CREATE TABLE IF NOT EXISTS section_rewrites (
         id TEXT PRIMARY KEY,
@@ -581,6 +698,27 @@ _TABLES = (
     """
     CREATE UNIQUE INDEX IF NOT EXISTS section_rewrites_one_active ON section_rewrites (section_id)
     WHERE status IN ('fetching', 'waiting', 'asking', 'writing')
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS document_reviews (
+        id TEXT PRIMARY KEY,
+        seq BIGSERIAL,
+        document_id TEXT NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('reviewing', 'done', 'failed', 'cancelled')),
+        run_id TEXT,
+        versions JSONB NOT NULL DEFAULT '{}'::jsonb,
+        conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
+        reason TEXT,
+        started_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS document_reviews_by_document ON document_reviews (document_id, seq)",
+    # At most one review under way per document, whatever reaches the table.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS document_reviews_one_active ON document_reviews (document_id)
+    WHERE status = 'reviewing'
     """,
 )
 
@@ -639,6 +777,17 @@ def _rewrite_from_row(row: Sequence[Any]) -> RewriteJob:
     return RewriteJob(
         id=row[0], comment_id=row[1], section_id=row[2], user_id=row[3], status=row[4], run_ids=tuple(row[5]),
         question=row[6], reason=row[7], suggestion_id=row[8], started_at=row[9], updated_at=row[10],
+    )
+
+
+_REVIEW_COLUMNS = "v.id, v.document_id, v.user_id, v.status, v.run_id, v.versions, v.conflicts, v.reason, v.started_at, v.updated_at"
+
+
+def _review_from_row(row: Sequence[Any]) -> ReviewJob:
+    return ReviewJob(
+        id=row[0], document_id=row[1], user_id=row[2], status=row[3], run_id=row[4],
+        versions={str(k): int(v) for k, v in row[5].items()},
+        conflicts=tuple(_conflict_from_json(c) for c in row[6]), reason=row[7], started_at=row[8], updated_at=row[9],
     )
 
 
@@ -1209,6 +1358,129 @@ class PostgresDocumentStore:
                 WHERE status = ANY(%s) AND updated_at < %s
                 """,
                 (reason, _now(), list(_STALE_WHEN_QUIET), before),
+            )
+            return cur.rowcount
+
+    async def start_review(self, user_id: str, document_id: str) -> ReviewJob:
+        async with self._connect() as conn:
+            # The document row is locked, so two starts on one document are decided in turn.
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s FOR UPDATE", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                "SELECT 1 FROM document_reviews WHERE document_id = %s AND status = ANY(%s)",
+                (document_id, list(ACTIVE_REVIEW)),
+            )
+            if await cur.fetchone() is not None:
+                raise ReviewBusy(document_id)
+            now = _now()
+            job = ReviewJob(
+                id=new_review_id(), document_id=document_id, user_id=user_id, status="reviewing",
+                started_at=now, updated_at=now,
+            )
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO document_reviews (id, document_id, user_id, status, started_at, updated_at)
+                    VALUES (%s, %s, %s, 'reviewing', %s, %s)
+                    """,
+                    (job.id, document_id, user_id, now, now),
+                )
+            except psycopg.errors.UniqueViolation:
+                raise ReviewBusy(document_id) from None
+        return job
+
+    async def get_review(self, user_id: str, review_id: str) -> ReviewJob:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_REVIEW_COLUMNS} FROM document_reviews v JOIN documents d ON d.id = v.document_id
+                WHERE v.id = %s AND v.user_id = %s AND d.user_id = %s
+                """,
+                (review_id, user_id, user_id),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise ReviewNotFound(review_id)
+        return _review_from_row(row)
+
+    async def reviews(self, user_id: str, document_id: str) -> list[ReviewJob]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                f"SELECT {_REVIEW_COLUMNS} FROM document_reviews v WHERE v.document_id = %s ORDER BY v.seq",
+                (document_id,),
+            )
+            rows = await cur.fetchall()
+        return [_review_from_row(row) for row in rows]
+
+    async def update_review(
+        self, user_id: str, review_id: str, status: ReviewStatus, *, run_id: str | None = None,
+        versions: Mapping[str, int] | None = None, conflicts: Sequence[ReviewConflict] | None = None,
+        reason: str | None = None, expect: ReviewStatus | None = None,
+    ) -> ReviewJob:
+        _check_review(status, run_id, versions, conflicts, reason)
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_REVIEW_COLUMNS} FROM document_reviews v JOIN documents d ON d.id = v.document_id
+                WHERE v.id = %s AND v.user_id = %s AND d.user_id = %s
+                FOR UPDATE OF v
+                """,
+                (review_id, user_id, user_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise ReviewNotFound(review_id)
+            job = _review_from_row(row)
+            if job.status not in ACTIVE_REVIEW or (expect is not None and job.status != expect):
+                raise ReviewClosed(review_id, job.status)
+            updated = dataclasses.replace(
+                _review_copy(job, versions=versions, conflicts=conflicts), status=status,
+                run_id=job.run_id if run_id is None else run_id, reason=reason, updated_at=_now(),
+            )
+            await conn.execute(
+                """
+                UPDATE document_reviews SET status = %s, run_id = %s, versions = %s, conflicts = %s, reason = %s,
+                    updated_at = %s
+                WHERE id = %s
+                """,
+                (
+                    status, updated.run_id, Jsonb(updated.versions),
+                    Jsonb([dataclasses.asdict(c) for c in updated.conflicts]), reason, updated.updated_at, review_id,
+                ),
+            )
+        return updated
+
+    async def touch_review(self, user_id: str, review_id: str) -> None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE document_reviews v
+                SET updated_at = CASE WHEN v.status = ANY(%s) THEN %s ELSE v.updated_at END
+                FROM documents d
+                WHERE v.id = %s AND v.user_id = %s AND d.id = v.document_id AND d.user_id = %s
+                RETURNING v.status
+                """,
+                (list(ACTIVE_REVIEW), _now(), review_id, user_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise ReviewNotFound(review_id)
+
+    async def stop_stale_reviews(self, reason: str, *, before: datetime.datetime) -> int:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE document_reviews SET status = 'failed', reason = %s, updated_at = %s
+                WHERE status = ANY(%s) AND updated_at < %s
+                """,
+                (reason, _now(), list(ACTIVE_REVIEW), before),
             )
             return cur.rowcount
 

@@ -76,6 +76,7 @@ from tta_backend.documents.model import (
     DOCUMENT_ID_PATTERN,
     MAX_COMMENT_CHARS,
     MAX_QUOTE_CHARS,
+    REVIEW_ID_PATTERN,
     REVISION_ID_PATTERN,
     REWRITE_ID_PATTERN,
     SECTION_ID_PATTERN,
@@ -86,6 +87,7 @@ from tta_backend.documents.model import (
     DocumentStore,
     NotASuggestion,
     Revision,
+    ReviewBusy,
     RevisionNotFound,
     RewriteBusy,
     Section,
@@ -97,14 +99,14 @@ from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.service import DocumentService
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import (
-    FigureCache, StaleFigure, document_view, edit_view, figure_view, rewrite_view,
+    FigureCache, StaleFigure, document_view, edit_view, figure_view, review_view, rewrite_view,
 )
 from tta_backend.harness.supervisor.supervisor import AppAnswer
 from tta_backend.harness.handles.model import is_derived_id
 from tta_backend.services.chart_service import ChartLink, ChartService
 from tta_backend.services.export_service import ExportService, hold_admission, materialize_first_chunk
 from tta_backend.services.harness_chat import HarnessChat, build_harness_chat, transcript_history
-from tta_backend.services import paused_runs, section_rewrite
+from tta_backend.services import consistency_review, paused_runs, section_rewrite
 from tta_backend.services.harness_host import McpEarthdataSession
 from tta_backend.services.payload_figures import chart_rows, csv_bytes, figure_png
 from tta_backend.services.result_export import (
@@ -283,6 +285,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await consistency_review.close_jobs(agent)
         await section_rewrite.close_jobs(agent)
         await earthdata_mcp_manager.stop()
         # Same reason the MCP manager is stopped here: a warm still sleeping on
@@ -1686,10 +1689,12 @@ async def view_document(document_id: str, request: Request) -> dict[str, Any]:
     comments = await store.comments(user_id, document_id)
     suggestions = await store.suggestions(user_id, document_id)
     rewrites = await section_rewrite.jobs_for(host).rewrites(user_id, document_id)
+    with _review_errors():
+        reviews = await consistency_review.jobs_for(host).reviews(user_id, document_id)
     with user_id_context(user_id):
         return await document_view(
             document, sections, revisions, user_id=user_id, reader=_document_reader(host),
-            comments=comments, suggestions=suggestions, rewrites=rewrites,
+            comments=comments, suggestions=suggestions, rewrites=rewrites, review=reviews[-1] if reviews else None,
         )
 
 
@@ -1924,6 +1929,48 @@ def _rewrite_errors() -> Iterator[None]:
     except RewriteBusy:
         raise HTTPException(status_code=409, detail=REWRITE_BUSY) from None
     except section_rewrite.RewriteRefusedNow as refused:
+        raise HTTPException(status_code=409, detail=refused.reason) from None
+
+
+REVIEW_BUSY = "This document already has a review under way; wait for it, or stop it first."
+
+
+@app.post("/documents/{document_id}/review", status_code=202)
+@limiter.limit("10/minute")
+async def review_document(document_id: str, request: Request) -> dict[str, Any]:
+    """Start a consistency review of the document in the background: statements in two sections that cannot
+    both be true become reviewer comments, with fixes drafted as suggestions where it can. The document view
+    shows how it goes. 409 when one is under way."""
+    host, _ = _documents_host()
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    with _review_errors():
+        job = await consistency_review.jobs_for(host).start(request.state.current_user.id, document_id)
+    return review_view(job)
+
+
+@app.post("/documents/{document_id}/reviews/{review_id}/cancel")
+@limiter.limit("30/minute")
+async def cancel_document_review(document_id: str, review_id: str, request: Request) -> dict[str, Any]:
+    """Stop a review under way; comments and rewrites it started stay. 409 once it has ended."""
+    host, _ = _documents_host()
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(REVIEW_ID_PATTERN, review_id, "Review")
+    with _review_errors():
+        job = await consistency_review.jobs_for(host).cancel(request.state.current_user.id, document_id, review_id)
+    return review_view(job)
+
+
+@contextlib.contextmanager
+def _review_errors() -> Iterator[None]:
+    try:
+        yield
+    except consistency_review.ReviewUnavailable:
+        raise HTTPException(status_code=503, detail="Documents are not available") from None
+    except consistency_review.ReviewGone:
+        raise HTTPException(status_code=404, detail="Not found") from None
+    except ReviewBusy:
+        raise HTTPException(status_code=409, detail=REVIEW_BUSY) from None
+    except consistency_review.ReviewRefusedNow as refused:
         raise HTTPException(status_code=409, detail=refused.reason) from None
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -21,18 +21,23 @@ RevisionState = Literal["committed", "suggested", "rejected", "superseded"]
 # system: a body code wrote in the writer's place, such as a gap for a run with no evidence.
 AuthorKind = Literal["writer", "user", "reviewer", "system"]
 CommentAuthor = Literal["user", "reviewer"]
-CommentCategory = Literal["wrong-number", "wrong-method", "missing-evidence", "wording", "other"]
+# inconsistent: a consistency review found the section disagreeing with another.
+CommentCategory = Literal["wrong-number", "wrong-method", "missing-evidence", "wording", "inconsistent", "other"]
 CommentStatus = Literal["open", "resolved"]
 # fetching: the agent gets the data a comment needs; waiting: on its runs' download jobs; asking: a fetched run
 # waits on the person's answer; writing: the writer is drafting the suggestion.
 RewriteStatus = Literal["fetching", "waiting", "asking", "writing", "done", "failed", "cancelled"]
 ACTIVE_REWRITE: frozenset[str] = frozenset({"fetching", "waiting", "asking", "writing"})
+# reviewing: the reviewer reads the document, and what it finds becomes comments and rewrites.
+ReviewStatus = Literal["reviewing", "done", "failed", "cancelled"]
+ACTIVE_REVIEW: frozenset[str] = frozenset({"reviewing"})
 
 DOCUMENT_ID_PATTERN = re.compile(r"^doc_[0-9a-f]{32}$")
 SECTION_ID_PATTERN = re.compile(r"^sec_[0-9a-f]{32}$")
 REVISION_ID_PATTERN = re.compile(r"^rev_[0-9a-f]{32}$")
 COMMENT_ID_PATTERN = re.compile(r"^cmt_[0-9a-f]{32}$")
 REWRITE_ID_PATTERN = re.compile(r"^rwr_[0-9a-f]{32}$")
+REVIEW_ID_PATTERN = re.compile(r"^rvw_[0-9a-f]{32}$")
 # Longest comment and quote a person may write.
 MAX_COMMENT_CHARS = 2000
 MAX_QUOTE_CHARS = 1000
@@ -56,6 +61,10 @@ def new_comment_id() -> str:
 
 def new_rewrite_id() -> str:
     return f"rwr_{secrets.token_hex(16)}"
+
+
+def new_review_id() -> str:
+    return f"rvw_{secrets.token_hex(16)}"
 
 
 class DocumentNotFound(Exception):
@@ -110,6 +119,31 @@ class RewriteClosed(Exception):
     def __init__(self, rewrite_id: str, status: str) -> None:
         super().__init__(f"rewrite {rewrite_id} is {status}")
         self.rewrite_id = rewrite_id
+        self.status = status
+
+
+class ReviewNotFound(Exception):
+    """A missing review, or one of another user's document."""
+
+    def __init__(self, review_id: str) -> None:
+        super().__init__(f"no review: {review_id}")
+        self.review_id = review_id
+
+
+class ReviewBusy(Exception):
+    """The document already has a review under way."""
+
+    def __init__(self, document_id: str) -> None:
+        super().__init__(f"document already has a review under way: {document_id}")
+        self.document_id = document_id
+
+
+class ReviewClosed(Exception):
+    """The review has ended, so it no longer changes."""
+
+    def __init__(self, review_id: str, status: str) -> None:
+        super().__init__(f"review {review_id} is {status}")
+        self.review_id = review_id
         self.status = status
 
 
@@ -262,6 +296,44 @@ class RewriteJob:
     updated_at: datetime.datetime
 
 
+@dataclass(frozen=True, kw_only=True)
+class ReviewConflict:
+    """One disagreement a consistency review found between two sections, and what was done about it."""
+
+    # The section the comment is on, and its words that disagree.
+    section_id: str
+    quote: str
+    other_section_id: str
+    other_quote: str
+    # Why the two cannot both be true, in the reviewer's words.
+    reason: str
+    # The same two quotes of the same two sections give the same fingerprint, whichever side is first.
+    fingerprint: str
+    comment_id: str | None = None
+    # The rewrite drafting a fix; None when no fix was drafted, and ``note`` says why.
+    rewrite_id: str | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReviewJob:
+    """One consistency review of a document, started by a person."""
+
+    id: str
+    document_id: str
+    user_id: str
+    status: ReviewStatus
+    # The run the reviewer's call is recorded in.
+    run_id: str | None = None
+    # Each section's version when the review read it, by section id; empty until it has read them.
+    versions: dict[str, int] = field(default_factory=dict)
+    conflicts: tuple[ReviewConflict, ...] = ()
+    # Why it failed or was stopped, or what it left out.
+    reason: str | None = None
+    started_at: datetime.datetime
+    updated_at: datetime.datetime
+
+
 class DocumentStore(Protocol):
     async def create_document(
         self, user_id: str, title: str, *, facts: dict[str, Any] | None = None,
@@ -400,6 +472,37 @@ class DocumentStore(Protocol):
     async def stop_stale_rewrites(self, reason: str, *, before: datetime.datetime) -> int:
         """Fail every user's fetching, waiting and writing rewrites last touched before ``before``, whose
         process has gone; how many. A rewrite asking stays, since it waits on a person."""
+        ...
+
+    async def start_review(self, user_id: str, document_id: str) -> ReviewJob:
+        """A review of the document, ``reviewing``. DocumentNotFound for another user's document; ReviewBusy
+        when the document has a review whose status is in ACTIVE_REVIEW."""
+        ...
+
+    async def get_review(self, user_id: str, review_id: str) -> ReviewJob:
+        """ReviewNotFound for a missing review and another user's alike."""
+        ...
+
+    async def reviews(self, user_id: str, document_id: str) -> list[ReviewJob]:
+        """The document's reviews, oldest first. DocumentNotFound for another user's."""
+        ...
+
+    async def update_review(
+        self, user_id: str, review_id: str, status: ReviewStatus, *, run_id: str | None = None,
+        versions: Mapping[str, int] | None = None, conflicts: Sequence[ReviewConflict] | None = None,
+        reason: str | None = None, expect: ReviewStatus | None = None,
+    ) -> ReviewJob:
+        """Move a review under way to ``status`` with these values; ``run_id``, ``versions`` and ``conflicts``
+        None keep what it has. ReviewClosed when it has already ended, or is not in status ``expect`` when
+        that is given; either leaves it as it was."""
+        ...
+
+    async def touch_review(self, user_id: str, review_id: str) -> None:
+        """Mark a review under way as still being worked on now; nothing for one that has ended."""
+        ...
+
+    async def stop_stale_reviews(self, reason: str, *, before: datetime.datetime) -> int:
+        """Fail every user's reviews under way last touched before ``before``, whose process has gone; how many."""
         ...
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:

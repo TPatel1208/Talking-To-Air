@@ -25,7 +25,7 @@ from tests.test_documents_render_print import (
     small_png,
 )
 from tta_backend.documents import view
-from tta_backend.documents.model import Comment, Document, Revision, Section
+from tta_backend.documents.model import Comment, Document, ReviewConflict, ReviewJob, Revision, Section
 from tta_backend.documents.nodes import (
     ExternalFigure,
     ExternalFigureAttrs,
@@ -331,6 +331,31 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         # The first section has figure 1, so the suggestion's figure is 2; no table comes before it.
         self.assertEqual((figure["number"], figure["index"], table["number"]), (2, 0, 1))
         self.assertTrue(figure["caption"].startswith("Figure 2. "))
+
+    async def test_the_document_carries_its_latest_review_or_none(self):
+        sections, revisions = self.revision(Paragraph(content=(Text(text="Written."),)))
+        none = await view.document_view(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+        self.assertIsNone(none["review"])
+        conflict = ReviewConflict(
+            section_id=sections[0].id, quote="June 7", other_section_id=sections[1].id, other_quote="June 6",
+            reason="The dates differ.", fingerprint="f" * 64, comment_id="cmt_" + "1" * 32, note="Not sure.",
+        )
+        job = ReviewJob(
+            id="rvw_" + "1" * 32, document_id=DOCUMENT.id, user_id=USER, status="done", run_id="run_x",
+            versions={sections[0].id: 1}, conflicts=(conflict,), reason="1 disagreement was left out.",
+            started_at=NOW, updated_at=NOW,
+        )
+        shown = await view.document_view(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(), review=job)
+        self.assertEqual(shown["review"], {
+            "id": job.id, "status": "done", "active": False, "reason": "1 disagreement was left out.",
+            "started_at": NOW.isoformat(), "updated_at": NOW.isoformat(),
+            "conflicts": [{
+                "section_id": sections[0].id, "other_section_id": sections[1].id, "quote": "June 7",
+                "other_quote": "June 6", "reason": "The dates differ.", "comment_id": "cmt_" + "1" * 32,
+                "rewrite_id": None, "note": "Not sure.",
+            }],
+        })
+        self.assertTrue(view.review_view(dataclasses.replace(job, status="reviewing"))["active"])
 
     async def test_a_suggestions_figure_is_drawn_from_the_suggestion(self):
         sections, revisions = self.revision(Paragraph(content=(Text(text="No figure."),)))
