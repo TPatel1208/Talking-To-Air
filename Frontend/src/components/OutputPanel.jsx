@@ -1,4 +1,5 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
+import { PaneResultDownload } from './ResultActions'
 import { asSmokeMap } from '../utils/hmsMap.js'
 import { TimeSeriesPanel, ProfilePanel, ChartToolbar } from './ChartMessage'
 import MapLibreHeatmapPanel from './MapLibreHeatmapPanel.jsx'
@@ -11,7 +12,7 @@ import TableMapPanel from './TableMapPanel.jsx'
 import DocumentViewer from './DocumentViewer.jsx'
 import RelatedVariablesPanel from './RelatedVariablesPanel.jsx'
 import MapScrubber from './MapScrubber.jsx'
-import DiscoverJobsControl from './DiscoverJobsControl.jsx'
+import CompareControl from './CompareControl.jsx'
 import { useFrameStack } from '../hooks/useFrameStack.js'
 import { resolveFrameState } from '../utils/frameAxis.js'
 import { resolveScrubberScale } from '../utils/frameScale.js'
@@ -33,7 +34,6 @@ import { compactDateRange, formatStatValue, formatUnits } from '../utils/display
 import SciText from './SciText.jsx'
 import { filledCharts } from '../utils/compareMode'
 import { focusChartPayload } from '../utils/compareSlotOverview'
-import { shouldShowCollapseHint } from '../utils/compareLayoutHint'
 import {
   NOT_AVAILABLE, fmt, spatialFields, temporalFields,
   qaMethodologyFields, variableDefinitionFields, reproducibilityFields,
@@ -800,116 +800,78 @@ const ARTIFACT_TABS = {
 const POLYGON_TYPES = new Set(['smoke_map', 'polygon_map'])
 const TAB_LABELS = { map: 'Map', chart: 'Chart', statistics: 'Statistics', metadata: 'Metadata', table: 'Table' }
 
-const PANEL_COUNTS = [2, 3, 4]
-
-const compareButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--teal-text)',
-  background: 'var(--teal-light)', border: '1px solid var(--teal)',
-  borderRadius: '7px', padding: '7px 12px', cursor: 'pointer',
-}
-const countButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--text-primary)',
-  background: 'var(--bg-card)', border: '1px solid var(--border)',
-  borderRadius: '7px', padding: '6px 12px', cursor: 'pointer', minWidth: '32px',
-}
-const exitButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--text-secondary)',
-  background: 'var(--bg-card)', border: '1px solid var(--border)',
-  borderRadius: '7px', padding: '7px 12px', cursor: 'pointer',
-}
-const cancelChooserStyle = {
-  fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)',
-  background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px 6px',
-}
-const hintActionStyle = {
-  fontSize: '11.5px', fontWeight: 700, color: 'var(--text-secondary)',
-  background: 'var(--bg-primary)', border: '1px solid var(--border)',
-  borderRadius: '6px', padding: '4px 9px', cursor: 'pointer', whiteSpace: 'nowrap',
-}
-const hintDismissStyle = {
-  fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)',
-  background: 'transparent', border: 'none', cursor: 'pointer', padding: '2px 4px',
+const paneButtonStyle = {
+  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+  width: '28px', height: '28px', padding: 0,
+  color: 'var(--text-muted)', background: 'transparent',
+  border: 'none', borderRadius: '6px', cursor: 'pointer',
 }
 
-// Nudge (not an auto-collapse -- that jumped the layout around outside the
-// user's control, see App.jsx) offering a one-click way to free up width
-// when every side panel is still expanded during active compare.
-function CollapseHint({ onCollapseSessions, onCollapseRightPanel, onDismiss }) {
+function PaneIconButton({ label, pressed, onClick, children }) {
+  const [hover, setHover] = useState(false)
   return (
-    <div style={{
-      margin: '10px 22px 0', padding: '8px 12px', borderRadius: '6px',
-      background: 'var(--bg-card)', border: '1px solid var(--border)',
-      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-      gap: '12px', fontSize: '12px', color: 'var(--text-secondary)', flexShrink: 0,
-    }}>
-      <span>Comparing side by side needs room — collapse a side panel for more space.</span>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-        <button type="button" onClick={onCollapseSessions} style={hintActionStyle}>Hide sessions</button>
-        <button type="button" onClick={onCollapseRightPanel} style={hintActionStyle}>Hide jobs &amp; discover</button>
-        <button type="button" onClick={onDismiss} aria-label="Dismiss hint" style={hintDismissStyle}>×</button>
-      </div>
-    </div>
-  )
-}
-
-// Compare control: idle "Compare" button -> inline 2/3/4 chooser ->
-// active status + exit. Lives in the output panel header regardless of
-// which body is currently rendered (empty state, single output, or grid).
-function CompareControl({ compareMode, compareCount, filledCount, onStart, onCancelChoosing, onPickCount, onExit }) {
-  if (compareMode === 'choosing-count') {
-    return (
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-        <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginRight: '2px' }}>Compare how many?</span>
-        {PANEL_COUNTS.map(n => (
-          <button key={n} type="button" onClick={() => onPickCount(n)} style={countButtonStyle}>{n}</button>
-        ))}
-        <button type="button" onClick={onCancelChoosing} style={cancelChooserStyle} aria-label="Cancel compare">×</button>
-      </div>
-    )
-  }
-
-  if (compareMode === 'active') {
-    return (
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-        <span style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-secondary)' }}>
-          Comparing {filledCount} of {compareCount}
-        </span>
-        <button type="button" onClick={onExit} style={exitButtonStyle}>Exit compare</button>
-      </div>
-    )
-  }
-
-  return (
-    <button type="button" onClick={onStart} style={compareButtonStyle}>
-      Compare
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      aria-pressed={pressed}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onFocus={() => setHover(true)}
+      onBlur={() => setHover(false)}
+      style={{
+        ...paneButtonStyle,
+        ...(hover || pressed ? { color: 'var(--text-primary)', background: 'var(--bg-secondary)' } : null),
+      }}
+    >
+      {children}
     </button>
   )
 }
 
-function HeaderRightControls({
-  compareControlProps,
-  rightPanelTab = null,
-  onSelectRightPanelTab,
-  hasRunningJobs = false,
-}) {
-  if (rightPanelTab === null) {
-    return (
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, paddingLeft: '16px' }}>
-        <CompareControl {...compareControlProps} />
-        <span style={{ color: 'var(--text-hint)', fontSize: '13px', margin: '0 2px', userSelect: 'none' }}>|</span>
-        <DiscoverJobsControl
-          tab={null}
-          onSelectTab={onSelectRightPanelTab}
-          hasRunningJobs={hasRunningJobs}
-          style={{ width: '300px' }}
-        />
-      </div>
-    )
-  }
+const iconProps = {
+  width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none',
+  stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+  'aria-hidden': true,
+}
 
+// Chevrons pointing left to widen the pane into the chat, right to narrow it.
+function WidenIcon({ widened }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, paddingLeft: '16px' }}>
+    <svg {...iconProps}>
+      <path d={widened ? 'M3.5 3.5 7 8l-3.5 4.5M8.5 3.5 12 8l-3.5 4.5' : 'M7.5 3.5 4 8l3.5 4.5M12.5 3.5 9 8l3.5 4.5'} />
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg {...iconProps}>
+      <path d="M4 4l8 8M12 4l-8 8" />
+    </svg>
+  )
+}
+
+// Right side of every header: compare, then widen and close. A button whose
+// handler is missing is not drawn.
+function PaneControls({ compareControlProps, resultDownload, widened, onToggleWiden, onClose }) {
+  const widenLabel = widened ? 'Narrow panel' : 'Widen panel'
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, paddingLeft: '16px' }}>
+      {/* Keyed by run, so a failed download's message stays with its result. */}
+      {resultDownload && <PaneResultDownload key={resultDownload.runId} item={resultDownload} />}
       <CompareControl {...compareControlProps} />
+      {onToggleWiden && (
+        <PaneIconButton label={widenLabel} pressed={widened} onClick={onToggleWiden}>
+          <WidenIcon widened={widened} />
+        </PaneIconButton>
+      )}
+      {onClose && (
+        <PaneIconButton label="Close panel" onClick={onClose}>
+          <CloseIcon />
+        </PaneIconButton>
+      )}
     </div>
   )
 }
@@ -920,13 +882,7 @@ function HeaderRightControls({
 // of its own, so Metadata is its only tab (see ARTIFACT_TABS). The caller
 // keys this by artifact.id so switching artifacts remounts it fresh
 // (activeTab reset) instead of needing an effect to resync local state.
-function ArtifactTabsPanel({
-  artifact,
-  compareControlProps,
-  rightPanelTab,
-  onSelectRightPanelTab,
-  hasRunningJobs,
-}) {
+function ArtifactTabsPanel({ artifact, paneControlProps }) {
   const tabs = ARTIFACT_TABS[isGroundMapArtifact(artifact) ? 'ground_map' : artifact.type] || ['metadata']
   const [activeTab, setActiveTab] = useState(tabs[0])
   const metaChips = useMemo(() => artifactMetaChips(artifact), [artifact])
@@ -935,12 +891,7 @@ function ArtifactTabsPanel({
     <div style={panelRootClipped}>
       <div style={{ ...panelHeaderStyle, justifyContent: 'space-between' }}>
         <div title={artifact.title || 'Output'} style={panelTitleStyle}>{artifact.title || 'Output'}</div>
-        <HeaderRightControls
-          compareControlProps={compareControlProps}
-          rightPanelTab={rightPanelTab}
-          onSelectRightPanelTab={onSelectRightPanelTab}
-          hasRunningJobs={hasRunningJobs}
-        />
+        <PaneControls {...paneControlProps} />
       </div>
 
       {(metaChips.length > 0 || artifact.mode) && (
@@ -975,11 +926,9 @@ function ArtifactTabsPanel({
 
 export default function OutputPanel({
   focusedOutput, onFocusOutput, onSend,
-  compareMode = 'off', compareCount = 2, compareSelection = [], compareSessionId = 0,
+  compareMode = 'off', compareCount = 2, compareSelection = [],
   onStartCompare, onCancelChooseCompare, onEnterCompare, onExitCompare,
-  sessionsCollapsed = false, chatCollapsed = false, rightPanelCollapsed = false,
-  onCollapseSessions, onCollapseRightPanel,
-  rightPanelTab = null, onSelectRightPanelTab, hasRunningJobs = false,
+  widened = false, onToggleWiden, onClose, resultDownload = null,
 }) {
   const kind = focusedOutput?.kind
   const chart = kind === 'chart' ? asSmokeMap(focusedOutput.data) : null
@@ -999,10 +948,6 @@ export default function OutputPanel({
   const activeTab = tabChoiceIsStale ? availableTabs[0] : tabChoice.tab
   const setActiveTab = tab => setTabChoice({ source: focusedOutput, signature: tabsSignature, tab })
   const [autoScaleEach, setAutoScaleEach] = useState(true)
-  // Keyed by compareSessionId (bumped once per enterCompare in App.jsx)
-  // rather than a boolean, so a dismissal doesn't leak into the next fresh
-  // compare session -- purely derived from props, no effect/ref needed.
-  const [hintDismissedForSession, setHintDismissedForSession] = useState(null)
   const plotRootRef = useRef(null)
 
   // ── Scrubber state ────────────────────────────────────────────────────────
@@ -1082,14 +1027,14 @@ export default function OutputPanel({
   // while the pixels are absent and hands this index back when they land.
   const selectStatistic = (name) => setScrubChoice({ ...scrubChoice, source: focusedOutput, on: true, statistic: name })
 
-  const showCollapseHint = shouldShowCollapseHint({
-    compareMode, sessionsCollapsed, chatCollapsed, rightPanelCollapsed,
-  }) && hintDismissedForSession !== compareSessionId
-
   const compareControlProps = {
     compareMode, compareCount, filledCount: filledCharts(compareSelection).length,
     onStart: onStartCompare, onCancelChoosing: onCancelChooseCompare,
     onPickCount: onEnterCompare, onExit: onExitCompare,
+  }
+  const paneControlProps = {
+    compareControlProps, widened, onToggleWiden, onClose,
+    resultDownload: compareMode === 'active' ? null : resultDownload,
   }
 
   if (compareMode === 'active') {
@@ -1097,20 +1042,8 @@ export default function OutputPanel({
       <div style={panelRootClipped}>
         <div style={{ ...panelHeaderStyle, justifyContent: 'space-between' }}>
           <div style={{ fontSize: '16px', fontWeight: 800, color: 'var(--text-primary)' }}>Compare</div>
-          <HeaderRightControls
-            compareControlProps={compareControlProps}
-            rightPanelTab={rightPanelTab}
-            onSelectRightPanelTab={onSelectRightPanelTab}
-            hasRunningJobs={hasRunningJobs}
-          />
+          <PaneControls {...paneControlProps} />
         </div>
-        {showCollapseHint && (
-          <CollapseHint
-            onCollapseSessions={onCollapseSessions}
-            onCollapseRightPanel={onCollapseRightPanel}
-            onDismiss={() => setHintDismissedForSession(compareSessionId)}
-          />
-        )}
         <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '18px 22px', display: 'flex' }}>
           <CompareGrid
             compareCount={compareCount}
@@ -1131,12 +1064,7 @@ export default function OutputPanel({
     return (
       <div style={panelRootStyle}>
         <div style={{ ...panelHeaderStyle, justifyContent: 'flex-end' }}>
-          <HeaderRightControls
-            compareControlProps={compareControlProps}
-            rightPanelTab={rightPanelTab}
-            onSelectRightPanelTab={onSelectRightPanelTab}
-            hasRunningJobs={hasRunningJobs}
-          />
+          <PaneControls {...paneControlProps} />
         </div>
         <div style={{
           flex: 1, display: 'flex', flexDirection: 'column',
@@ -1144,11 +1072,10 @@ export default function OutputPanel({
           color: 'var(--text-muted)', padding: '0 24px',
         }}>
           <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-            Ask a question to get started
+            Nothing open
           </div>
           <div style={{ fontSize: '13px', lineHeight: 1.5, maxWidth: '360px' }}>
-            Run an analysis in the chat, then click any output card to open it here — map, chart, statistics, and metadata all in one place.
-          </div>
+            Click an output card in the chat to open it here.</div>
         </div>
       </div>
     )
@@ -1160,12 +1087,7 @@ export default function OutputPanel({
       <div style={panelRootClipped}>
         <div style={{ ...panelHeaderStyle, justifyContent: 'space-between' }}>
           <div title={doc.title} style={panelTitleStyle}>{doc.title || 'Report'}</div>
-          <HeaderRightControls
-            compareControlProps={compareControlProps}
-            rightPanelTab={rightPanelTab}
-            onSelectRightPanelTab={onSelectRightPanelTab}
-            hasRunningJobs={hasRunningJobs}
-          />
+          <PaneControls {...paneControlProps} />
         </div>
         <DocumentViewer key={doc.id} documentId={doc.id} title={doc.title} />
       </div>
@@ -1177,10 +1099,7 @@ export default function OutputPanel({
       <ArtifactTabsPanel
         key={artifact.id}
         artifact={artifact}
-        compareControlProps={compareControlProps}
-        rightPanelTab={rightPanelTab}
-        onSelectRightPanelTab={onSelectRightPanelTab}
-        hasRunningJobs={hasRunningJobs}
+        paneControlProps={paneControlProps}
       />
     )
   }
@@ -1189,12 +1108,7 @@ export default function OutputPanel({
     return (
       <div style={panelRootClipped}>
         <div style={{ ...panelHeaderStyle, justifyContent: 'flex-end' }}>
-          <HeaderRightControls
-            compareControlProps={compareControlProps}
-            rightPanelTab={rightPanelTab}
-            onSelectRightPanelTab={onSelectRightPanelTab}
-            hasRunningJobs={hasRunningJobs}
-          />
+          <PaneControls {...paneControlProps} />
         </div>
         <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '18px 22px' }}>
           <div style={{ fontSize: '16px', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '4px' }}>{artifact.title || 'Output'}</div>
@@ -1215,12 +1129,7 @@ export default function OutputPanel({
     <div style={panelRootClipped}>
       <div style={{ ...panelHeaderStyle, justifyContent: 'space-between' }}>
         <div title={title} style={panelTitleStyle}>{title}</div>
-        <HeaderRightControls
-          compareControlProps={compareControlProps}
-          rightPanelTab={rightPanelTab}
-          onSelectRightPanelTab={onSelectRightPanelTab}
-          hasRunningJobs={hasRunningJobs}
-        />
+        <PaneControls {...paneControlProps} />
       </div>
 
       {(metaChips.length > 0 || chart.mode) && (

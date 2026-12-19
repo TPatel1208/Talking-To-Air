@@ -1,12 +1,16 @@
 import Chat from './components/Chat'
+import CompareControl from './components/CompareControl'
 import OutputPanel from './components/OutputPanel'
 import RightPanel from './components/RightPanel'
+import RightRail from './components/RightRail'
 import SessionSidebar from './components/SessionSidebar'
 import { useChat } from './hooks/useChat'
 import { useDiscovery } from './hooks/useDiscovery'
 import { useJobs } from './hooks/useJobs'
 import { useRuns } from './hooks/useRuns'
-import { createEmptySelection, toggleSlot } from './utils/compareMode'
+import { createEmptySelection, filledCharts, toggleSlot } from './utils/compareMode'
+import { PANE_MIN_WIDTH, paneWidth } from './utils/artifactPaneSize'
+import { isPaneOpen, rightTabWhenPaneOpens } from './utils/rightSideLayout'
 import { authTransition } from './utils/sessionExpiry'
 import { turnCompletionFocus } from './utils/turnFocus'
 import { ensureSupabaseClient, getSupabaseClient } from './utils/supabaseClient'
@@ -22,33 +26,16 @@ import {
   showReauthModal,
   userIdOf,
 } from './utils/authSession'
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router'
+import { chatPath, documentPath, parseAppPath } from './utils/appRoutes'
+import { CHAT_MIN_WIDTH, paneFitsBeside } from './utils/columnWidths'
+import { downloadForOutput } from './utils/outputList'
+import { downloadableResults } from './utils/resultMode'
 import { API_BASE } from './config.js'
 import { windowPhrase } from './utils/dateWindow.js'
 
-// Thin clickable rail standing in for a side column while it's manually
-// collapsed -- keeps a one-click way back rather than the column just
-// vanishing.
-function CollapsedRail({ label, onExpand }) {
-  return (
-    <button
-      type="button"
-      onClick={onExpand}
-      title={`Show ${label}`}
-      aria-label={`Show ${label}`}
-      style={{
-        width: '28px', flexShrink: 0, border: 'none', cursor: 'pointer',
-        background: 'var(--bg-card)', color: 'var(--text-muted)',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        borderLeft: '1px solid var(--border)', borderRight: '1px solid var(--border)',
-      }}
-    >
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <polyline points="9 18 15 12 9 6" />
-      </svg>
-    </button>
-  )
-}
+// The chat column's floor; the artifact pane and side panels take the rest.
 
 // There is deliberately no token key here. supabase-js owns session
 // persistence and refresh; a second copy of the token in our own
@@ -231,7 +218,24 @@ function SessionExpiredModal({ onSignIn }) {
   )
 }
 
-function AuthenticatedApp({ user, onLogout }) {
+// Exported for component tests, which render it with its data hooks stubbed.
+export function AuthenticatedApp({ user, onLogout }) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const route = parseAppPath(location.pathname)
+  // A chat named by the link on first load becomes the stored active chat,
+  // which useChat restores on mount. Seeded before useChat runs.
+  useState(() => {
+    if (route.threadId) {
+      try {
+        window.localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY, route.threadId)
+      } catch {
+        // Storage blocked: the chat link is ignored and the last chat restores instead.
+      }
+    }
+    return null
+  })
+
   const {
     jobs,
     error: jobsError,
@@ -304,10 +308,12 @@ function AuthenticatedApp({ user, onLogout }) {
     sendMessage(`Show me the result of ${label} (${job.obs_handle}).`)
   }, [sendMessage])
 
-  // The central OutputPanel shows whichever chart/artifact is "focused" —
+  // The artifact pane shows whichever chart/artifact is "focused" —
   // the newest one from a completed reply, or whatever the user clicked in
-  // the chat history.
-  const [focusedOutput, setFocusedOutput] = useState(null)
+  // the chat history. A document link opens with its document showing.
+  const [focusedOutput, setFocusedOutput] = useState(() => (
+    route.documentId ? { kind: 'document', data: { id: route.documentId, title: null } } : null
+  ))
 
   // Focus follows the newest output of a turn the moment that turn settles,
   // but a chart the user clicked in the history keeps focus until the *next*
@@ -319,11 +325,16 @@ function AuthenticatedApp({ user, onLogout }) {
   // in response happens before this one is committed -- no cascading render,
   // and no frame painted with the stale focus.
   const [prevLoading, setPrevLoading] = useState(loading)
+  // Whether the pane's current output came from a settling turn, not the user.
+  const [focusFromTurn, setFocusFromTurn] = useState(false)
   if (prevLoading !== loading) {
     const settledFocus = turnCompletionFocus(prevLoading, loading, messages)
     setPrevLoading(loading)
     // A null result means "leave focus alone" -- see turnFocus.js.
-    if (settledFocus) setFocusedOutput(settledFocus)
+    if (settledFocus) {
+      setFocusedOutput(settledFocus)
+      setFocusFromTurn(true)
+    }
   }
 
   // Compare mode: off | choosing-count | active. Pure in-memory state,
@@ -332,33 +343,120 @@ function AuthenticatedApp({ user, onLogout }) {
   const [compareMode, setCompareMode] = useState('off')
   const [compareCount, setCompareCount] = useState(2)
   const [compareSelection, setCompareSelection] = useState([])
-  // Bumped on every enterCompare so OutputPanel can tell "still this compare
-  // session" from "a fresh one just started" without an effect/ref -- e.g.
-  // to re-arm a dismissed collapse-panel hint per session.
-  const [compareSessionId, setCompareSessionId] = useState(0)
 
-  // Sessions, Chat, and Jobs/Discover collapse independently and only on
-  // explicit user action -- they used to auto-collapse together when compare
-  // mode started, but that made the layout jump around outside the user's
-  // control. Now it's just a manual, per-panel toggle that persists across
-  // mode changes.
+  // The URL names the chat and the open document. When it changes, the pane
+  // follows in the render pass: another chat clears it, a document link opens
+  // that document, and leaving a document link closes it. The chat itself is
+  // switched by the effect below, since that fetches.
+  const [seenRoute, setSeenRoute] = useState(route)
+  if (seenRoute.threadId !== route.threadId || seenRoute.documentId !== route.documentId) {
+    setSeenRoute(route)
+    if (seenRoute.threadId !== route.threadId && route.threadId !== threadId) {
+      setFocusedOutput(null)
+      setCompareMode('off')
+      setCompareSelection([])
+    }
+    if (seenRoute.documentId !== route.documentId) {
+      const showing = focusedOutput?.kind === 'document' && focusedOutput.data.id === route.documentId
+      if (route.documentId && !showing) {
+        setCompareMode('off')
+        setCompareSelection([])
+        setFocusedOutput({
+          kind: 'document',
+          data: { id: route.documentId, title: location.state?.documentTitle ?? null },
+        })
+      } else if (!route.documentId && focusedOutput?.kind === 'document') {
+        setFocusedOutput(null)
+      }
+    }
+  }
+
+  // The latest route and chat, for effects that must not re-run when they change.
+  const routeRef = useRef(route)
+  const threadIdRef = useRef(threadId)
+  useEffect(() => {
+    routeRef.current = route
+    threadIdRef.current = threadId
+  })
+
+  // A chat link followed after load switches to that chat ('/' starts a new one).
+  // Only a change of the URL acts here; URL changes this app makes to follow
+  // its own chat are marked handled first.
+  const handledRouteThread = useRef(route.threadId)
+  useEffect(() => {
+    if (route.threadId === handledRouteThread.current) return
+    handledRouteThread.current = route.threadId
+    if (route.threadId === threadIdRef.current) return
+    if (route.threadId) switchSession(route.threadId)
+    else newSession()
+  }, [route.threadId, switchSession, newSession])
+
+  // The chat changing on its own (restored, created by a first message,
+  // deleted) rewrites the URL in place, keeping any open document.
+  const syncedThread = useRef(threadId)
+  useEffect(() => {
+    if (threadId === syncedThread.current) return
+    syncedThread.current = threadId
+    const shown = routeRef.current
+    if ((threadId ?? null) === shown.threadId) return
+    handledRouteThread.current = threadId ?? null
+    navigate(shown.documentId ? documentPath(shown.documentId, threadId) : chatPath(threadId), { replace: true })
+  }, [threadId, navigate])
+
+  // Anything but the linked document taking the pane drops the document from
+  // the URL, as a history entry, so Back brings the document back.
+  useEffect(() => {
+    const shown = routeRef.current
+    if (!shown.documentId) return
+    if (focusedOutput?.kind === 'document' && focusedOutput.data.id === shown.documentId) return
+    navigate(chatPath(threadIdRef.current))
+  }, [focusedOutput, navigate])
+
+  // The sidebar collapses only on explicit user action.
   const [sessionsCollapsed, setSessionsCollapsed] = useState(false)
-  const [chatCollapsed, setChatCollapsed] = useState(false)
-  const rightPanelCollapsed = rightPanelTab === null
   const toggleSessionsCollapsed = useCallback(() => setSessionsCollapsed(v => !v), [])
-  const toggleChatCollapsed = useCallback(() => setChatCollapsed(v => !v), [])
   // A request from the chat to show a connector's card in the sidebar.
   const [connectorsRequest, setConnectorsRequest] = useState(null)
   const openConnectors = useCallback((connectorType) => {
     setSessionsCollapsed(false)
     setConnectorsRequest(prev => ({ connectorType, nonce: (prev?.nonce || 0) + 1 }))
   }, [])
-  const toggleRightPanelCollapsed = useCallback(() => setRightPanelTab(tab => tab ? null : 'discover'), [])
+
+  // The artifact pane shows beside the chat while an output is focused or compare is on.
+  // Opening it folds the right panel to its rail (see rightSideLayout.js); closing it drops Widen.
+  // Opened by the user in a window too narrow for the chat and the pane side by
+  // side, it opens widened. One a turn opened stays beside the chat, which
+  // holds the reply. Resizing alone never changes either.
+  const paneOpen = isPaneOpen(focusedOutput, compareMode)
+  const opensWidened = (rightTab) => !paneFitsBeside({
+    rowWidth: window.innerWidth,
+    sidebarCollapsed: sessionsCollapsed,
+    rightPanelOpen: rightTab !== null,
+  })
+  const [paneWidened, setPaneWidened] = useState(() => paneOpen && opensWidened(rightTabWhenPaneOpens(rightPanelTab)))
+  const [prevPaneOpen, setPrevPaneOpen] = useState(paneOpen)
+  if (prevPaneOpen !== paneOpen) {
+    setPrevPaneOpen(paneOpen)
+    if (paneOpen) {
+      const rightTab = rightTabWhenPaneOpens(rightPanelTab)
+      setRightPanelTab(rightTab)
+      if (!focusFromTurn && opensWidened(rightTab)) setPaneWidened(true)
+    } else {
+      setPaneWidened(false)
+      setFocusFromTurn(false)
+    }
+  }
+  const togglePaneWidened = useCallback(() => setPaneWidened(v => !v), [])
 
   const resetCompare = useCallback(() => {
     setCompareMode('off')
     setCompareSelection([])
   }, [])
+
+  const closePane = useCallback(() => {
+    setFocusedOutput(null)
+    resetCompare()
+  }, [resetCompare])
 
   const startChoosingCompare = useCallback(() => setCompareMode('choosing-count'), [])
   const cancelChoosingCompare = useCallback(() => setCompareMode('off'), [])
@@ -367,51 +465,53 @@ function AuthenticatedApp({ user, onLogout }) {
     setCompareCount(count)
     setCompareSelection(createEmptySelection(count))
     setCompareMode('active')
-    setCompareSessionId(id => id + 1)
   }, [])
 
   const exitCompare = useCallback(() => resetCompare(), [resetCompare])
 
-  // A document opened from the Documents tab replaces whatever the centre pane shows, compare included.
+  // A document opened from the Documents tab replaces whatever the pane shows, compare included.
+  // Each one is a history entry, so Back closes it.
   const openDocument = useCallback((item) => {
     resetCompare()
     setFocusedOutput({ kind: 'document', data: item })
-  }, [resetCompare])
+    navigate(documentPath(item.id, threadIdRef.current), { state: { documentTitle: item.title } })
+  }, [resetCompare, navigate])
+
+  // A document opened from the chat goes through openDocument, so it gets a link too.
+  const focusOutput = useCallback((item) => {
+    if (item?.kind === 'document') openDocument(item.data)
+    else setFocusedOutput(item)
+  }, [openDocument])
 
   const toggleCompareSlot = useCallback((chart) => {
     setCompareSelection(prev => toggleSlot(prev, chart).selection)
   }, [])
 
+  // Chats change through the URL, so each is a history entry; the route
+  // effect above does the switching.
   const handleNewSession = useCallback(() => {
     setFocusedOutput(null)
     resetCompare()
-    newSession()
-  }, [newSession, resetCompare])
+    const shown = routeRef.current
+    if (shown.threadId) {
+      navigate(chatPath(null))
+    } else {
+      newSession()
+      if (shown.documentId) navigate(chatPath(null))
+    }
+  }, [newSession, resetCompare, navigate])
 
   const handleSwitchSession = useCallback((id) => {
     setFocusedOutput(null)
     resetCompare()
-    switchSession(id)
-  }, [switchSession, resetCompare])
+    if (id === routeRef.current.threadId) switchSession(id)
+    else navigate(chatPath(id))
+  }, [switchSession, resetCompare, navigate])
 
   const chatTitle = useMemo(() => {
     const active = sessions.find(session => (typeof session === 'string' ? session : session?.id) === threadId)
     return (active && typeof active === 'object' ? active.title : null) || (messages.length ? 'Chat' : 'New analysis')
   }, [sessions, threadId, messages.length])
-
-  const artifacts = useMemo(() => {
-    const seenArtifactIds = new Set()
-    const dedupedArtifacts = []
-    for (const msg of messages) {
-      for (const artifact of msg.artifacts || []) {
-        const key = artifact.id || JSON.stringify(artifact)
-        if (seenArtifactIds.has(key)) continue
-        seenArtifactIds.add(key)
-        dedupedArtifacts.push(artifact)
-      }
-    }
-    return dedupedArtifacts
-  }, [messages])
 
   // Detach, don't stop. Logging out is going away, not "abandon this work":
   // the turn keeps running, finishes, and its answer is in history at the
@@ -423,20 +523,29 @@ function AuthenticatedApp({ user, onLogout }) {
     onLogout()
   }, [detach, onLogout])
 
+  const compareControlProps = {
+    compareMode, compareCount, filledCount: filledCharts(compareSelection).length,
+    onStart: startChoosingCompare, onCancelChoosing: cancelChoosingCompare,
+    onPickCount: enterCompare, onExit: exitCompare,
+  }
+  const openDocumentId = focusedOutput?.kind === 'document' ? focusedOutput.data.id : null
+  // The download of the result that made the chart or table the pane shows.
+  const resultDownload = focusedOutput && focusedOutput.kind !== 'document'
+    ? downloadForOutput(messages.flatMap(msg => downloadableResults(msg.results)), focusedOutput.data)
+    : null
+  const paneSize = paneWidth({
+    kind: focusedOutput?.kind,
+    chartType: focusedOutput?.kind === 'chart' ? focusedOutput.data?.type : undefined,
+    compareActive: compareMode === 'active',
+    widened: paneWidened,
+  })
+
   return (
-    // Horizontally scrollable, not clipped. The three side panels are all
-    // fixed-width and flexShrink: 0 (232 + 380 + 308 = 920 px), so a viewport
-    // narrower than that plus the output panel's own floor has genuinely more
-    // content than width. `overflow: hidden` answered that by making the
-    // overflowing panel invisible AND unreachable -- measured at 556 px, the
-    // output column sat at left: 634 with a 0 px map inside it. Admitting the
-    // overflow means the user can reach it, and the three collapse toggles
-    // remain the way to make it fit.
-    //
-    // Deliberately NOT solved by auto-collapsing a panel at some breakpoint:
-    // that is what this layout used to do, and it was removed because it moved
-    // the layout around outside the user's control (see the collapse state
-    // above). Scrolling leaves the choice with them.
+    // Horizontally scrollable, not clipped. The sidebar, the chat's floor, the
+    // pane's floor and the right panel are all fixed, so a narrow viewport can
+    // have more content than width; scrolling keeps every column reachable,
+    // where `overflow: hidden` would make one invisible. Nothing collapses at a
+    // breakpoint: the layout only moves when the user opens or toggles something.
     <div style={{
       display:    'flex',
       height:     '100%',
@@ -456,62 +565,72 @@ function AuthenticatedApp({ user, onLogout }) {
         onDelete={deleteSession}
         onLogout={handleLogout}
         user={user}
-        artifacts={artifacts}
+        messages={messages}
+        focusedOutput={focusedOutput}
+        onFocusOutput={focusOutput}
+        onOpenDocument={openDocument}
+        openDocumentId={openDocumentId}
         collapsed={sessionsCollapsed}
         connectorsRequest={connectorsRequest}
         onCollapse={toggleSessionsCollapsed}
         onExpand={toggleSessionsCollapsed}
       />
 
-      {chatCollapsed ? (
-        <CollapsedRail label="chat" onExpand={toggleChatCollapsed} />
-      ) : (
-        <div style={{ width: '380px', flexShrink: 0, borderRight: '1px solid var(--border)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <Chat
-            messages={messages}
-            loading={loading}
-            error={error}
-            historyError={historyError}
-            onRetryHistory={retryHistory}
-            onReloadSession={reloadSession}
-            chatTitle={chatTitle}
-            onSend={sendMessage}
-            onAbort={stopTurn}
-            onClearError={clearError}
+      {/* Hidden, not unmounted, while the pane is widened, so the draft and scroll position survive. */}
+      <div style={{
+        flex: 1, minWidth: `${CHAT_MIN_WIDTH}px`, flexDirection: 'column', overflow: 'hidden',
+        display: paneOpen && paneWidened ? 'none' : 'flex',
+      }}>
+        <Chat
+          messages={messages}
+          loading={loading}
+          error={error}
+          historyError={historyError}
+          onRetryHistory={retryHistory}
+          onReloadSession={reloadSession}
+          chatTitle={chatTitle}
+          onSend={sendMessage}
+          onAbort={stopTurn}
+          onClearError={clearError}
+          focusedOutput={focusedOutput}
+          onFocusOutput={focusOutput}
+          compareMode={compareMode}
+          compareSelection={compareSelection}
+          onToggleCompareSlot={toggleCompareSlot}
+          headerActions={paneOpen ? null : <CompareControl {...compareControlProps} />}
+          onOpenConnectors={openConnectors}
+        />
+      </div>
+
+      {paneOpen && (
+        <div style={{
+          // Starts at its preset share and gives way, down to its floor, before the row overflows.
+          flex: `0 1 ${paneSize}`,
+          minWidth: `${PANE_MIN_WIDTH}px`,
+          display: 'flex',
+          borderLeft: '1px solid var(--border)',
+          overflow: 'hidden',
+        }}>
+          <OutputPanel
             focusedOutput={focusedOutput}
-            onFocusOutput={setFocusedOutput}
+            onFocusOutput={focusOutput}
+            onSend={sendMessage}
             compareMode={compareMode}
+            compareCount={compareCount}
             compareSelection={compareSelection}
-            onToggleCompareSlot={toggleCompareSlot}
-            onCollapse={toggleChatCollapsed}
-            onOpenConnectors={openConnectors}
+            onStartCompare={startChoosingCompare}
+            onCancelChooseCompare={cancelChoosingCompare}
+            onEnterCompare={enterCompare}
+            onExitCompare={exitCompare}
+            widened={paneWidened}
+            onToggleWiden={togglePaneWidened}
+            onClose={closePane}
+            resultDownload={resultDownload}
           />
         </div>
       )}
 
-      <OutputPanel
-        focusedOutput={focusedOutput}
-        onFocusOutput={setFocusedOutput}
-        onSend={sendMessage}
-        compareMode={compareMode}
-        compareCount={compareCount}
-        compareSelection={compareSelection}
-        compareSessionId={compareSessionId}
-        onStartCompare={startChoosingCompare}
-        onCancelChooseCompare={cancelChoosingCompare}
-        onEnterCompare={enterCompare}
-        onExitCompare={exitCompare}
-        sessionsCollapsed={sessionsCollapsed}
-        chatCollapsed={chatCollapsed}
-        rightPanelCollapsed={rightPanelCollapsed}
-        onCollapseSessions={toggleSessionsCollapsed}
-        onCollapseRightPanel={toggleRightPanelCollapsed}
-        rightPanelTab={rightPanelTab}
-        onSelectRightPanelTab={setRightPanelTab}
-        hasRunningJobs={hasRunningJobs}
-      />
-
-      {rightPanelTab !== null && (
+      {rightPanelTab !== null ? (
         <RightPanel
           tab={rightPanelTab}
           onSelectTab={setRightPanelTab}
@@ -528,9 +647,9 @@ function AuthenticatedApp({ user, onLogout }) {
           onCancelRun={cancelRun}
           onContinueRun={handleContinueRun}
           onAnswerRun={handleAnswerRun}
-          onOpenDocument={openDocument}
-          openDocumentId={focusedOutput?.kind === 'document' ? focusedOutput.data.id : null}
         />
+      ) : (
+        <RightRail onSelectTab={setRightPanelTab} hasRunningJobs={hasRunningJobs} />
       )}
     </div>
   )
@@ -540,6 +659,7 @@ export default function App() {
   const [state, dispatch] = useReducer(authReducer, initialAuthState)
   // Bumped by the retry button on the config-error screen.
   const [configAttempt, setConfigAttempt] = useState(0)
+  const navigate = useNavigate()
 
   // A 401 during an active session raises the re-auth modal instead of
   // wiping the session and dumping the user to the login screen.
@@ -637,8 +757,10 @@ export default function App() {
     // the call revoking the refresh token upstream never lands.
     dispatch({ type: 'logout-requested' })
     window.localStorage.removeItem(ACTIVE_THREAD_STORAGE_KEY)
+    // The next person to sign in here starts from a new chat, not this one's link.
+    navigate(chatPath(null), { replace: true })
     getSupabaseClient()?.auth.signOut().catch(() => {})
-  }, [])
+  }, [navigate])
 
   const retryConfig = useCallback(() => setConfigAttempt(n => n + 1), [])
   const retryRestore = useCallback(() => dispatch({ type: 'restore-retry' }), [])
