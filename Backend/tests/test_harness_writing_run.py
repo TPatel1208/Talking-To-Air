@@ -521,6 +521,7 @@ class WriteTests(WritingCase):
             sorted(self.desk.made("describe")), [("describe", ("chart_1",))] * 3,
         )
         self.assertEqual(self.model.tools_offered[1:], [["Draft"], ["Draft"]])
+        self.assertEqual(self.model.charges, [("document", "outline"), ("document", "writer"), ("document", "writer")])
 
         lines = [e for e in self.events.progress_events if e["stage"] == SECTION_STAGE]
         self.assertEqual(sorted(e["detail"]["key"] for e in lines), ["s1", "s2"])

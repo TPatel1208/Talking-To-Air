@@ -24,6 +24,7 @@ from tta_backend.harness.results import Mode, Result  # noqa: E402
 from tta_backend.harness.supervisor.supervisor import AppAnswer  # noqa: E402
 from tta_backend.harness.trace import Run, new_run_id  # noqa: E402
 from tta_backend.harness.writing.rewrite import Rewritten  # noqa: E402
+from tta_backend.infrastructure.llm_usage import current_charge  # noqa: E402
 from tta_backend.services import section_rewrite  # noqa: E402
 from tta_backend.services.section_rewrite import RewriteJobs, RewriteRefusedNow  # noqa: E402
 
@@ -41,6 +42,7 @@ class FakeSupervisor:
         self.to_start: list[tuple[str, dict[str, Any] | None]] = []
         self.states: dict[str, str] = {}
         self.messages: list[tuple[str, str | None, bool]] = []
+        self.charges: list[tuple[str, str]] = []
         self.answers: list[AppAnswer] = []
         self.continued: list[str] = []
         self.answer_refusal: str | None = None
@@ -67,6 +69,7 @@ class FakeSupervisor:
 
     async def turn(self, context, build_env, earthdata, message, answer=None, resume=None, *, thread=None, gathering=False):
         self.messages.append((message, thread, gathering))
+        self.charges.append(current_charge())
         if self.gate is not None:
             await self.gate.wait()
         results = [await self.put(new_run_id(), status, question) for status, question in self.to_start]
@@ -132,6 +135,7 @@ class RewriteJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done.status, done.suggestion_id, done.reason), ("done", self.made.suggestion_id, None))
         [(message, thread, gathering)] = self.supervisor.messages
         self.assertEqual((thread, gathering), (f"rewrite/{job.id}", True))
+        self.assertEqual(self.supervisor.charges, [("rewrite", "unknown")])
         self.assertIn("Comment:\nMake the smoke map for the full U.S.", message)
         self.assertIn("Smoke over New Jersey.", message)
         self.assertIn("Section: Smoke map", message)

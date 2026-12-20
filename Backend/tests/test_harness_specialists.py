@@ -431,6 +431,7 @@ class ToolCallTests(ExploreCase):
     async def test_the_model_is_offered_one_tool_per_bundle_capability_and_the_answer(self):
         [result] = await self.go(task(places=("NJ",)), script=[final()])
         self.assertEqual(result.status, "done")
+        self.assertEqual(self.model.charges, [("unknown", "explore")])
         expected = sorted(tool_name(c) for c in get_bundle("analyse").capabilities(self.registry))
         self.assertEqual(sorted(self.model.tools_offered[0]), sorted([*expected, ANSWER_TOOL]))
 

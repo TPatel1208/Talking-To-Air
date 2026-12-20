@@ -648,5 +648,88 @@ class AgentTypeWiringTests(unittest.TestCase):
         self.assertEqual(self._agent_type_of(model), "satellite")
 
 
+def _charged_total(model: str, feature: str, step: str, kind: str) -> float:
+    from tta_backend.infrastructure.metrics import LLM_TOKENS_TOTAL
+
+    want = {"model": model, "feature": feature, "step": step, "kind": kind}
+    for metric in LLM_TOKENS_TOTAL.collect():
+        for sample in metric.samples:
+            if sample.name.endswith("_total") and all(sample.labels.get(k) == v for k, v in want.items()):
+                return sample.value
+    return 0.0
+
+
+class ChargeTests(unittest.IsolatedAsyncioTestCase):
+    """Each call's tokens are charged to the feature and step it was made under."""
+
+    def setUp(self):
+        from unittest import mock
+
+        self.ledger = self.enterContext(mock.patch("tta_backend.utils.llm_timing.LEDGER"))
+
+    def _finish(self, callback, response, *, model):
+        run_id = uuid4()
+        callback.on_chat_model_start({}, [], run_id=run_id, invocation_params={"model": model})
+        callback.on_llm_end(response, run_id=run_id)
+
+    def test_counters_and_the_ledger_row_carry_the_charge(self):
+        from tta_backend.infrastructure.llm_usage import charged_to, llm_step
+        from tta_backend.utils.llm_timing import LlmTimingCallback
+
+        model = "claude-charge-happy-path"
+        with charged_to("document"), llm_step("writer"):
+            self._finish(LlmTimingCallback("satellite"), _llm_result({
+                "input_tokens": 1_000, "output_tokens": 200,
+                "input_token_details": {"cache_read": 600, "cache_creation": 300},
+            }), model=model)
+
+        totals = {k: _charged_total(model, "document", "writer", k)
+                  for k in ("input", "output", "cache_read", "cache_creation")}
+        self.assertEqual(totals, {"input": 1_000, "output": 200, "cache_read": 600, "cache_creation": 300})
+        [row] = [c.args[0] for c in self.ledger.record.call_args_list]
+        self.assertEqual(
+            (row.feature, row.step, row.model, row.outcome, row.input_tokens, row.output_tokens,
+             row.cache_read_tokens, row.cache_creation_tokens),
+            ("document", "writer", model, "success", 1_000, 200, 600, 300),
+        )
+        self.assertIsNotNone(row.at.tzinfo)
+
+    def test_a_call_outside_any_scope_is_unknown(self):
+        from tta_backend.utils.llm_timing import LlmTimingCallback
+
+        model = "gemini-uncharged"
+        self._finish(LlmTimingCallback(), _llm_result({"input_tokens": 10, "output_tokens": 2}), model=model)
+        self.assertEqual(_charged_total(model, "unknown", "unknown", "input"), 10)
+        [row] = [c.args[0] for c in self.ledger.record.call_args_list]
+        self.assertEqual((row.feature, row.step, row.cache_read_tokens), ("unknown", "unknown", None))
+
+    def test_a_failed_call_is_a_row_with_no_counts(self):
+        from tta_backend.infrastructure.llm_usage import charged_to, llm_step
+        from tta_backend.utils.llm_timing import LlmTimingCallback
+
+        callback = LlmTimingCallback("satellite")
+        run_id = uuid4()
+        with charged_to("review"), llm_step("reviewer"):
+            callback.on_chat_model_start({}, [], run_id=run_id, invocation_params={"model": "m-failed"})
+            callback.on_llm_error(TimeoutError(), run_id=run_id)
+        [row] = [c.args[0] for c in self.ledger.record.call_args_list]
+        self.assertEqual(
+            (row.feature, row.step, row.outcome, row.input_tokens, row.output_tokens),
+            ("review", "reviewer", "error", None, None),
+        )
+
+    async def test_the_charge_reaches_the_callback_through_an_async_model_call(self):
+        """LangChain runs a sync handler in an executor thread; it must still see the caller's charge."""
+        from tta_backend.harness.testing import ScriptedChatModel, answer
+        from tta_backend.infrastructure.llm_usage import charged_to, llm_step
+        from tta_backend.utils.llm_timing import LlmTimingCallback
+
+        model = ScriptedChatModel(script=[answer("ok", usage=(40, 4))], callbacks=[LlmTimingCallback("supervisor")])
+        with charged_to("chat"), llm_step("explore"):
+            await model.ainvoke("hello")
+        [row] = [c.args[0] for c in self.ledger.record.call_args_list]
+        self.assertEqual((row.feature, row.step, row.input_tokens, row.output_tokens), ("chat", "explore", 40, 4))
+
+
 if __name__ == "__main__":
     unittest.main()

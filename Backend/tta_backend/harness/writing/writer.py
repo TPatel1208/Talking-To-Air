@@ -20,6 +20,7 @@ from tta_backend.harness.writing.draft import Draft
 from tta_backend.harness.writing.evidence import Evidence, writer_view
 from tta_backend.harness.writing.port import DeskArtifact
 from tta_backend.harness.writing.recording import cut_text, usage_view
+from tta_backend.infrastructure.llm_usage import llm_step
 
 WRITE_STEP = "document.write"
 WRITER_TOOL = Draft.__name__
@@ -161,7 +162,10 @@ async def draft_section(
     try:
         async with env.recorder.step(kind="agent", step=WRITE_STEP, params=params) as scope:
             choice = env.model_for("agent_step")
-            asked = await ask_structured(choice, prompt, Draft, CORRECTION, backoff=backoff, label="the section writer")
+            with llm_step("writer"):
+                asked = await ask_structured(
+                    choice, prompt, Draft, CORRECTION, backoff=backoff, label="the section writer",
+                )
             usage = usage_view(asked.usage)
             if asked.outcome == "internal_error":
                 raise StepFailure(FailureCategory.INTERNAL_ERROR, "The section writer hit an internal error.", result=usage)

@@ -26,6 +26,7 @@ from tta_backend.harness.trace import FailureCategory, StepFailure
 from tta_backend.harness.workflows.agent import Prompt, ask_structured, value_json
 from tta_backend.harness.writing.evidence import REVIEW_STEP
 from tta_backend.harness.writing.recording import usage_view
+from tta_backend.infrastructure.llm_usage import llm_step
 
 # Most conflicts one answer may hold, and most kept from one review.
 MAX_CONFLICTS = 10
@@ -191,7 +192,8 @@ async def find_conflicts(
         async with env.recorder.step(kind="agent", step=REVIEW_STEP, params=params) as scope:
             choice = env.model_for("agent_step")
             prompt = review_prompt(document_title, sections, open_conflicts)
-            asked = await ask_structured(choice, prompt, Conflicts, CORRECTION, backoff=backoff, label="the reviewer")
+            with llm_step("reviewer"):
+                asked = await ask_structured(choice, prompt, Conflicts, CORRECTION, backoff=backoff, label="the reviewer")
             usage = usage_view(asked.usage)
             if asked.outcome == "internal_error":
                 raise StepFailure(FailureCategory.INTERNAL_ERROR, "The reviewer hit an internal error.", result=usage)

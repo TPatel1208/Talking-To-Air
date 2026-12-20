@@ -128,6 +128,7 @@ class ScriptedSupervisorTurnTests(SupervisorCase):
 
         names = events(frames)
         self.assertEqual(names[-1], "done")
+        self.assertEqual(model.charges, [("chat", "supervisor")] * 2)
         self.assertIn("status", names)
         self.assertLess(names.index("status"), names.index("chart"))
         self.assertLess(names.index("chart"), names.index("text"))

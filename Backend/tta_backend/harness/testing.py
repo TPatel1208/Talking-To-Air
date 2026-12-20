@@ -48,6 +48,7 @@ from tta_backend.harness.run_context import (
 )
 from tta_backend.harness.storage import Stores, memory_stores
 from tta_backend.harness.trace import Run, new_run_id
+from tta_backend.infrastructure.llm_usage import current_charge
 
 if TYPE_CHECKING:
     from tta_backend.harness.writing.port import DocumentDesk
@@ -311,14 +312,16 @@ class ScriptedChatModel(BaseChatModel):
 
     Each call takes the next turn: an AIMessage is returned (a copy), an
     exception is raised. ``received`` holds the messages each call was sent,
-    ``tools_offered`` the tool names bound for it and ``tool_choices`` the
-    tool choice it was bound with.
+    ``tools_offered`` the tool names bound for it, ``tool_choices`` the
+    tool choice it was bound with and ``charges`` the (feature, step) its
+    usage is charged to.
     """
 
     script: list[Any] = Field(default_factory=list)
     received: list[list[BaseMessage]] = Field(default_factory=list)
     tools_offered: list[list[str]] = Field(default_factory=list)
     tool_choices: list[Any] = Field(default_factory=list)
+    charges: list[tuple[str, str]] = Field(default_factory=list)
     position: int = 0
 
     @property
@@ -343,6 +346,7 @@ class ScriptedChatModel(BaseChatModel):
         self.received.append(list(messages))
         self.tools_offered.append(list(kwargs.get("tool_names", [])))
         self.tool_choices.append(kwargs.get("tool_choice"))
+        self.charges.append(current_charge())
         if self.position >= len(self.script):
             raise ScriptExhausted(f"the script has {len(self.script)} turns")
         turn = self.script[self.position]

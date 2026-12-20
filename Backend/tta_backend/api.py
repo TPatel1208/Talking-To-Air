@@ -138,7 +138,15 @@ from tta_backend.services.provenance_service import get_citations, get_lineage
 from cryptography.fernet import MultiFernet
 
 from tta_backend.infrastructure.connector_crypto import encrypt_secret, get_connector_cipher
-from tta_backend.utils.db import active_pool_connections, check_db_pool, close_db_pool, init_db_pool, validate_config
+from tta_backend.infrastructure.llm_usage import LEDGER
+from tta_backend.utils.db import (
+    active_pool_connections,
+    check_db_pool,
+    close_db_pool,
+    init_db_pool,
+    pg_connection,
+    validate_config,
+)
 from tta_backend.infrastructure.logging import configure_logging
 from tta_backend.infrastructure.metrics import (
     observe_http_request,
@@ -281,6 +289,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         airnow=airnow_key_injector,
     )
     app.state.agent = agent
+    LEDGER.start(pg_connection)
     logger.info("startup_complete")
     try:
         yield
@@ -300,6 +309,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # flushes what they had buffered. Both before the pool they share.
         await app.state.turn_registry.aclose()
         await app.state.turn_event_log.aclose()
+        await LEDGER.stop()
         await app.state.redis.aclose()
         app.state.turn_registry = None
         app.state.turn_event_log = None

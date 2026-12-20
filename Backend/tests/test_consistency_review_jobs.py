@@ -91,7 +91,7 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         self.service = DocumentService(self.store, FakeReader())
         self.answers: list[Any] = []
         self.prompts: list[str] = []
-        model = Responder(respond=self.respond)
+        self.model = model = Responder(respond=self.respond)
         build = env_factory(tmp.name, models=ScriptedModels({"agent_step": ModelChoice(NamedModel(model, "fake:reviewer"))}))
         earthdata = FakeEarthdata()
         self.chat = make_chat(
@@ -156,6 +156,7 @@ class ReviewJobsTests(unittest.IsolatedAsyncioTestCase):
         done = await self.review(answer(conflict()))
 
         self.assertEqual((done.status, done.reason), ("done", None))
+        self.assertEqual(self.model.charges, [("review", "reviewer")])
         self.assertEqual(done.versions, {self.intro.id: 1, self.results.id: 1})
         [comment] = await self.comments()
         self.assertEqual(

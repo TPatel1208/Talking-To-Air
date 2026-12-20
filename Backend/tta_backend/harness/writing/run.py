@@ -57,6 +57,7 @@ from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Document
 from tta_backend.harness.writing.recording import cut_text, fits
 from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.writing.writer import draft_section, writer_prompt
+from tta_backend.infrastructure.llm_usage import charged_to
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +163,8 @@ async def start_document(
             scope.result = {"runs": len(runs)}
         return await _propose(env, asked, runs, revision=0, backoff=backoff)
 
-    return await _guarded(context, run_id, body)
+    with charged_to("document"):
+        return await _guarded(context, run_id, body)
 
 
 def _reply(run_id: str, answer: Any) -> str | None:
@@ -241,7 +243,8 @@ async def resume_document(
             env, request, runs, revision=revisions + 1, previous=outline, change=change, backoff=backoff,
         )
 
-    return await _guarded(context, run_id, body)
+    with charged_to("document"):
+        return await _guarded(context, run_id, body)
 
 
 async def _propose(

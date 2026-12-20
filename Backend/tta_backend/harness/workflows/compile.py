@@ -112,6 +112,7 @@ from tta_backend.harness.workflows.expressions import (
 )
 from tta_backend.harness.workflows.loader import approved_parameter
 from tta_backend.harness.workflows.spec import AgentStep, AskStep, StopStep, UseStep, WorkflowSpec
+from tta_backend.infrastructure.llm_usage import llm_step
 
 APPROVED = "approved"
 BEGIN_SUFFIX = ".begin"
@@ -888,9 +889,11 @@ class _StepNodes:
                     raise oversized
                 choice = env.model_for("agent_step")
                 prompt = build_prompt(self.step.agent.instruction, reads, notes, returns)
-                asked = await ask_model(
-                    choice, prompt, returns, max_retries=context.retry.model_retries, backoff=context.retry.model_backoff,
-                )
+                with llm_step("workflow"):
+                    asked = await ask_model(
+                        choice, prompt, returns,
+                        max_retries=context.retry.model_retries, backoff=context.retry.model_backoff,
+                    )
                 usage = _usage(asked.usage)
                 if asked.outcome == "internal_error":
                     raise StepFailure(FailureCategory.INTERNAL_ERROR, AGENT_INTERNAL.format(step=self.id), result=usage)
