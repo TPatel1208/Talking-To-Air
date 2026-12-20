@@ -63,6 +63,7 @@ from tta_backend.harness.trace import (
     StepFailure,
     new_run_id,
 )
+from tta_backend.infrastructure.llm_usage import llm_step
 
 logger = logging.getLogger(__name__)
 
@@ -219,10 +220,11 @@ class _Task:
         except StepFailure as missing:
             return _Outcome.failed(missing.category, missing.reason)
         caller = Caller(self.env, self.state, self.notes, seq, instruments=self.instruments)
-        stopped = await self._prepare(caller, choice)
-        if stopped is not None:
-            return stopped
-        return await self._explore(caller, choice)
+        with llm_step("explore"):
+            stopped = await self._prepare(caller, choice)
+            if stopped is not None:
+                return stopped
+            return await self._explore(caller, choice)
 
     async def _prepare(self, caller: Caller, choice: ModelChoice) -> _Outcome | None:
         """Check the given handles and resolve each place; an outcome when that ends the task."""

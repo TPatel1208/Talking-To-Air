@@ -160,6 +160,7 @@ class FindConflictsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found.answer.conflicts, (conflict(),))
         self.assertEqual([f.quote for f in found.kept], ["on June 7"])
         [sent] = self.model.received
+        self.assertEqual(self.model.charges, [("unknown", "reviewer")])
         self.assertEqual(next(m.text for m in sent if isinstance(m, SystemMessage)), SYSTEM)
         self.assertIn("[1] Smoke reached New Jersey on June 6.", human(sent))
         [entry] = await self.entries()

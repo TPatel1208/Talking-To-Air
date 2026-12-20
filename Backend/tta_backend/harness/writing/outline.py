@@ -21,6 +21,7 @@ from tta_backend.harness.workflows.agent import Prompt, ask_structured, value_js
 from tta_backend.harness.writing.evidence import Evidence, outline_view
 from tta_backend.harness.writing.port import DeskArtifact
 from tta_backend.harness.writing.recording import usage_view
+from tta_backend.infrastructure.llm_usage import llm_step
 
 OUTLINE_STEP = "document.outline"
 MAX_TITLE_CHARS = 120
@@ -169,9 +170,10 @@ async def propose_outline(
         try:
             async with env.recorder.step(kind="agent", step=OUTLINE_STEP, params=params) as scope:
                 choice = env.model_for("agent_step")
-                asked = await ask_structured(
-                    choice, prompt, Outline, CORRECTION, backoff=backoff, label="the outline proposer",
-                )
+                with llm_step("outline"):
+                    asked = await ask_structured(
+                        choice, prompt, Outline, CORRECTION, backoff=backoff, label="the outline proposer",
+                    )
                 usage = usage_view(asked.usage)
                 if asked.outcome == "internal_error":
                     raise StepFailure(FailureCategory.INTERNAL_ERROR, OUTLINE_FAILED, result=usage)

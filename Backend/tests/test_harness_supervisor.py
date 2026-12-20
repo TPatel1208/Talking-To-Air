@@ -237,6 +237,8 @@ class WorkflowTurnTests(SupervisorCase):
         self.assertEqual(view, json.loads(result_view(result)))
         self.assertEqual(view["mode"], f"Draft workflow: map v{latest}")
         self.assertEqual((turn.model_calls, turn.tool_calls), (2, 1))
+        # The chat host names the feature; the supervisor names only the step.
+        self.assertEqual(model.charges, [("unknown", "supervisor")] * 2)
 
         await self.turn(supervisor, "Is it ready?")
         ledger = ledger_text(model.received[2])
@@ -1127,7 +1129,7 @@ class HistoryTests(SupervisorCase):
         long = "A long answer about ozone. " * 20
         model = Model(script=[answer(long), answer("Short.")])
         summary = Model(script=[answer("Earlier the user asked about ozone.")])
-        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=50, keep_messages=2))
+        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=50, keep_tokens=20))
 
         await self.turn(supervisor, "Tell me about ozone.")
         self.assertEqual(summary.calls, 0)
@@ -1135,6 +1137,8 @@ class HistoryTests(SupervisorCase):
 
         self.assertEqual((turn.status, turn.text), ("answered", "Short."))
         self.assertEqual(summary.calls, 1)
+        self.assertEqual(summary.charges, [("unknown", "summary")])
+        self.assertEqual(model.charges[1], ("unknown", "supervisor"))
         sent = model.received[1]
         self.assertIn("Earlier the user asked about ozone.", sent[1].text)
         self.assertNotIn("Tell me about ozone.", [m.text for m in sent])
@@ -1143,6 +1147,24 @@ class HistoryTests(SupervisorCase):
         saved = [m.text for m in await self.checkpoint()]
         self.assertNotIn("Tell me about ozone.", saved)
         self.assertEqual(saved[-1], "Short.")
+
+    async def test_what_a_summary_keeps_leaves_room_so_the_next_turn_is_not_summarised_again(self):
+        long = "A long answer about ozone. " * 20
+        model = Model(script=[answer(long), answer("Short."), answer("Still short.")])
+        summary = Model(script=[answer("Earlier the user asked about ozone.")])
+        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=50, keep_tokens=20))
+
+        await self.turn(supervisor, "Tell me about ozone.")
+        await self.turn(supervisor, "And now?")
+        turn = await self.turn(supervisor, "And then?")
+
+        self.assertEqual((turn.status, turn.text), ("answered", "Still short."))
+        self.assertEqual(summary.calls, 1)
+        self.assertNotIn(long, [m.text for m in model.received[2]])
+
+    def test_a_summary_keeps_less_than_starts_one(self):
+        with self.assertRaises(ValueError):
+            SupervisorLimits(summarise_above_tokens=6_000, keep_tokens=6_000)
 
     async def test_old_tool_results_are_cleared_from_what_the_model_sees_but_kept_in_the_checkpoint(self):
         model = Model(script=[tool_call("resolve_area", {"place": "NJ"}), answer("Done.")])

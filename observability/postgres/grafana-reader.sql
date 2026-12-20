@@ -22,12 +22,13 @@ ALTER ROLE grafana_reader SET statement_timeout = '30s';
 GRANT CONNECT ON DATABASE talking_to_air_memory TO grafana_reader;
 GRANT USAGE ON SCHEMA public TO grafana_reader;
 
--- The backend creates the trace tables; before it has, there is nothing to
--- grant, and the next start applies the grants.
+-- The backend creates the trace and usage tables; before it has, there is
+-- nothing to grant, and the next start applies the grants.
 SELECT to_regclass('public.harness_runs') IS NOT NULL
-   AND to_regclass('public.harness_trace_entries') IS NOT NULL AS have_tables \gset
+   AND to_regclass('public.harness_trace_entries') IS NOT NULL
+   AND to_regclass('public.llm_usage') IS NOT NULL AS have_tables \gset
 \if :have_tables
 \i /sql/grafana-grants.sql
 \else
-\echo 'The harness trace tables do not exist yet; grafana_reader gets its grants on the next start.'
+\echo 'The harness trace and llm_usage tables do not exist yet; grafana_reader gets its grants on the next start.'
 \endif

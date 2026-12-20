@@ -103,6 +103,7 @@ from tta_backend.harness.workflows.runner import (
 )
 from tta_backend.harness.writing.evidence import is_document_run
 from tta_backend.harness.writing.run import resume_document
+from tta_backend.infrastructure.llm_usage import llm_step
 
 logger = logging.getLogger(__name__)
 
@@ -140,16 +141,22 @@ class SupervisorLimits:
 
     model_calls: int = 6
     tool_calls: int = 4
-    summarise_above_tokens: int = 12_000
-    keep_messages: int = 20
+    # The trigger also reads the prompt size the provider reported, which
+    # includes the system prompt and tools (about 6k tokens), so it sits well
+    # above what a summary keeps: one summary then lasts several turns instead
+    # of running again before the next call and resetting the prompt cache.
+    summarise_above_tokens: int = 20_000
+    keep_tokens: int = 6_000
     clear_tool_results_above_tokens: int = 8_000
     keep_tool_results: int = 3
 
     def __post_init__(self) -> None:
         if self.model_calls < 1 or self.tool_calls < 1:
             raise ValueError("model_calls and tool_calls are at least 1")
-        if min(self.summarise_above_tokens, self.keep_messages, self.clear_tool_results_above_tokens) < 1:
-            raise ValueError("token thresholds and keep_messages are at least 1")
+        if min(self.summarise_above_tokens, self.keep_tokens, self.clear_tool_results_above_tokens) < 1:
+            raise ValueError("token thresholds and keep_tokens are at least 1")
+        if self.keep_tokens >= self.summarise_above_tokens:
+            raise ValueError("keep_tokens is below summarise_above_tokens")
         if self.keep_tool_results < 0:
             raise ValueError("keep_tool_results is at least 0")
 
@@ -247,6 +254,23 @@ def _with_ledger(messages: Sequence[AnyMessage], ledger: HumanMessage) -> list[A
         if isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") != SUMMARY_SOURCE:
             return [*messages[:index], ledger, *messages[index:]]
     return [*messages, ledger]
+
+
+class ChargedSummarization(SummarizationMiddleware):
+    """Summarisation whose model calls are charged to the summary step."""
+
+    @property
+    def name(self) -> str:
+        # The graph node keeps the parent's name, so saved checkpoints still resume.
+        return SummarizationMiddleware.__name__
+
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        with llm_step("summary"):
+            return super().before_model(state, runtime)
+
+    async def abefore_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        with llm_step("summary"):
+            return await super().abefore_model(state, runtime)
 
 
 class LedgerMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -600,10 +624,10 @@ class Supervisor:
         summary = self._models.for_role("agent_step") or choice
         limits = self._limits
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
-            SummarizationMiddleware(
+            ChargedSummarization(
                 summary.model,
                 trigger=("tokens", limits.summarise_above_tokens),
-                keep=("messages", limits.keep_messages),
+                keep=("tokens", limits.keep_tokens),
             ),
             *resilience_middleware(choice, backoff=self._backoff),
             meter,
@@ -685,10 +709,11 @@ class Supervisor:
             if choice is None or meter is None:
                 status, wording = "failed", NO_MODEL_REASON.format(role="supervisor")
             else:
-                status, wording, prose = await self._run(
-                    self._agent(choice, tools, guard, meter, turn_context(context, ledger)), context, stream, guard,
-                    opening, thread,
-                )
+                with llm_step("supervisor"):
+                    status, wording, prose = await self._run(
+                        self._agent(choice, tools, guard, meter, turn_context(context, ledger)), context, stream,
+                        guard, opening, thread,
+                    )
         except asyncio.CancelledError:
             await asyncio.shield(tools.close())
             raise

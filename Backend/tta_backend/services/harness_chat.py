@@ -112,6 +112,7 @@ from tta_backend.harness.workflows.answers import answerable
 from tta_backend.harness.trace import FailureCategory, RunNotFound, TraceStore
 from tta_backend.harness.workflows.loader import WorkflowCatalogue
 from tta_backend.harness.workflows.runner import EnvFactory, connect_reason
+from tta_backend.infrastructure.llm_usage import charged_to
 from tta_backend.infrastructure.settings import Settings
 from tta_backend.models.artifact import ArtifactReference
 from tta_backend.models.transcript import ConnectorName, TranscriptDocument, TranscriptResult, TranscriptTurn
@@ -840,9 +841,10 @@ class HarnessChat:
             if resumed is not None:
                 extra["resume"] = resumed
             try:
-                outcome = ("__turn__", await self.supervisor.turn(
-                    context, ports.build_env, ports.earthdata, message, **extra,
-                ))
+                with charged_to("chat"):
+                    outcome = ("__turn__", await self.supervisor.turn(
+                        context, ports.build_env, ports.earthdata, message, **extra,
+                    ))
             except BaseException as exc:
                 outcome = ("__error__", exc)
                 if not isinstance(exc, Exception | asyncio.CancelledError):
@@ -1145,12 +1147,14 @@ async def build_harness_chat(
     from tta_backend.harness.storage import ensure_tables, postgres_stores
     from tta_backend.harness.workflows import WorkflowRunner
     from tta_backend.harness.workflows.loader import load_packs
+    from tta_backend.infrastructure.llm_usage import ensure_usage_table
     from tta_backend.infrastructure.metrics import initialize_capability_labelsets
     from tta_backend.services.harness_models import AppModels
     from tta_backend.utils.db import get_checkpointer, pg_connection
     from tta_backend.utils.plotting import RegionResolver
 
     await ensure_tables(pg_connection)
+    await ensure_usage_table(pg_connection)
     await ensure_document_tables(pg_connection)
     document_store = PostgresDocumentStore(pg_connection)
     stores = postgres_stores(pg_connection)

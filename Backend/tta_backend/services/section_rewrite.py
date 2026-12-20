@@ -47,6 +47,7 @@ from tta_backend.harness.workflows.answers import answerable
 from tta_backend.harness.workflows.runner import EnvFactory
 from tta_backend.harness.writing.port import DeskBrief
 from tta_backend.harness.writing.rewrite import NO_SECTION, RewriteAsk, RewriteRefused, rewrite_section
+from tta_backend.infrastructure.llm_usage import charged_to
 from tta_backend.services.harness_chat import HarnessChat, question_payload
 from tta_backend.utils.streaming import get_call_budget, user_id_context
 
@@ -311,7 +312,7 @@ class RewriteJobs:
         context, ports = self._chat.quiet_context(conversation, user_id)
         heartbeat = asyncio.create_task(self._beat(store, job))
         try:
-            with user_id_context(user_id):
+            with user_id_context(user_id), charged_to("rewrite"):
                 # Set here so the tasks a turn starts share one budget, as in a chat turn.
                 get_call_budget()
                 await self._steps(store, supervisor, context, ports.build_env, ports.earthdata, job, phase)

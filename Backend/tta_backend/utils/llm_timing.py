@@ -9,14 +9,15 @@ ChatGoogleGenerativeAI can retry inside the provider SDK, below LangChain's
 ``on_retry`` callback, so those delays may otherwise appear only as an
 unexplained increase in LLM latency.
 
-The callback also records ``input_tokens``, ``output_tokens``, and
-``input_token_details["cache_read"]``. ``cache_read`` shows how much of the
-repeated system-prompt/tool-schema prefix was served from the provider's
-prompt cache, allowing cache effectiveness to be measured directly.
+The callback also records ``input_tokens``, ``output_tokens``, and the
+``cache_read`` and ``cache_creation`` parts of ``input_token_details``, charged
+to the feature and step the call was made under (infrastructure/llm_usage.py):
+as Prometheus counters, and as one ``llm_usage`` row per call.
 """
 
 from __future__ import annotations
 
+import datetime
 import threading
 import time
 from collections.abc import Callable
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from langchain_core.outputs import LLMResult
     from tenacity import RetryCallState
 
+from tta_backend.infrastructure.llm_usage import LEDGER, UsageRow, current_charge
 from tta_backend.infrastructure.phase_timing import record_phase
 
 # A run whose end callback never arrives (a turn cancelled by the
@@ -109,31 +111,41 @@ def _usage_context(response: Any) -> dict[str, int]:
             value = usage.get(source_key)
             if isinstance(value, int) and not isinstance(value, bool):
                 context[context_key] = value
-        # cache_read is a *breakdown* of input_tokens, not an addition to it
-        # (LangChain's UsageMetadata contract), so the hit rate for a call is
+        # The cache counts are a *breakdown* of input_tokens, not additions to
+        # it (LangChain's UsageMetadata contract), so the hit rate for a call is
         # cache_read_tokens / input_tokens.
         details = usage.get("input_token_details")
         if isinstance(details, dict):
-            cache_read = details.get("cache_read")
-            if isinstance(cache_read, int) and not isinstance(cache_read, bool):
-                context["cache_read_tokens"] = cache_read
+            for detail_key, context_key in (
+                ("cache_read", "cache_read_tokens"),
+                ("cache_creation", "cache_creation_tokens"),
+            ):
+                value = details.get(detail_key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    context[context_key] = value
         return context
     except Exception:  # pragma: no cover -- defensive; see docstring
         return {}
 
 
-# Context key -> the ``kind`` label it counts under. Only these three keys are
-# forwarded to the counters; any other context a call site adds stays on the
-# log line alone.
+# Context key -> the ``kind`` label it counts under. Only these keys are
+# forwarded to the counters and the ledger; any other context a call site adds
+# stays on the log line alone.
 _TOKEN_KINDS = (
     ("input_tokens", "input"),
     ("output_tokens", "output"),
     ("cache_read_tokens", "cache_read"),
+    ("cache_creation_tokens", "cache_creation"),
 )
 
 
-def _record_token_counters(model: str, agent_type: str, context: dict[str, Any]) -> None:
-    """Add whichever token counts ``context`` carries to the counters.
+def _token(context: dict[str, Any], key: str) -> int | None:
+    value = context.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _record_usage(model: str, agent_type: str, outcome: str, context: dict[str, Any]) -> None:
+    """Add the call's token counts to the counters and its row to the ledger.
 
     Never raises, for the reason the rest of this module does not: it runs on
     the hot path, and a telemetry failure must not be why a turn fails.
@@ -141,10 +153,22 @@ def _record_token_counters(model: str, agent_type: str, context: dict[str, Any])
     try:
         from tta_backend.infrastructure.metrics import record_llm_tokens
 
+        feature, step = current_charge()
         for context_key, kind in _TOKEN_KINDS:
-            tokens = context.get(context_key)
-            if isinstance(tokens, int):
-                record_llm_tokens(model, agent_type, kind, tokens)
+            tokens = _token(context, context_key)
+            if tokens is not None:
+                record_llm_tokens(model, agent_type, feature, step, kind, tokens)
+        LEDGER.record(UsageRow(
+            at=datetime.datetime.now(datetime.UTC),
+            feature=feature,
+            step=step,
+            model=model,
+            outcome=outcome,
+            input_tokens=_token(context, "input_tokens"),
+            output_tokens=_token(context, "output_tokens"),
+            cache_read_tokens=_token(context, "cache_read_tokens"),
+            cache_creation_tokens=_token(context, "cache_creation_tokens"),
+        ))
     except Exception:  # pragma: no cover -- defensive; see docstring
         pass
 
@@ -216,11 +240,9 @@ class LlmTimingCallback(BaseCallbackHandler):
             retries=retries,
             **context,
         )
-        # Counters after the log line, and keyed by the same ``model`` the span
-        # was charged to, so a call's duration and its token cost are always
-        # attributed to the same series -- the sub-agents run different models
-        # concurrently, and split attribution would make cost per model a guess.
-        _record_token_counters(model, self._agent_type, context)
+        # Keyed by the same ``model`` the span was charged to, so a call's
+        # duration and its token cost always land on the same series.
+        _record_usage(model, self._agent_type, outcome, context)
 
     # on_chat_model_start, not on_llm_start, is what a chat model raises --
     # both are implemented because build_chat_model is not the only thing

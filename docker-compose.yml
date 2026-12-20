@@ -690,7 +690,7 @@ services:
           exit 1
         fi
         for attempt in $$(seq 1 60); do
-          tables="$$(psql --no-psqlrc -tAc "SELECT to_regclass('public.harness_trace_entries') IS NOT NULL")"
+          tables="$$(psql --no-psqlrc -tAc "SELECT to_regclass('public.llm_usage') IS NOT NULL")"
           [ "$$tables" = "t" ] && break
           sleep 2
         done

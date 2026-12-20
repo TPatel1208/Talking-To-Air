@@ -64,6 +64,7 @@ from tta_backend.harness.writing.consistency import (
     find_conflicts,
 )
 from tta_backend.harness.writing.run import MODE, _ended, _finish, _guarded
+from tta_backend.infrastructure.llm_usage import charged_to
 from tta_backend.services import section_rewrite
 from tta_backend.services.artifact_store import artifact_store
 from tta_backend.services.harness_chat import HarnessChat
@@ -302,7 +303,7 @@ class ReviewJobs:
         context, ports = self._chat.quiet_context(conversation, job.user_id)
         heartbeat = asyncio.create_task(self._beat(store, job))
         try:
-            with user_id_context(job.user_id):
+            with user_id_context(job.user_id), charged_to("review"):
                 get_call_budget()
                 await self._steps(store, context, ports.build_env, job)
         except ReviewClosed:

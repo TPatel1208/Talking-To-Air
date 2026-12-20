@@ -138,40 +138,25 @@ CUBE_INDEX_INVALIDATIONS_TOTAL = Counter(
     "cube_index_invalidations_total",
     "Indexed cubes dropped because a verified export delivered different content.",
 )
-# Token accounting for provider chat completions (utils/llm_timing.py). The
-# ``llm_call`` histogram made model *latency* visible; this makes model *cost*
-# visible, which nothing in this backend could measure before -- so "what does
-# a turn cost" and "is the constant prefix hitting the provider's prompt cache"
-# were both unanswerable.
-#
-# ``kind`` is one of:
-#   input       -- total prompt tokens billed for the call
-#   output      -- completion tokens, thinking/reasoning tokens included
-#   cache_read  -- the SUBSET of ``input`` that hit the provider's prompt cache
-#
-# cache_read is a *breakdown* of input, never additional to it (that is
-# LangChain's UsageMetadata contract: input_token_details decomposes
-# input_tokens). So the cache hit rate is cache_read/input, and summing the
-# three kinds does not give a meaningful total -- an alert that does so is
-# double-counting the cached tokens.
-#
-# Deliberately NOT pre-declared in initialize_labelsets() like every other
-# labelset here: the model label is configuration (infrastructure/settings.py resolves
-# it from the environment per agent), not a closed vocabulary, so hardcoding
-# ids here would duplicate _VETTED_MODELS and go stale the first time one is
-# swapped. A model with no series has genuinely never been called.
-# ``agent_type`` is the role a model was built for (services/harness_models.py:
-# "supervisor" for the supervisor and exploration, "satellite" for a
-# workflow's agent steps). The label exists because ``model`` cannot
-# substitute for it: two roles may share a model id while sending very
-# different prefixes, which is exactly what anyone reading this metric is
-# trying to compare.
+# Tokens per provider chat completion (utils/llm_timing.py). ``kind`` is one of:
+#   input           -- prompt tokens billed for the call
+#   output          -- completion tokens, thinking tokens included
+#   cache_read      -- the part of ``input`` read from the provider's prompt cache
+#   cache_creation  -- the part of ``input`` written to it
+# The two cache kinds are parts of input, not additions, so summing every kind
+# double-counts. ``agent_type`` is the role the model was built for;
+# ``feature`` and ``step`` are what the call was charged to
+# (infrastructure/llm_usage.py). Not pre-declared: ``model`` comes from
+# configuration, and a model with no series has never been called.
 LLM_TOKENS_TOTAL = Counter(
     "llm_tokens_total",
-    "Provider tokens billed for chat completions, by model, agent_type and "
-    "kind. 'cache_read' is the subset of 'input' that hit the prompt cache, "
-    "not an addition to it.",
-    ["model", "agent_type", "kind"],
+    "Provider tokens billed for chat completions, by model, agent_type, feature, step and kind. "
+    "'cache_read' and 'cache_creation' are parts of 'input', not additions to it.",
+    ["model", "agent_type", "feature", "step", "kind"],
+)
+LLM_USAGE_ROWS_DROPPED_TOTAL = Counter(
+    "llm_usage_rows_dropped_total",
+    "Model-call usage rows lost before reaching the llm_usage table because its buffer was full.",
 )
 PIPELINE_PHASE_DURATION_SECONDS = Histogram(
     "pipeline_phase_duration_seconds",
@@ -326,14 +311,9 @@ def observe_phase_duration(phase: str, duration_seconds: float) -> None:
     PIPELINE_PHASE_DURATION_SECONDS.labels(phase=phase).observe(duration_seconds)
 
 
-def record_llm_tokens(model: str, agent_type: str, kind: str, tokens: int) -> None:
-    """Add ``tokens`` to the ``model``/``agent_type``/``kind`` series.
-
-    Called only for a count the provider actually reported -- see
-    utils.llm_timing._usage_context for why an absent count must not be
-    recorded as a zero.
-    """
-    LLM_TOKENS_TOTAL.labels(model=model, agent_type=agent_type, kind=kind).inc(tokens)
+def record_llm_tokens(model: str, agent_type: str, feature: str, step: str, kind: str, tokens: int) -> None:
+    """Add ``tokens`` to one series; called only for a count the provider reported."""
+    LLM_TOKENS_TOTAL.labels(model=model, agent_type=agent_type, feature=feature, step=step, kind=kind).inc(tokens)
 
 
 def record_harness_step(

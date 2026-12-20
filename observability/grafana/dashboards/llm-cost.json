@@ -1,7 +1,7 @@
 {
   "uid": "tta-llm-cost",
   "title": "LLM cost",
-  "description": "What do turns cost, and is the prompt cache working?",
+  "description": "Where model tokens go, by feature, step and model, and whether the prompt cache is working.",
   "tags": [
     "talking-to-air"
   ],
@@ -9,9 +9,9 @@
   "editable": true,
   "schemaVersion": 41,
   "version": 1,
-  "refresh": "30s",
+  "refresh": "1m",
   "time": {
-    "from": "now-6h",
+    "from": "now-14d",
     "to": "now"
   },
   "annotations": {
@@ -25,7 +25,7 @@
     {
       "id": 1,
       "type": "row",
-      "title": "Tokens",
+      "title": "Totals for the selected range",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -38,15 +38,15 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Input tokens (24 h)",
-      "description": "Prompt tokens billed, cached ones included.",
+      "title": "Total tokens",
+      "description": "Input plus output tokens of every model call in the range, from the llm_usage table.",
       "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
       },
       "gridPos": {
         "h": 5,
-        "w": 8,
+        "w": 4,
         "x": 0,
         "y": 1
       },
@@ -54,17 +54,22 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
           },
-          "expr": "sum(increase(llm_tokens_total{kind=\"input\"}[24h]))",
-          "legendFormat": ""
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) AS \"tokens\" FROM llm_usage WHERE $__timeFilter(at)"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -73,9 +78,6 @@
                 "value": null
               }
             ]
-          },
-          "color": {
-            "mode": "thresholds"
           }
         },
         "overrides": []
@@ -97,33 +99,38 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Output tokens (24 h)",
-      "description": "Completion tokens, thinking included.",
+      "title": "Input tokens",
+      "description": "Prompt tokens billed, cache reads and writes included.",
       "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
       },
       "gridPos": {
         "h": 5,
-        "w": 8,
-        "x": 8,
+        "w": 4,
+        "x": 4,
         "y": 1
       },
       "targets": [
         {
           "refId": "A",
           "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
           },
-          "expr": "sum(increase(llm_tokens_total{kind=\"output\"}[24h]))",
-          "legendFormat": ""
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(input_tokens) AS \"input\" FROM llm_usage WHERE $__timeFilter(at)"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -132,9 +139,6 @@
                 "value": null
               }
             ]
-          },
-          "color": {
-            "mode": "thresholds"
           }
         },
         "overrides": []
@@ -156,33 +160,38 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Cache-read share (24 h)",
-      "description": "Share of input tokens read from the provider's prompt cache.",
+      "title": "Output tokens",
+      "description": "Completion tokens, thinking included.",
       "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
       },
       "gridPos": {
         "h": 5,
-        "w": 8,
-        "x": 16,
+        "w": 4,
+        "x": 8,
         "y": 1
       },
       "targets": [
         {
           "refId": "A",
           "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
           },
-          "expr": "sum(increase(llm_tokens_total{kind=\"cache_read\"}[24h])) / sum(increase(llm_tokens_total{kind=\"input\"}[24h]))",
-          "legendFormat": ""
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(output_tokens) AS \"output\" FROM llm_usage WHERE $__timeFilter(at)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -191,9 +200,6 @@
                 "value": null
               }
             ]
-          },
-          "color": {
-            "mode": "thresholds"
           }
         },
         "overrides": []
@@ -214,9 +220,483 @@
     },
     {
       "id": 5,
+      "type": "stat",
+      "title": "Cache-read share",
+      "description": "Share of input tokens read from the provider prompt cache.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"share\" FROM llm_usage WHERE $__timeFilter(at)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Model calls",
+      "description": "Provider requests in the range, failed ones included.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT count(*) AS \"calls\" FROM llm_usage WHERE $__timeFilter(at)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Usage rows lost",
+      "description": "Calls whose usage never reached llm_usage because the backend's buffer was full; the totals above are short by these.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(llm_usage_rows_dropped_total[$__range])) or vector(0)",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Where tokens go",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 6
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "bargauge",
+      "title": "Tokens by feature",
+      "description": "What people started: chat turns, documents, section rewrites and consistency reviews. \"unknown\" is a call made outside any of them.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT feature, sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) AS \"tokens\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY feature\nORDER BY 2 DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "continuous-BlPu"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": true
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "valueMode": "color",
+        "namePlacement": "left",
+        "sizing": "auto"
+      }
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Tokens by step",
+      "description": "What the model was doing: the chat supervisor, conversation summaries, explorations, workflow steps, outlines, section writing and reviewing.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT step, sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) AS \"tokens\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY step\nORDER BY 2 DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "continuous-BlPu"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": true
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "valueMode": "color",
+        "namePlacement": "left",
+        "sizing": "auto"
+      }
+    },
+    {
+      "id": 11,
       "type": "timeseries",
-      "title": "Tokens per minute by model",
-      "description": "cache_read is a subset of input; do not add the kinds together.",
+      "title": "Tokens per day by feature",
+      "description": "Input plus output tokens, by UTC day.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT $__timeGroupAlias(at, '1d'), feature AS \"metric\", sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) AS \"tokens\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "title": "Feature and step",
+      "description": "Every feature and step pair in the range.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT feature, step, count(*) AS \"calls\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY feature, step\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cache read share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "By model",
+      "description": "Every model called in the range.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT model, count(*) AS \"calls\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY model\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cache read share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Live rates (Prometheus, kept 15 days)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Tokens per minute by feature",
+      "description": "Input plus output tokens.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -225,7 +705,51 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 35
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (feature) (rate(llm_tokens_total{kind=~\"input|output\"}[$__rate_interval])) * 60",
+          "legendFormat": "{{feature}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Tokens per minute by model",
+      "description": "The cache kinds are parts of input; do not add the kinds together.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 35
       },
       "targets": [
         {
@@ -240,18 +764,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
+          "unit": "short"
         },
         "overrides": []
       },
@@ -268,62 +781,7 @@
       }
     },
     {
-      "id": 6,
-      "type": "timeseries",
-      "title": "Tokens per minute by agent type",
-      "description": "supervisor covers the supervisor and exploration; satellite a workflow's agent steps.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 6
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "sum by (agent_type, kind) (rate(llm_tokens_total[$__rate_interval])) * 60",
-          "legendFormat": "{{agent_type}} {{kind}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 7,
+      "id": 17,
       "type": "timeseries",
       "title": "Prompt-cache hit rate by model",
       "description": "cache_read over input, over the last hour.",
@@ -335,7 +793,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 43
       },
       "targets": [
         {
@@ -380,7 +838,7 @@
       }
     },
     {
-      "id": 8,
+      "id": 18,
       "type": "timeseries",
       "title": "Tokens per finished run (1 h)",
       "description": "Input plus output tokens over top-level runs that finished, last hour.",
@@ -392,7 +850,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 14
+        "y": 43
       },
       "targets": [
         {
@@ -435,7 +893,7 @@
       }
     },
     {
-      "id": 9,
+      "id": 19,
       "type": "row",
       "title": "Model latency",
       "collapsed": false,
@@ -443,12 +901,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 51
       },
       "panels": []
     },
     {
-      "id": 10,
+      "id": 20,
       "type": "timeseries",
       "title": "Model call duration",
       "description": "One provider request; provider-side retries are inside it.",
@@ -460,7 +918,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 52
       },
       "targets": [
         {
@@ -512,7 +970,7 @@
       }
     },
     {
-      "id": 11,
+      "id": 21,
       "type": "timeseries",
       "title": "Retry backoff (p95)",
       "description": "Cumulative backoff slept by a retry when it fires; rising means rate limiting.",
@@ -524,7 +982,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 52
       },
       "targets": [
         {

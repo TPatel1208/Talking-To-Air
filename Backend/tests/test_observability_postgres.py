@@ -1,6 +1,6 @@
-"""Grafana's Postgres role reads outcomes, never who ran them.
+"""Grafana's Postgres role reads outcomes and model usage, never who ran them.
 
-Runs observability/postgres/grafana-grants.sql against the real trace tables,
+Runs observability/postgres/grafana-grants.sql against the real trace and usage tables,
 then every Postgres panel's query as a role holding exactly those grants. A
 panel that names a column the role may not read fails here instead of on the
 dashboard.
@@ -19,6 +19,7 @@ from psycopg import errors, sql
 
 from tests.postgres_helpers import TEST_DATABASE_URL, PostgresTestCase, isolated_schema
 from tta_backend.harness.trace import ensure_tables
+from tta_backend.infrastructure.llm_usage import ensure_usage_table
 
 _ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "observability"))
 _GRANTS = os.path.join(_ROOT, "postgres", "grafana-grants.sql")
@@ -41,12 +42,13 @@ def _panel_queries() -> list[tuple[str, str]]:
 
 
 def _expand_macros(query: str) -> str:
-    """Grafana's $__timeFilter, as the last day."""
-    return re.sub(
+    """Grafana's $__timeFilter, as the last day, and $__timeGroupAlias, as days."""
+    query = re.sub(
         r"\$__timeFilter\(([^)]+)\)",
         r"\1 BETWEEN now() - interval '1 day' AND now() + interval '1 minute'",
         query,
     )
+    return re.sub(r"\$__timeGroupAlias\((\w+), '1d'\)", "date_trunc('day', \\1) AS \"time\"", query)
 
 
 class GrafanaReaderTests(PostgresTestCase):
@@ -54,6 +56,7 @@ class GrafanaReaderTests(PostgresTestCase):
         self._stack = AsyncExitStack()
         self.connect = await self._stack.enter_async_context(isolated_schema())
         await ensure_tables(self.connect)
+        await ensure_usage_table(self.connect)
         self.role = f"grafana_reader_test_{uuid.uuid4().hex[:12]}"
         role = sql.Identifier(self.role)
         with open(_GRANTS, encoding="utf-8") as handle:
@@ -76,6 +79,11 @@ class GrafanaReaderTests(PostgresTestCase):
                 " failure_category, reason, started, seconds)"
                 " VALUES ('alice', 'run_1', 1, 'use', 'render.map', '{\"area\": \"a1\"}', 'failed',"
                 " 'source_down', 'the source is down', now(), 1.5)"
+            )
+            await conn.execute(
+                "INSERT INTO llm_usage (at, feature, step, model, outcome, input_tokens, output_tokens,"
+                " cache_read_tokens, cache_creation_tokens)"
+                " VALUES (now(), 'chat', 'supervisor', 'claude', 'success', 1000, 100, 600, 300)"
             )
             await conn.commit()
         # Cleanups run after asyncTearDown has dropped the schema and its grants.
@@ -118,5 +126,10 @@ class GrafanaReaderTests(PostgresTestCase):
                     await self._as_reader(query)
 
     async def test_the_reader_cannot_write(self) -> None:
-        with self.assertRaises(errors.InsufficientPrivilege):
-            await self._as_reader("DELETE FROM harness_trace_entries RETURNING seq")
+        for query in (
+            "DELETE FROM harness_trace_entries RETURNING seq",
+            "DELETE FROM llm_usage RETURNING at",
+        ):
+            with self.subTest(query=query):
+                with self.assertRaises(errors.InsufficientPrivilege):
+                    await self._as_reader(query)

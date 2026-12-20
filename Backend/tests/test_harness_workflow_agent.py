@@ -135,6 +135,7 @@ class WhatTheModelSeesTests(AgentCase):
         self.assertEqual([(type(m), m.content) for m in sent], [(SystemMessage, SYSTEM), (HumanMessage, human)])
         # No tools but the one that carries the answer.
         self.assertEqual(self.model.tools_offered, [[ANSWER_TOOL]])
+        self.assertEqual(self.model.charges, [("unknown", "workflow")])
 
     async def test_with_prompt_caching_the_system_prompt_carries_a_breakpoint(self):
         cached = ModelChoice(NamedModel(self.model, "fake:primary"), prompt_cache=True)
