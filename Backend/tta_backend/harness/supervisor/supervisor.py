@@ -141,16 +141,22 @@ class SupervisorLimits:
 
     model_calls: int = 6
     tool_calls: int = 4
-    summarise_above_tokens: int = 12_000
-    keep_messages: int = 20
+    # The trigger also reads the prompt size the provider reported, which
+    # includes the system prompt and tools (about 6k tokens), so it sits well
+    # above what a summary keeps: one summary then lasts several turns instead
+    # of running again before the next call and resetting the prompt cache.
+    summarise_above_tokens: int = 20_000
+    keep_tokens: int = 6_000
     clear_tool_results_above_tokens: int = 8_000
     keep_tool_results: int = 3
 
     def __post_init__(self) -> None:
         if self.model_calls < 1 or self.tool_calls < 1:
             raise ValueError("model_calls and tool_calls are at least 1")
-        if min(self.summarise_above_tokens, self.keep_messages, self.clear_tool_results_above_tokens) < 1:
-            raise ValueError("token thresholds and keep_messages are at least 1")
+        if min(self.summarise_above_tokens, self.keep_tokens, self.clear_tool_results_above_tokens) < 1:
+            raise ValueError("token thresholds and keep_tokens are at least 1")
+        if self.keep_tokens >= self.summarise_above_tokens:
+            raise ValueError("keep_tokens is below summarise_above_tokens")
         if self.keep_tool_results < 0:
             raise ValueError("keep_tool_results is at least 0")
 
@@ -621,7 +627,7 @@ class Supervisor:
             ChargedSummarization(
                 summary.model,
                 trigger=("tokens", limits.summarise_above_tokens),
-                keep=("messages", limits.keep_messages),
+                keep=("tokens", limits.keep_tokens),
             ),
             *resilience_middleware(choice, backoff=self._backoff),
             meter,
