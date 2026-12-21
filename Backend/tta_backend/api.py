@@ -72,6 +72,7 @@ from tta_backend.services.connector_token_service import TokenValidationError, d
 from tta_backend.services.artifact_store import artifact_store
 from tta_backend.harness.handles.payloads import PayloadStore
 from tta_backend.documents.model import (
+    CHANGE_ID_PATTERN,
     COMMENT_ID_PATTERN,
     DOCUMENT_ID_PATTERN,
     MAX_COMMENT_CHARS,
@@ -80,9 +81,13 @@ from tta_backend.documents.model import (
     REVISION_ID_PATTERN,
     REWRITE_ID_PATTERN,
     SECTION_ID_PATTERN,
+    ChangeClosed,
+    ChangeNotFound,
+    ChangeOutOfDate,
     CommentCategory,
     CommentNotFound,
     Document,
+    DocumentChange,
     DocumentNotFound,
     DocumentStore,
     NotASuggestion,
@@ -99,7 +104,7 @@ from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.service import DocumentService
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import (
-    FigureCache, StaleFigure, document_view, edit_view, figure_view, review_view, rewrite_view,
+    FigureCache, StaleFigure, change_view, document_view, edit_view, figure_view, review_view, rewrite_view,
 )
 from tta_backend.harness.supervisor.supervisor import AppAnswer
 from tta_backend.harness.handles.model import is_derived_id
@@ -1699,12 +1704,14 @@ async def view_document(document_id: str, request: Request) -> dict[str, Any]:
     comments = await store.comments(user_id, document_id)
     suggestions = await store.suggestions(user_id, document_id)
     rewrites = await section_rewrite.jobs_for(host).rewrites(user_id, document_id)
+    changes = await store.changes(user_id, document_id)
     with _review_errors():
         reviews = await consistency_review.jobs_for(host).reviews(user_id, document_id)
     with user_id_context(user_id):
         return await document_view(
             document, sections, revisions, user_id=user_id, reader=_document_reader(host),
             comments=comments, suggestions=suggestions, rewrites=rewrites, review=reviews[-1] if reviews else None,
+            changes=changes,
         )
 
 
@@ -1716,18 +1723,22 @@ async def view_document_figure(
 ) -> dict[str, Any]:
     """One figure of a section's current text, its panels drawn for the screen; 409 when ``version`` is not the
     section's current version, as after the section was rewritten since the page loaded. With ``suggestion``, a
-    pending suggestion's id, the figure is the suggestion's; 404 once it is accepted or rejected."""
+    pending suggestion's id, the figure is the suggestion's; 404 once it is accepted or rejected. A proposed new
+    section's figures are served while its add is pending."""
     host, store = _documents_host()
     user_id = request.state.current_user.id
     if not SECTION_ID_PATTERN.fullmatch(section_id):
         raise HTTPException(status_code=404, detail="Figure not found")
     _, sections, revisions = await _document_parts(store, user_id, document_id)
     pending = await _suggestion_in(store, user_id, document_id, suggestion) if suggestion is not None else None
+    proposed: set[str] = set()
+    if any(s.id == section_id and s.status == "excluded" for s in sections):
+        proposed = {c.section_id for c in await store.changes(user_id, document_id) if c.kind == "add"}
     try:
         with user_id_context(user_id):
             found = await figure_view(
                 sections, revisions, section_id, index, user_id=user_id, reader=_document_reader(host),
-                cache=_document_figures, version=version, suggestion=pending,
+                cache=_document_figures, version=version, suggestion=pending, proposed=proposed,
             )
     except StaleFigure:
         raise HTTPException(status_code=409, detail="This section has changed since the page loaded; refresh to see it.") from None
@@ -2013,6 +2024,66 @@ async def reject_section_suggestion(document_id: str, revision_id: str, request:
     except (NotASuggestion, RevisionNotFound):
         raise HTTPException(status_code=404, detail="Suggestion not found") from None
     return {"id": rejected.id, "state": rejected.state}
+
+
+async def _change_in(store: DocumentStore, user_id: str, document_id: str, change_id: str) -> None:
+    """404 unless the change is on the user's document ``document_id``, pending or not."""
+    _check_id(DOCUMENT_ID_PATTERN, document_id, "Document")
+    _check_id(CHANGE_ID_PATTERN, change_id, "Change")
+    try:
+        change = await store.get_change(user_id, change_id)
+    except ChangeNotFound:
+        raise HTTPException(status_code=404, detail="Change not found") from None
+    if change.document_id != document_id:
+        raise HTTPException(status_code=404, detail="Change not found")
+
+
+async def _decided_change(store: DocumentStore, user_id: str, change: DocumentChange) -> dict[str, Any]:
+    """The change as the view names it, with its new state, its sections read after the decision."""
+    sections = await store.sections(user_id, change.document_id)
+    decided_at = change.decided_at.isoformat() if change.decided_at is not None else None
+    return {**change_view(change, sections), "state": change.state, "decided_at": decided_at}
+
+
+@contextlib.contextmanager
+def _change_errors() -> Iterator[None]:
+    try:
+        yield
+    except ChangeNotFound:
+        raise HTTPException(status_code=404, detail="Change not found") from None
+    except ChangeClosed:
+        raise HTTPException(status_code=409, detail=CHANGE_CLOSED) from None
+    except ChangeOutOfDate as out_of_date:
+        raise HTTPException(status_code=409, detail=out_of_date.reason) from None
+
+
+CHANGE_CLOSED = "This change has already been accepted, rejected or replaced; refresh to see the document as it is."
+
+
+@app.post("/documents/{document_id}/changes/{change_id}/accept")
+@limiter.limit("60/minute")
+async def accept_document_change(document_id: str, change_id: str, request: Request) -> dict[str, Any]:
+    """Make a proposed structural change: remove, move, rename or show a new section. 409 with the reason when it
+    is no longer pending or can no longer be made."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _change_in(store, user_id, document_id, change_id)
+    with _change_errors():
+        accepted = await _documents_service(host).accept_change(user_id, change_id)
+    return await _decided_change(store, user_id, accepted)
+
+
+@app.post("/documents/{document_id}/changes/{change_id}/reject")
+@limiter.limit("60/minute")
+async def reject_document_change(document_id: str, change_id: str, request: Request) -> dict[str, Any]:
+    """Turn down a proposed structural change; a proposed new section stays hidden. 409 when it is no longer
+    pending."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    await _change_in(store, user_id, document_id, change_id)
+    with _change_errors():
+        rejected = await _documents_service(host).reject_change(user_id, change_id)
+    return await _decided_change(store, user_id, rejected)
 
 
 @app.get("/jobs")

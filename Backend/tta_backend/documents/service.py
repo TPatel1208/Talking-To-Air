@@ -28,9 +28,11 @@ from tta_backend.documents.checks import (
 )
 from tta_backend.documents.model import (
     AuthorKind,
+    ChangeKind,
     Comment,
     CommentCategory,
     Document,
+    DocumentChange,
     DocumentStore,
     Revision,
     Section,
@@ -77,11 +79,32 @@ class DocumentService:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "", hidden: bool = False,
     ) -> Section:
         return await self._store.add_section(
             user_id, document_id, key=key, title=title, min_mode=min_mode, position=position, guidance=guidance,
+            hidden=hidden,
         )
+
+    async def add_change(
+        self, user_id: str, document_id: str, *, kind: ChangeKind, section_id: str,
+        after_section_id: str | None = None, title: str | None = None, run_id: str | None = None, request: str = "",
+    ) -> DocumentChange:
+        """A structural change kept pending for a person to accept; nothing in the document moves yet."""
+        return await self._store.add_change(
+            user_id, document_id, kind=kind, section_id=section_id, after_section_id=after_section_id, title=title,
+            run_id=run_id, request=request,
+        )
+
+    async def changes(self, user_id: str, document_id: str) -> list[DocumentChange]:
+        return await self._store.changes(user_id, document_id)
+
+    async def accept_change(self, user_id: str, change_id: str) -> DocumentChange:
+        """Apply the change; ChangeClosed or ChangeOutOfDate when it cannot be."""
+        return await self._store.accept_change(user_id, change_id)
+
+    async def reject_change(self, user_id: str, change_id: str) -> DocumentChange:
+        return await self._store.reject_change(user_id, change_id)
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         """Lease the section to ``run_id``; SectionLocked or SectionLeased when it is not free."""

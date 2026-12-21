@@ -14,10 +14,10 @@ PACKS = Path(__file__).resolve().parent.parent / "packs"
 CAPABILITIES = build_registry()
 CATALOGUE = load_packs(PACKS, CAPABILITIES, load_registry())
 TOOLS = (
-    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "resolve_area", "search_datasets",
-    "check_availability",
+    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "revise_document", "resolve_area",
+    "search_datasets", "check_availability",
 )
-MAX_RULES_CHARS = 4000
+MAX_RULES_CHARS = 4400
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 

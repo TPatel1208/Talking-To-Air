@@ -15,6 +15,9 @@ Independent parts of one question go in one call.
   It writes only from finished results: if none cover the request, run the workflows it needs first,
   then call it with the original request once they finish, in this turn or the later turn that finishes a waiting run.
   A reply to its outline goes to resume_run. Once a report is written, say it is ready to download; do not restate its contents.
+- revise_document(request, document_id): to change a report already written, instead of write_document; pass the request in their words.
+  Omit document_id for the latest document; give a ledger document id only when the user names another. Fetch new data first, as for write_document.
+  Its changes wait in the document view for the user to accept or reject: say so in a sentence; code lists them.
 - resolve_area(place), search_datasets(...), check_availability(...): small lookups. Use them for a trivial question, or to resolve something once.
 
 ## Choosing

@@ -369,27 +369,50 @@ async def _fill(
     backoff: Backoff,
     flagged: dict[int, int],
 ) -> str | None:
-    key = f"s{index}"
-    run_ids = section.run_ids
+    others = [other.title for number, other in enumerate(outline.sections, 1) if number != index]
+    reason, count = await fill_section(
+        env, desk, lease, key=f"s{index}", document_title=outline.title, title=section.title,
+        guidance=section.guidance, others=others, run_ids=section.run_ids, runs=runs, backoff=backoff,
+    )
+    if count:
+        flagged[index] = count
+    return reason
 
-    async def gap(missing: str, reason: str) -> str:
+
+async def fill_section(
+    env: RunEnv,
+    desk: DocumentDesk,
+    lease: DeskSection,
+    *,
+    key: str,
+    document_title: str,
+    title: str,
+    guidance: str,
+    others: Sequence[str],
+    run_ids: Sequence[str],
+    runs: Mapping[str, Evidence],
+    backoff: Backoff,
+) -> tuple[str | None, int]:
+    """Write the leased section from ``run_ids``, or store a gap written by code: the reason it became a gap, or
+    None when the writer's draft was taken, and the typed numbers its stored text has marked unverified."""
+
+    async def gap(missing: str, reason: str) -> tuple[str, int]:
         reason = reason[:_GAP_REASON_CHARS]
         stored = await desk.gap(lease.id, missing=missing, reason=reason, run_id=env.run_id, run_ids=run_ids)
         if not stored.accepted:
             logger.warning("the gap for section %s of run %s was refused", key, env.run_id)
-        return reason
+        return reason, 0
 
     if not run_ids:
         return await gap(STAFF_TEXT, NO_RUNS_REASON)
     chosen = [runs[run_id] for run_id in run_ids if run_id in runs]
     if not any(run.status in WRITABLE_STATUSES for run in chosen):
         return await gap(RESULTS_MISSING, NOT_FINISHED_REASON.format(reasons=_not_finished(run_ids, runs)))
-    others = [other.title for number, other in enumerate(outline.sections, 1) if number != index]
     listed = ", ".join(run_ids)
     artifacts = await _describe(desk, chosen, f"section {key}", env.run_id)
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
-        prompt = writer_prompt(outline.title, others, section.title, section.guidance, chosen, failures, artifacts)
+        prompt = writer_prompt(document_title, others, title, guidance, chosen, failures, artifacts)
         draft = await draft_section(
             env, prompt, key=key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,
         )
@@ -401,9 +424,8 @@ async def _fill(
         )
         if proposed.accepted:
             if proposed.flagged:
-                flagged[index] = proposed.flagged
                 await _record_flags(env, key, attempt, proposed.flagged)
-            return None
+            return None, proposed.flagged
         failures = proposed.failures
         await _record_refusal(env, key, attempt, failures)
     return await gap(WRITER_TEXT, WRITER_REFUSED.format(runs=listed))

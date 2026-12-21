@@ -665,7 +665,7 @@ class Supervisor:
 
         ``thread`` names a message history of its own within the conversation, apart from the chat's,
         for work the app asks for outside chat. A ``gathering`` turn only fetches data for such work: it has no
-        write_document or cancel_run, so it neither writes a report nor drops a run the chat holds."""
+        write_document, revise_document or cancel_run, so it neither writes or revises a report nor drops a run the chat holds."""
         if answer is not None and resume is not None:
             raise ValueError("a turn takes an answer or a resume, not both")
         await self.expire(context, build_env)

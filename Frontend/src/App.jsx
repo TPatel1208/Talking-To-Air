@@ -529,6 +529,10 @@ export function AuthenticatedApp({ user, onLogout }) {
     onPickCount: enterCompare, onExit: exitCompare,
   }
   const openDocumentId = focusedOutput?.kind === 'document' ? focusedOutput.data.id : null
+  // How many chat replies name the open document; a new one, such as a revision from chat, reloads it.
+  const openDocumentMentions = openDocumentId
+    ? messages.reduce((n, msg) => n + (msg.documents || []).filter(d => d.id === openDocumentId).length, 0)
+    : 0
   // The download of the result that made the chart or table the pane shows.
   const resultDownload = focusedOutput && focusedOutput.kind !== 'document'
     ? downloadForOutput(messages.flatMap(msg => downloadableResults(msg.results)), focusedOutput.data)
@@ -613,6 +617,7 @@ export function AuthenticatedApp({ user, onLogout }) {
         }}>
           <OutputPanel
             focusedOutput={focusedOutput}
+            documentMentions={openDocumentMentions}
             onFocusOutput={focusOutput}
             onSend={sendMessage}
             compareMode={compareMode}

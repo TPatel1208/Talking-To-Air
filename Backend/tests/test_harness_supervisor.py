@@ -1178,7 +1178,7 @@ class HistoryTests(SupervisorCase):
 
 
 class ToolSetTests(SupervisorCase):
-    async def test_exactly_the_eight_tools_are_offered(self):
+    async def test_exactly_the_nine_tools_are_offered(self):
         model = Model(script=[answer("Hi.")])
         await self.turn(self.supervisor(model), "Hello")
         self.assertEqual(model.tools_offered, [list(TOOL_NAMES)])
@@ -1193,7 +1193,7 @@ class ToolSetTests(SupervisorCase):
         )
         await self.turn(supervisor, "And now?")
 
-        self.assertEqual(model.tools_offered[1], [t for t in TOOL_NAMES if t not in ("write_document", "cancel_run")])
+        self.assertEqual(model.tools_offered[1], [t for t in TOOL_NAMES if t not in ("write_document", "revise_document", "cancel_run")])
         self.assertEqual(model.tools_offered[2], list(TOOL_NAMES))
         self.assertEqual([m.text for m in await self.checkpoint()], ["Hello", "Chat answer.", "And now?", "Chat again."])
         key = f"{thread_id(self.f.context.identity)}/rewrite%2Frwr_1"

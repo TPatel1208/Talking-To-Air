@@ -18,6 +18,7 @@ from tests.test_documents_render_print import (
     USER,
     Charts,
     Tables,
+    all_texts,
     captions,
     exceedance_frame,
     map_table,
@@ -25,7 +26,15 @@ from tests.test_documents_render_print import (
     small_png,
 )
 from tta_backend.documents import view
-from tta_backend.documents.model import Comment, Document, ReviewConflict, ReviewJob, Revision, Section
+from tta_backend.documents.model import (
+    Comment,
+    Document,
+    DocumentChange,
+    ReviewConflict,
+    ReviewJob,
+    Revision,
+    Section,
+)
 from tta_backend.documents.nodes import (
     ExternalFigure,
     ExternalFigureAttrs,
@@ -45,6 +54,7 @@ from tta_backend.documents.nodes import (
     Text,
 )
 from tta_backend.documents.render_docx import StoresReader, render_docx
+from tta_backend.documents.review_text import printed_sections
 from tta_backend.harness.handles.model import Descriptor, HandleRecord, Period
 from tta_backend.harness.handles.payloads import PayloadStore
 from tta_backend.harness.handles.resolver import HandleResolver
@@ -372,6 +382,102 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
                     sections, revisions, sections[0].id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
                     suggestion=other,
                 ))
+
+    def proposed(self) -> tuple[list[Section], dict[str, Revision], Section]:
+        """The first section with a figure, then a hidden proposed section with a finding and a figure, then a
+        shown one."""
+        sections, revisions = self.revision(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+        hidden = Section(
+            id="sec_" + "3" * 32, document_id=DOCUMENT.id, key="s3", position=1, title="Wind", status="excluded",
+            guidance="Where the smoke went.", version=1,
+        )
+        revisions[hidden.id] = Revision(
+            id="rev_" + "3" * 32, section_id=hidden.id, version=1, base_version=0, state="committed",
+            body=SectionBody(content=(
+                Paragraph(content=(
+                    Text(text="We found "), FindingRef(attrs=FindingAttrs(run_id=self.run_id, name="monitors_found")),
+                    Text(text="."),
+                )),
+                FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004",))),
+            )),
+            author_kind="writer", run_ids=(self.run_id,), user_id=USER, created_at=NOW,
+        )
+        later = dataclasses.replace(sections[1], position=2)
+        return [sections[0], hidden, later], revisions, hidden
+
+    def change(self, kind: str, section_id: str, **kwargs: Any) -> DocumentChange:
+        return DocumentChange(
+            id=f"chg_{len(kwargs)}{kind[0]}" + "0" * 30, document_id=DOCUMENT.id, user_id=USER, kind=kind,  # type: ignore[arg-type]
+            section_id=section_id, state="pending", created_at=NOW, request=f"Please {kind}.", **kwargs,
+        )
+
+    async def test_pending_changes_name_their_sections_and_an_add_previews_its_hidden_section(self):
+        sections, revisions, hidden = self.proposed()
+        first, _, later = sections
+        add = self.change("add", hidden.id, after_section_id=first.id, run_id="run_r")
+        remove = self.change("remove", first.id)
+        move = self.change("move", later.id, after_section_id=None)
+        rename = self.change("rename", later.id, title="After")
+        shown = await view.document_view(
+            DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(), changes=[add, remove, move, rename],
+        )
+        self.assertEqual([s["key"] for s in shown["sections"]], ["evidence", "later"])
+        self.assertEqual([s["number"] for s in shown["sections"]], [1, 2])
+        added, removed, moved, renamed = shown["changes"]
+        self.assertEqual({k: v for k, v in added.items() if k != "section"}, {
+            "id": add.id, "kind": "add", "section_key": "s3", "section_title": "Wind", "after_key": "evidence",
+            "after_title": "Evidence", "title": None, "request": "Please add.", "created_at": NOW.isoformat(),
+        })
+        self.assertNotIn("section", removed)
+        self.assertEqual((removed["section_key"], removed["after_key"], removed["after_title"]), ("evidence", None, None))
+        self.assertEqual((moved["kind"], moved["section_key"], moved["after_key"]), ("move", "later", None))
+        self.assertEqual((renamed["title"], renamed["section_title"]), ("After", "Later"))
+
+        preview = added["section"]
+        self.assertEqual(set(preview), set(shown["sections"][0]))
+        self.assertEqual(
+            (preview["id"], preview["key"], preview["version"], preview["number"], preview["title"],
+             preview["guidance"], preview["written"], preview["notice"]),
+            (hidden.id, "s3", 1, None, "Wind", "Where the smoke went.", True, None),
+        )
+        paragraph, figure = preview["blocks"]
+        self.assertEqual(paragraph["content"][1]["text"], "12 monitors")
+        # The shown section before it has figure 1, so its figure is numbered 2, first in the section.
+        self.assertEqual((figure["number"], figure["index"]), (2, 0))
+        self.assertEqual(figure["panels"][0]["artifact_id"], "tbl_000000000004")
+
+    async def test_a_document_with_no_pending_changes_lists_none(self):
+        shown = await self.view_of(Paragraph(content=(Text(text="Written."),)))
+        self.assertEqual(shown["changes"], [])
+
+    async def test_a_hidden_sections_figure_is_drawn_only_while_its_add_is_pending(self):
+        sections, revisions, hidden = self.proposed()
+        with mock.patch("tta_backend.documents.view.print_png", self._png):
+            self.assertIsNone(await view.figure_view(
+                sections, revisions, hidden.id, 0, user_id=USER, reader=self.reader(), cache=self.cache,
+            ))
+            found = await view.figure_view(
+                sections, revisions, hidden.id, 0, user_id=USER, reader=self.reader(), cache=self.cache, version=1,
+                proposed={hidden.id},
+            )
+            assert found is not None
+            self.assertIsNotNone(found["panels"][0]["image"])
+            with self.assertRaises(view.StaleFigure):
+                await view.figure_view(
+                    sections, revisions, hidden.id, 0, user_id=USER, reader=self.reader(), cache=self.cache, version=2,
+                    proposed={hidden.id},
+                )
+
+    async def test_a_hidden_section_stays_out_of_the_word_export_and_the_review_text(self):
+        sections, revisions, hidden = self.proposed()
+        with mock.patch("tta_backend.documents.render_docx.print_png", self._png):
+            data = await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+        words = "\n".join(all_texts(data))
+        self.assertNotIn("Wind", words)
+        self.assertNotIn("We found", words)
+        self.assertEqual(len(captions(data)), 1)
+        printed = await printed_sections(sections, revisions, user_id=USER, reader=self.reader())
+        self.assertEqual([p.key for p in printed], ["evidence"])
 
     @staticmethod
     async def _png(payload: Any, **kwargs: Any) -> bytes:
