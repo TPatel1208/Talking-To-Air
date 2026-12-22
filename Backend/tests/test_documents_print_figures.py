@@ -18,8 +18,6 @@ from tta_backend.documents import basemap, print_figures
 from tta_backend.domain.charts.monitor_map import BEYOND_LABEL, legend
 from tta_backend.domain.charts.monitor_map import classify as aqi_classify
 
-SIX = ["Good", "Moderate", "Unhealthy for Sensitive Groups", "Unhealthy", "Very Unhealthy", "Hazardous"]
-
 
 def _row(index: int, lat: float, lon: float, value: float | None) -> dict[str, Any]:
     return {
@@ -202,6 +200,31 @@ class ExtentTests(unittest.TestCase):
         self.assertIsNone(print_figures.map_extent(_timeseries()))
         self.assertIsNone(print_figures.map_extent(_profile()))
 
+    def test_map_bounds_are_what_a_map_shows_with_no_margin(self):
+        payload = _monitor_map(3)
+        lats = [r["latitude"] for r in payload["rows"]]
+        lons = [r["longitude"] for r in payload["rows"]]
+        self.assertEqual(print_figures.map_bounds(payload), (min(lons), max(lons), min(lats), max(lats)))
+        beside = _polygon_map([_polygon(-80, 40, -72, 43)], [-80, 40, -72, 43], [{"id": "a", "lat": 39.0, "lon": -74.5}])
+        self.assertEqual(print_figures.map_bounds(beside), (-80, -72, 39.0, 43))
+        self.assertIsNone(print_figures.map_bounds(_timeseries()))
+
+    def test_with_an_area_the_extent_covers_the_area_and_every_site(self):
+        # New Jersey, as the area handle records it, and one site in its north.
+        area = (-75.56, -73.89, 38.93, 41.36)
+        one = _monitor_map(1)
+        one["rows"][0].update(latitude=40.9, longitude=-74.0)
+        outside = _monitor_map(1)
+        outside["rows"][0].update(latitude=41.6, longitude=-73.7)
+        for payloads in ([one], [one, outside]):
+            west, east, south, north = print_figures.shared_extent(payloads, area) or (0, 0, 0, 0)
+            self.assertTrue(west < -75.56 and east > -73.89 and south < 38.93 and north > 41.36)
+            self.assertLess(south, 39.0)  # South Jersey is not cut off
+        west, east, south, north = print_figures.shared_extent([one, outside], area) or (0, 0, 0, 0)
+        self.assertTrue(north > 41.6 and east > -73.7)
+        # The margin is small: no more than a few tenths of a degree past the area north and south.
+        self.assertLess(38.93 - print_figures.shared_extent([one], area)[2], 0.5)  # type: ignore[index]
+
     def test_shared_extent_is_the_union(self):
         first = _polygon_map([_polygon(-80, 40, -78, 41)], [-80, 40, -78, 41])
         second = _polygon_map([_polygon(-74, 42, -72, 43)], [-74, 42, -72, 43])
@@ -217,11 +240,33 @@ class ExtentTests(unittest.TestCase):
 
 
 class MonitorMapTests(_EmptyBasemap, unittest.TestCase):
-    def test_few_sites_are_labelled(self):
+    def test_few_sites_are_labelled_by_name(self):
         fig = print_figures.draw_figure(_monitor_map(print_figures.MAX_LABELLED_SITES))
         assert fig is not None
         labels = sorted(a.get_text() for a in _annotations(fig))
-        self.assertEqual(labels, sorted(f"34-001-{i:04d}" for i in range(print_figures.MAX_LABELLED_SITES)))
+        self.assertEqual(labels, sorted(f"Site {i}" for i in range(print_figures.MAX_LABELLED_SITES)))
+
+    def test_a_site_without_a_name_is_labelled_by_its_id(self):
+        payload = _monitor_map(2)
+        payload["rows"][1]["local_site_name"] = None
+        fig = print_figures.draw_figure(payload)
+        assert fig is not None
+        self.assertEqual(sorted(a.get_text() for a in _annotations(fig)), ["34-001-0001", "Site 0"])
+
+    def test_labels_of_close_sites_do_not_overlap(self):
+        payload = _monitor_map(4)
+        # Four sites a few kilometres apart, so labels all to the upper right would collide.
+        for index, row in enumerate(payload["rows"]):
+            row.update(latitude=40.0 + 0.03 * (index % 2), longitude=-74.5 + 0.03 * (index // 2), local_site_name=f"Station {index}")
+        fig = print_figures.draw_figure(payload, extent=(-75.5, -73.5, 39.2, 40.8))
+        assert fig is not None
+        fig.draw_without_rendering()
+        renderer = fig.canvas.get_renderer()
+        boxes = [a.get_window_extent(renderer) for a in _annotations(fig)]
+        self.assertEqual(len(boxes), 4)
+        for i, first in enumerate(boxes):
+            for second in boxes[i + 1:]:
+                self.assertFalse(first.overlaps(second), (first, second))
 
     def test_many_sites_are_not_labelled(self):
         fig = print_figures.draw_figure(_monitor_map(print_figures.MAX_LABELLED_SITES + 1))
@@ -236,12 +281,13 @@ class MonitorMapTests(_EmptyBasemap, unittest.TestCase):
         self.assertEqual(len(_annotations(few)), print_figures.MAX_PANEL_LABELLED_SITES)
         self.assertEqual(_annotations(many), [])
 
-    def test_legend_shows_the_six_categories_and_its_title(self):
+    def test_legend_lists_only_the_categories_shown_with_its_title(self):
+        # 0.040 to 0.055 ppm: Good and Moderate.
         fig = print_figures.draw_figure(_monitor_map(4))
         assert fig is not None
         (key,) = fig.legends
         labels = [t.get_text() for t in key.get_texts()]
-        self.assertEqual([label.split(" (")[0] for label in labels], SIX)
+        self.assertEqual([label.split(" (")[0] for label in labels], ["Good", "Moderate"])
         self.assertEqual(labels[0], "Good (0.000–0.054)")
         self.assertEqual(key.get_title().get_text(), "Ozone 8-hour AQI category (ppm)")
 
@@ -249,12 +295,18 @@ class MonitorMapTests(_EmptyBasemap, unittest.TestCase):
         fig = print_figures.draw_figure(_monitor_map(3, [0.05, 0.25, None]))
         assert fig is not None
         labels = [t.get_text().split(" (")[0] for t in fig.legends[0].get_texts()]
-        self.assertEqual(labels, [*SIX, BEYOND_LABEL, "No value"])
+        self.assertEqual(labels, ["Good", BEYOND_LABEL, "No value"])
 
     def test_panel_legend_names_categories_without_ranges(self):
         fig = print_figures.draw_figure(_monitor_map(4), print_figures.panel_width_in(2))
         assert fig is not None
-        self.assertEqual([t.get_text() for t in fig.legends[0].get_texts()], SIX)
+        self.assertEqual([t.get_text() for t in fig.legends[0].get_texts()], ["Good", "Moderate"])
+
+    def test_without_its_legend_a_map_draws_none(self):
+        for payload in (_monitor_map(4), _polygon_map([_polygon(-80, 40, -76, 42, "light")], [-80, 40, -76, 42])):
+            fig = print_figures.draw_figure(payload, print_figures.panel_width_in(2), legend=False)
+            assert fig is not None
+            self.assertEqual(fig.legends, [])
 
     def test_given_extent_replaces_its_own(self):
         extent = (-90.0, -70.0, 30.0, 45.0)
@@ -263,6 +315,49 @@ class MonitorMapTests(_EmptyBasemap, unittest.TestCase):
         west, east, south, north = fig.axes[0].get_extent(crs=ccrs.PlateCarree())
         self.assertLessEqual(west, -89.9)
         self.assertGreaterEqual(east, -70.1)
+
+
+class MapKeyTests(_EmptyBasemap, unittest.IsolatedAsyncioTestCase):
+    def test_a_key_lists_the_categories_any_panel_shows_with_ranges(self):
+        good = _monitor_map(2, [0.04])
+        unhealthy = _monitor_map(2, [0.09, None])
+        key = print_figures.map_key([good, unhealthy])
+        assert key is not None
+        self.assertEqual(key["type"], print_figures.KEY_TYPE)
+        self.assertEqual(key["title"], "Ozone 8-hour AQI category (ppm)")
+        labels = [e["label"].split(" (")[0] for e in key["entries"]]
+        self.assertEqual(labels, ["Good", "Unhealthy", "No value"])
+        self.assertEqual(key["entries"][0]["label"], "Good (0.000–0.054)")
+
+    def test_no_key_for_other_figures(self):
+        pm = _monitor_map(2)
+        pm["metadata"]["colouring"] = {**pm["metadata"]["colouring"], "pollutant": "pm25", "averaging_period": "24-hour"}
+        self.assertIsNone(print_figures.map_key([_monitor_map(2), pm]))
+        self.assertIsNone(print_figures.map_key([_heatmap(), _heatmap()]))
+        self.assertIsNone(print_figures.map_key([_monitor_map(2), _heatmap()]))
+        empty = _monitor_map(1)
+        empty["rows"] = []
+        self.assertIsNone(print_figures.map_key([empty, empty]))
+
+    def test_a_smoke_key_lists_the_densities_any_panel_shows(self):
+        light = _polygon_map([_polygon(-80, 40, -76, 42, "light")], [-80, 40, -76, 42])
+        heavy = _polygon_map([_polygon(-80, 40, -76, 42, "heavy")], [-80, 40, -76, 42])
+        key = print_figures.map_key([light, heavy])
+        assert key is not None
+        self.assertEqual([e["label"] for e in key["entries"]], ["Light smoke", "Heavy smoke"])
+
+    async def test_a_key_is_drawn_as_a_legend_alone_at_the_text_width(self):
+        key = print_figures.map_key([_monitor_map(2, [0.04]), _monitor_map(2, [0.09])])
+        assert key is not None
+        fig = print_figures.draw_figure(key)
+        assert fig is not None
+        self.assertEqual(fig.axes, [])
+        self.assertEqual([t.get_text().split(" (")[0] for t in fig.legends[0].get_texts()], ["Good", "Unhealthy"])
+        png = await print_figures.print_png(key)
+        assert png is not None
+        width, height = _image(png).size
+        self.assertEqual(width, round(print_figures.TEXT_WIDTH_IN * print_figures.PRINT_DPI))
+        self.assertLess(height, width / 4)
 
 
 class PolygonMapTests(_EmptyBasemap, unittest.TestCase):

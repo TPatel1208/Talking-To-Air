@@ -236,7 +236,8 @@ export function normalizeDocumentView(raw) {
     updatedAt: text(raw?.updated_at),
     sections: list(raw?.sections).filter(s => s && typeof s.id === 'string').map(section => ({
       id: section.id,
-      number: Number(section.number) || 0,
+      // Null for a section the Word file leaves out.
+      number: Number.isInteger(section.number) && section.number > 0 ? section.number : null,
       title: text(section.title),
       version: Number.isInteger(section.version) ? section.version : null,
       written: section.written === true,
@@ -251,17 +252,25 @@ export function normalizeDocumentView(raw) {
   }
 }
 
-// One figure's panels: each with its picture as a data URL, or the reason it has none.
+function pngUrl(value) {
+  return typeof value === 'string' && value.startsWith('data:image/png;base64,') ? value : null
+}
+
+// One figure's panels, each with its picture as a data URL or the reason it has none, and the key its maps
+// share, null when each panel keeps its own legend.
 export function normalizeFigure(raw) {
+  const key = raw?.key && typeof raw.key === 'object' ? raw.key : null
+  const keyImage = pngUrl(key?.image)
   return {
     panels: list(raw?.panels).map(panel => {
-      const image = typeof panel?.image === 'string' && panel.image.startsWith('data:image/png;base64,') ? panel.image : null
+      const image = pngUrl(panel?.image)
       return {
         ...normalizePanel(panel),
         image,
         problem: image ? null : (typeof panel?.problem === 'string' ? panel.problem : 'Figure not drawn.'),
       }
     }),
+    key: key ? { image: keyImage, problem: keyImage ? null : (typeof key.problem === 'string' ? key.problem : 'Key not drawn.') } : null,
   }
 }
 

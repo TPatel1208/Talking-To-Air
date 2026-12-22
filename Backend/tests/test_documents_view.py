@@ -28,6 +28,7 @@ from tests.test_documents_render_print import (
     small_png,
 )
 from tta_backend.documents import view
+from tta_backend.documents.resolve import LEFT_OUT_NOTE
 from tta_backend.documents.model import Comment, Document, ReviewConflict, ReviewJob, Revision, Section
 from tta_backend.documents.nodes import (
     ExternalFigure,
@@ -314,6 +315,40 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["label"] for p in found["panels"]], ["(a)", "(b)", "(c)"])
         self.assertEqual([p["image"] is not None for p in found["panels"]], [True, True, False])
         self.assertEqual(found["panels"][2]["problem"], "Figure not available: chart_gone was not found.")
+        # The maps' shared key comes with them, as the Word file draws it below the panels.
+        self.assertTrue(found["key"]["image"].startswith("data:image/png;base64,"))
+
+    async def test_maps_are_framed_to_their_area_and_share_one_key(self):
+        drawn: list[tuple[str | None, dict[str, Any]]] = []
+
+        async def record(payload: Any, **kwargs: Any) -> bytes:
+            drawn.append((payload.get("type"), kwargs))
+            return small_png()
+
+        with mock.patch("tta_backend.documents.view.print_png", record):
+            single = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+            panels = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005"))))
+        assert single is not None and panels is not None
+        self.assertIsNone(single["key"])
+        (_, alone), (_, first), (_, second), (kind, key) = drawn
+        # Every map covers New Jersey as its lineage records it; a lone map keeps its legend, panels leave theirs
+        # to the key.
+        for how in (alone, first, second):
+            west, east, south, north = how["extent"]
+            self.assertTrue(west < -75.6 and east > -73.9 and south < 38.9 and north > 41.4)
+        self.assertEqual((alone["legend"], first["legend"], second["legend"]), (True, False, False))
+        self.assertEqual((kind, key["dpi"]), ("map_key", view.VIEW_DPI))
+
+    async def test_a_section_of_only_gaps_has_no_number_and_says_it_is_left_out_of_word(self):
+        sec, later = section(), other_section()
+        gaps = Revision(id="rev_" + "1" * 32, section_id=sec.id, version=1, base_version=0,
+                        body=SectionBody(content=(GapNode(attrs=GapAttrs(missing="NO2", reason="No granules")),)),
+                        state="committed", author_kind="writer", run_ids=(), user_id=USER, created_at=NOW)
+        shown = await view.document_view(DOCUMENT, [sec, later], {sec.id: gaps}, user_id=USER, reader=self.reader())
+        first, second = shown["sections"]
+        self.assertEqual((first["number"], first["notice"]), (None, LEFT_OUT_NOTE))
+        self.assertEqual(first["blocks"], [{"type": "gap", "missing": "NO2.", "reason": "No granules."}])
+        self.assertEqual(second["number"], 1)
 
     async def test_a_figure_that_failed_to_draw_says_so_and_is_tried_again_next_time(self):
         async def failing(payload: Any, **kwargs: Any) -> bytes | None:

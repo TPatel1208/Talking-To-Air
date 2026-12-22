@@ -8,7 +8,12 @@ is drawn inside the image: the document's caption carries it.
 Maps (a monitor map table, a polygon map, a heatmap) are drawn in a conformal
 projection centred on their extent, over the Natural Earth outlines
 ``basemap.draw_basemap`` reads from disk. A monitor map colours each site by
-the AQI category its row already holds, with the EPA legend on the figure.
+the AQI category its row already holds, and labels a few sites by name (by id
+when unnamed), each label moved to a free side of its site where one is free.
+A map's legend lists only the categories or densities it shows. Maps that are
+panels of one figure share an extent covering the figure's area and all they
+show, and their legend is drawn once for the figure (``map_key``) rather than
+on each.
 Time series and profiles are drawn as the export draws them, at print size.
 """
 from __future__ import annotations
@@ -17,6 +22,7 @@ import asyncio
 import io
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import cartopy.crs as ccrs
@@ -61,6 +67,8 @@ MAX_PANEL_LABELLED_SITES = 6
 Extent = tuple[float, float, float, float]  # (west, east, south, north), cartopy's order
 
 MAP_KINDS = frozenset({"heatmap", "polygon_map", "monitor_map"})
+# A panel figure's shared map legend, drawn as a payload of its own.
+KEY_TYPE = "map_key"
 
 # A map's height is kept within these fractions of its width.
 MIN_HEIGHT_RATIO = 0.45
@@ -91,6 +99,15 @@ UNIT_POWERS = {"^-2": "⁻²", "^-3": "⁻³", "^2": "²", "^3": "³"}
 _PROFILES = ExportService()
 
 
+@dataclass(frozen=True)
+class Frame:
+    """How a figure is drawn beyond its payload: the extent a map shows (its own when None), and whether a map
+    draws its own legend, which a panel figure's shared key replaces."""
+
+    extent: Extent | None = None
+    legend: bool = True
+
+
 def panel_width_in(count: int) -> float:
     """The width each figure is drawn at when ``count`` figures share one panel figure."""
     return TEXT_WIDTH_IN if count <= 1 else (TEXT_WIDTH_IN - PANEL_GAP_IN) / 2
@@ -105,6 +122,8 @@ def figure_kind(payload: Mapping[str, Any]) -> str | None:
         return str(chart_type)
     if chart_type == "profile":
         return "profile" if payload.get("export") else None
+    if chart_type == KEY_TYPE:
+        return KEY_TYPE
     if is_map_table(payload.get("metadata")):
         return "monitor_map"
     return None
@@ -146,8 +165,8 @@ def _point_positions(points: Sequence[Mapping[str, Any]]) -> list[tuple[float, f
     return found
 
 
-def _bounds(value: Any) -> Extent | None:
-    """``[west, south, east, north]`` as an Extent, when it is one."""
+def bounds_extent(value: Any) -> Extent | None:
+    """``[west, south, east, north]``, as a region or payload records its bounds, as an Extent, when it is one."""
     if not isinstance(value, list | tuple) or len(value) != 4:
         return None
     numbers = [_finite(v) for v in value]
@@ -204,6 +223,37 @@ def _grid_bounds(payload: Mapping[str, Any]) -> Extent | None:
     return (min(lons), max(lons), min(lats), max(lats))
 
 
+def _union(extents: Sequence[Extent]) -> Extent:
+    return (
+        min(e[0] for e in extents), max(e[1] for e in extents), min(e[2] for e in extents), max(e[3] for e in extents),
+    )
+
+
+def _around(positions: Sequence[tuple[float, float]]) -> Extent | None:
+    if not positions:
+        return None
+    lons = [lon for lon, _ in positions]
+    lats = [lat for _, lat in positions]
+    return (min(lons), max(lons), min(lats), max(lats))
+
+
+def map_bounds(payload: Mapping[str, Any]) -> Extent | None:
+    """What a map shows, with no margin: a monitor map's sites; a polygon map's features' bounds and its overlay
+    points; a heatmap's bounds, or its grid, and its overlay points. None for a non-map or a map showing nothing."""
+    kind = figure_kind(payload)
+    if kind == "monitor_map":
+        return _around(_site_positions(payload))
+    if kind == "polygon_map":
+        shown = bounds_extent(payload.get("bounds"))
+    elif kind == "heatmap":
+        shown = bounds_extent(payload.get("bounds")) or _grid_bounds(payload)
+    else:
+        return None
+    points = _around(_point_positions(_overlay_points(payload)))
+    found = [e for e in (shown, points) if e is not None]
+    return _union(found) if found else None
+
+
 def map_extent(payload: Mapping[str, Any]) -> Extent | None:
     """The map's data extent with a margin, or None for a non-map payload or a map with nothing to frame.
 
@@ -215,7 +265,7 @@ def map_extent(payload: Mapping[str, Any]) -> Extent | None:
     if kind == "monitor_map":
         return _around_points(_site_positions(payload))
     if kind == "polygon_map":
-        bounds = _bounds(payload.get("bounds"))
+        bounds = bounds_extent(payload.get("bounds"))
         points = _point_positions(_overlay_points(payload))
         if bounds is None:
             return _around_points(points)
@@ -225,20 +275,19 @@ def map_extent(payload: Mapping[str, Any]) -> Extent | None:
             bounds = (min(bounds[0], *lons), max(bounds[1], *lons), min(bounds[2], *lats), max(bounds[3], *lats))
         return _around_bounds(bounds)
     if kind == "heatmap":
-        bounds = _bounds(payload.get("bounds")) or _grid_bounds(payload)
+        bounds = bounds_extent(payload.get("bounds")) or _grid_bounds(payload)
         return None if bounds is None else _around_bounds(bounds)
     return None
 
 
-def shared_extent(payloads: Sequence[Mapping[str, Any]]) -> Extent | None:
-    """One extent covering every map among ``payloads``, so panels line up; None when none has one."""
+def shared_extent(payloads: Sequence[Mapping[str, Any]], area: Extent | None = None) -> Extent | None:
+    """One extent for a figure's maps, so panels line up. With ``area`` (west, east, south, north), the area and
+    everything each map shows, with a small margin, so a map of a few sites still shows the whole area; without,
+    every map's own extent together. None when there is nothing to frame."""
+    if area is not None:
+        return _around_bounds(_union([area, *(b for b in (map_bounds(p) for p in payloads) if b is not None)]))
     extents = [e for e in (map_extent(p) for p in payloads) if e is not None]
-    if not extents:
-        return None
-    return _framed(
-        min(e[0] for e in extents), max(e[1] for e in extents),
-        min(e[2] for e in extents), max(e[3] for e in extents),
-    )
+    return _framed(*_union(extents)) if extents else None
 
 
 # --- Figure scaffolding ----------------------------------------------------
@@ -380,7 +429,7 @@ def _number_text(value: Any, decimals: int | None) -> str:
 
 
 def _legend_entries(rows: Sequence[Mapping[str, Any]], colouring: Mapping[str, Any], *, ranges: bool) -> list[tuple[str, str, bool]]:
-    """(label, colour, hollow) for each legend entry: the six EPA categories always, the others when a site uses them."""
+    """(label, colour, hollow) for each category a site shows, in the EPA's order."""
     pollutant = str(colouring.get("pollutant") or "")
     standards = load_standards()
     decimals = standards[pollutant].decimals if pollutant in standards else None
@@ -406,7 +455,7 @@ def _legend_entries(rows: Sequence[Mapping[str, Any]], colouring: Mapping[str, A
     entries: list[tuple[str, str, bool]] = []
     if BELOW_LABEL in used:
         entries.append((label(BELOW_LABEL), BELOW_COLOR, False))
-    entries.extend((label(category), color, False) for category, color in AQI_COLORS.items())
+    entries.extend((label(category), color, False) for category, color in AQI_COLORS.items() if category in used)
     if BEYOND_LABEL in used:
         entries.append((label(BEYOND_LABEL), BEYOND_COLOR, False))
     if NO_VALUE_LABEL in used:
@@ -433,21 +482,105 @@ def _category_order(colouring: Mapping[str, Any]) -> dict[str, int]:
     return {category: index for index, category in enumerate(order)}
 
 
-def _draw_monitor_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
-    rows = [
+def _map_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
         row for row in payload.get("rows") or []
         if isinstance(row, Mapping) and _finite(row.get("latitude")) is not None and _finite(row.get("longitude")) is not None
     ]
+
+
+def _colouring(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    metadata = payload.get("metadata")
+    found = metadata.get("colouring") if isinstance(metadata, Mapping) else None
+    return found if isinstance(found, Mapping) else {}
+
+
+def _site_label(row: Mapping[str, Any]) -> str:
+    """A site's name when its row has one, else its id."""
+    name = row.get("local_site_name")
+    return name.strip() if isinstance(name, str) and name.strip() else str(row.get("site_id") or "")
+
+
+# Where a label may sit beside its site, in points from it, tried in turn: right and up, right and down, left and
+# up, left and down, then above and below.
+_LABEL_PLACES = (
+    (3.5, 2.0, "left", "bottom"), (3.5, -2.0, "left", "top"), (-3.5, 2.0, "right", "bottom"),
+    (-3.5, -2.0, "right", "top"), (0.0, 4.0, "center", "bottom"), (0.0, -4.0, "center", "top"),
+)
+# A label's width per character and its height, in units of its font size, as estimated for placing it.
+_CHAR_WIDTH = 0.56
+_LINE_HEIGHT = 1.15
+
+_Box = tuple[float, float, float, float]  # (x0, y0, x1, y1) in points
+
+
+def _overlaps(a: _Box, b: _Box) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _label_box(x: float, y: float, place: tuple[float, float, str, str], width: float, height: float) -> _Box:
+    dx, dy, across, up = place
+    left = x + dx - {"left": 0.0, "right": width, "center": width / 2}[across]
+    bottom = y + dy - (0.0 if up == "bottom" else height)
+    return (left, bottom, left + width, bottom + height)
+
+
+def _label_sites(fig: Figure, ax: Any, rows: Sequence[Mapping[str, Any]], fontsize: float, marker_pt: float) -> None:
+    """Each site's label on the first side of it where it overlaps no other label or site and stays on the map;
+    on the first side when no side is free. Positions are read from the laid-out figure."""
+    fig.draw_without_rendering()
+    scale = 72 / fig.dpi
+    frame = ax.get_window_extent()
+    bounds = (frame.x0 * scale, frame.y0 * scale, frame.x1 * scale, frame.y1 * scale)
+    positions = []
+    for row in rows:
+        x, y = ax.projection.transform_point(float(row["longitude"]), float(row["latitude"]), ccrs.PlateCarree())
+        px, py = ax.transData.transform((x, y))
+        positions.append(((x, y), (px * scale, py * scale)))
+    half = marker_pt / 2
+    taken: list[_Box] = [(px - half, py - half, px + half, py + half) for _, (px, py) in positions]
+    halo = [patheffects.withStroke(linewidth=1.6, foreground="white")]
+    for row, (xy, (px, py)) in zip(rows, positions, strict=True):
+        text = _site_label(row)
+        if not text:
+            continue
+        width, height = len(text) * fontsize * _CHAR_WIDTH, fontsize * _LINE_HEIGHT
+        own = (px - half, py - half, px + half, py + half)
+        boxes = [(place, _label_box(px, py, place, width, height)) for place in _LABEL_PLACES]
+        free = [
+            (place, box) for place, box in boxes
+            if box[0] >= bounds[0] and box[2] <= bounds[2] and box[1] >= bounds[1] and box[3] <= bounds[3]
+            and not any(_overlaps(box, other) for other in taken if other != own)
+        ]
+        place, box = (free or boxes)[0]
+        taken.append(box)
+        ax.annotate(
+            text, xy=xy, xytext=place[:2], textcoords="offset points", ha=place[2], va=place[3],
+            fontsize=fontsize, color="#111827", path_effects=halo, zorder=5, annotation_clip=True,
+        )
+
+
+def _monitor_handles(entries: Sequence[tuple[str, str, bool]], full: bool) -> list[Any]:
+    return [
+        Line2D(
+            [], [], linestyle="none", marker="o", markersize=5.5 if full else 4.5, label=label,
+            markerfacecolor=color, markeredgecolor=NO_VALUE_EDGE if hollow else SITE_EDGE, markeredgewidth=0.8 if hollow else 0.5,
+        )
+        for label, color, hollow in entries
+    ]
+
+
+def _draw_monitor_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
+    rows = _map_rows(payload)
     extent = extent or map_extent(payload)
     if extent is None:
         return None
-    metadata = payload.get("metadata")
-    colouring_value = metadata.get("colouring") if isinstance(metadata, Mapping) else None
-    colouring: Mapping[str, Any] = colouring_value if isinstance(colouring_value, Mapping) else {}
+    colouring = _colouring(payload)
     full = _is_full(width_in)
-    entries = _legend_entries(rows, colouring, ranges=full)
+    entries = _legend_entries(rows, colouring, ranges=full) if legend else []
     columns = 2
-    fig, ax = _map_axes(width_in, extent, _key_height(len(entries), columns, width_in, titled=True))
+    below = _key_height(len(entries), columns, width_in, titled=True) if entries else 0.0
+    fig, ax = _map_axes(width_in, extent, below)
     _, small = _font_sizes(width_in)
 
     order = _category_order(colouring)
@@ -466,23 +599,10 @@ def _draw_monitor_map(payload: Mapping[str, Any], width_in: float, extent: Exten
             [float(row["longitude"]) for row in empty], [float(row["latitude"]) for row in empty], s=size,
             facecolors="white", edgecolors=NO_VALUE_EDGE, linewidths=0.8, transform=ccrs.PlateCarree(), zorder=4,
         )
-    if len(rows) <= (MAX_LABELLED_SITES if full else MAX_PANEL_LABELLED_SITES):
-        halo = [patheffects.withStroke(linewidth=1.6, foreground="white")]
-        for row in rows:
-            x, y = ax.projection.transform_point(float(row["longitude"]), float(row["latitude"]), ccrs.PlateCarree())
-            ax.annotate(
-                str(row.get("site_id") or ""), xy=(x, y), xytext=(3.5, 3.5), textcoords="offset points",
-                fontsize=small - 0.5, color="#111827", path_effects=halo, zorder=5, annotation_clip=True,
-            )
-
-    handles = [
-        Line2D(
-            [], [], linestyle="none", marker="o", markersize=5.5 if full else 4.5, label=label,
-            markerfacecolor=color, markeredgecolor=NO_VALUE_EDGE if hollow else SITE_EDGE, markeredgewidth=0.8 if hollow else 0.5,
-        )
-        for label, color, hollow in entries
-    ]
-    _figure_legend(fig, handles, width_in, columns, _legend_title(colouring))
+    if entries:
+        _figure_legend(fig, _monitor_handles(entries, full), width_in, columns, _legend_title(colouring))
+    if rows and len(rows) <= (MAX_LABELLED_SITES if full else MAX_PANEL_LABELLED_SITES):
+        _label_sites(fig, ax, rows, small - 0.5, math.sqrt(size))
     return fig
 
 
@@ -518,32 +638,108 @@ def _draw_polygons(ax: Any, layers: Sequence[tuple[str, BaseGeometry]]) -> None:
         )
 
 
-def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
+def _smoke_label(density: str) -> str:
+    return "Smoke, density not given" if density == "unknown" else f"{density.capitalize()} smoke"
+
+
+def _smoke_handles(densities: Sequence[str]) -> list[Any]:
+    return [
+        Patch(facecolor=to_rgba(SMOKE_COLORS[d], SMOKE_ALPHA), edgecolor=SMOKE_EDGE, linewidth=0.5, label=_smoke_label(d))
+        for d in densities
+    ]
+
+
+def _keyed_densities(payload: Mapping[str, Any]) -> list[str]:
+    """The densities a smoke map's key lists: those it shows, when one of them is given; else none."""
+    drawn = [d for d, _ in _smoke_layers(_features(payload.get("polygons")))]
+    return drawn if any(d != "unknown" for d in drawn) else []
+
+
+def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
     extent = extent or map_extent(payload)
     if extent is None:
         return None
-    features = _features(payload.get("polygons"))
-    layers = _smoke_layers(features)
+    layers = _smoke_layers(_features(payload.get("polygons")))
     drawn = [d for d, _ in layers]
-    densities = [d for d in drawn if d != "unknown"]
-    below = _key_height(len(drawn), 4, width_in, titled=False) if densities else 0.0
+    keyed = drawn if legend and any(d != "unknown" for d in drawn) else []
+    below = _key_height(len(keyed), 4, width_in, titled=False) if keyed else 0.0
     fig, ax = _map_axes(width_in, extent, below)
     _draw_polygons(ax, layers)
     _draw_points(ax, _overlay_points(payload), width_in)
-    if densities:
-        handles = [
-            Patch(facecolor=to_rgba(SMOKE_COLORS[d], SMOKE_ALPHA), edgecolor=SMOKE_EDGE, linewidth=0.5,
-                  label="Smoke, density not given" if d == "unknown" else f"{d.capitalize()} smoke")
-            for d in drawn
-        ]
-        _figure_legend(fig, handles, width_in, len(handles), None)
+    if keyed:
+        _figure_legend(fig, _smoke_handles(keyed), width_in, len(keyed), None)
+    return fig
+
+
+# --- A panel figure's shared key -------------------------------------------
+
+
+def map_key(payloads: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """One legend for a panel figure's maps, as a payload ``print_png`` draws: the AQI categories any of its monitor
+    maps shows, or the smoke densities any of its smoke maps shows. None for other figures, for monitor maps of
+    different pollutants or averaging periods, and when there is nothing to list."""
+    kinds = {figure_kind(p) for p in payloads}
+    if kinds == {"monitor_map"}:
+        colourings = [_colouring(p) for p in payloads]
+        if len({(str(c.get("pollutant") or ""), str(c.get("averaging_period") or "")) for c in colourings}) != 1:
+            return None
+        rows = [row for p in payloads for row in _map_rows(p)]
+        entries = _legend_entries(rows, colourings[0], ranges=True)
+        if not entries:
+            return None
+        return {
+            "type": KEY_TYPE, "title": _legend_title(colourings[0]),
+            "entries": [{"label": label, "color": color, "hollow": hollow, "mark": "site"} for label, color, hollow in entries],
+        }
+    if kinds == {"polygon_map"}:
+        shown = {d for p in payloads for d in _keyed_densities(p)}
+        densities = [d for d in SMOKE_COLORS if d in shown]
+        if not densities:
+            return None
+        return {
+            "type": KEY_TYPE, "title": None,
+            "entries": [{"label": _smoke_label(d), "density": d, "mark": "smoke"} for d in densities],
+        }
+    return None
+
+
+def _key_columns(labels: Sequence[str], width_in: float) -> int:
+    """As many columns as the longest label leaves room for across ``width_in``, at most one per entry."""
+    _, small = _font_sizes(width_in)
+    longest = max((len(label) for label in labels), default=1)
+    entry_pt = longest * small * _CHAR_WIDTH + small * 3.5
+    return max(1, min(len(labels), int(width_in * 72 // entry_pt)))
+
+
+def _draw_key(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
+    entries = [e for e in payload.get("entries") or [] if isinstance(e, Mapping)]
+    if not entries:
+        return None
+    full = _is_full(width_in)
+    handles: list[Any] = []
+    for entry in entries:
+        if entry.get("mark") == "smoke" and entry.get("density") in SMOKE_COLORS:
+            handles.extend(_smoke_handles([str(entry["density"])]))
+        else:
+            handles.extend(_monitor_handles([(str(entry.get("label")), str(entry.get("color")), bool(entry.get("hollow")))], full))
+    title = payload.get("title")
+    columns = _key_columns([h.get_label() for h in handles], width_in)
+    height = _key_height(len(handles), columns, width_in, titled=bool(title)) + 0.04
+    fig = Figure(figsize=(round(width_in * PRINT_DPI) / PRINT_DPI, height), dpi=PRINT_DPI)
+    FigureCanvasAgg(fig)
+    base, small = _font_sizes(width_in)
+    fig.legend(
+        handles=handles, loc="center", ncols=columns, title=str(title) if title else None, fontsize=small,
+        title_fontsize=base, frameon=False, handlelength=1.2, handletextpad=0.5, columnspacing=1.4,
+        borderaxespad=0.0, labelspacing=0.35,
+    )
     return fig
 
 
 # --- Heatmap ---------------------------------------------------------------
 
 
-def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
+def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
     lats, lons, values = payload.get("lats"), payload.get("lons"), payload.get("values")
     if not (isinstance(lats, list) and isinstance(lons, list) and isinstance(values, list) and lats and lons):
         return None
@@ -632,7 +828,7 @@ _KEY_INSIDE_MAX = 4
 _KEY_COLUMNS = 3
 
 
-def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
+def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
     height = width_in * (0.5 if _is_full(width_in) else 0.72)
     labelled = [line for line in _lines(payload) if line.get("times")]
     below = len(labelled) > _KEY_INSIDE_MAX
@@ -652,11 +848,11 @@ def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent
     else:
         first.xaxis.set_major_formatter(ConciseDateFormatter(first.xaxis.get_major_locator()))  # type: ignore[no-untyped-call]  # matplotlib leaves it unannotated
     first.tick_params(axis="x", rotation=0)
-    legend = first.get_legend()
-    if below and legend is not None:
-        handles = [h for h in legend.legend_handles if h is not None]
-        labels = [text.get_text() for text in legend.get_texts()]
-        legend.remove()
+    own = first.get_legend()
+    if below and own is not None:
+        handles = [h for h in own.legend_handles if h is not None]
+        labels = [text.get_text() for text in own.get_texts()]
+        own.remove()
         _, small = _font_sizes(width_in)
         fig.legend(handles, labels, loc="outside lower center", ncols=_KEY_COLUMNS, fontsize=small, frameon=False)
     for ax in fig.axes:
@@ -668,7 +864,7 @@ def _draw_timeseries(payload: Mapping[str, Any], width_in: float, extent: Extent
     return fig
 
 
-def _draw_profile(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> Figure | None:
+def _draw_profile(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
     export = payload.get("export")
     if not isinstance(export, dict):
         return None
@@ -692,21 +888,25 @@ _DRAWERS = {
     "heatmap": _draw_heatmap,
     "timeseries": _draw_timeseries,
     "profile": _draw_profile,
+    KEY_TYPE: _draw_key,
 }
 
 
-def draw_figure(payload: Mapping[str, Any], width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None) -> Figure | None:
+def draw_figure(
+    payload: Mapping[str, Any], width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None, legend: bool = True,
+) -> Figure | None:
     """The payload drawn as a print figure, or None for a payload it cannot draw.
 
-    ``extent`` (west, east, south, north) replaces a map's own; other kinds ignore it.
+    ``extent`` (west, east, south, north) replaces a map's own; other kinds ignore it. Without ``legend`` a
+    monitor or smoke map draws no legend, as a panel of a figure with a shared key.
     """
     kind = figure_kind(payload)
     drawer = _DRAWERS.get(kind or "")
-    return None if drawer is None else drawer(payload, width_in, extent)
+    return None if drawer is None else drawer(payload, width_in, extent, legend)
 
 
-def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None, dpi: int) -> bytes | None:
-    fig = draw_figure(payload, width_in, extent)
+def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool, dpi: int) -> bytes | None:
+    fig = draw_figure(payload, width_in, extent, legend)
     if fig is None:
         return None
     output = io.BytesIO()
@@ -715,18 +915,21 @@ def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None, 
 
 
 async def print_png(
-    payload: Mapping[str, Any], *, width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None, dpi: int = PRINT_DPI,
+    payload: Mapping[str, Any], *, width_in: float = TEXT_WIDTH_IN, extent: Extent | None = None, legend: bool = True,
+    dpi: int = PRINT_DPI,
 ) -> bytes | None:
     """The payload as a PNG at ``dpi`` (PRINT_DPI unless given), about ``width_in * dpi`` pixels wide; None for one
     it cannot draw.
 
-    ``extent`` replaces a map's own, so panels of one figure share it. The
-    drawing runs on a worker thread.
+    ``extent`` replaces a map's own, so panels of one figure share it; without
+    ``legend`` a map leaves its legend to the figure's key. The drawing runs on
+    a worker thread.
     """
-    return await asyncio.to_thread(_render, payload, width_in, extent, dpi)
+    return await asyncio.to_thread(_render, payload, width_in, extent, legend, dpi)
 
 
 __all__ = [
+    "KEY_TYPE",
     "MAP_KINDS",
     "MAX_LABELLED_SITES",
     "MAX_PANEL_LABELLED_SITES",
@@ -734,9 +937,13 @@ __all__ = [
     "PRINT_DPI",
     "TEXT_WIDTH_IN",
     "Extent",
+    "Frame",
+    "bounds_extent",
     "draw_figure",
     "figure_kind",
+    "map_bounds",
     "map_extent",
+    "map_key",
     "panel_width_in",
     "print_png",
     "shared_extent",

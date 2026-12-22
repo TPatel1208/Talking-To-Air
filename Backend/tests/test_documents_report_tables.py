@@ -151,6 +151,16 @@ class LineSummaryTests(unittest.TestCase):
         self.assertEqual(table.headers[:2], ("Site ID", "Site name"))
         self.assertEqual([row[1] for row in texts(table)], ["Camden", "—"])
 
+    def test_appendix_columns_are_headed_by_site_name_over_id_when_known(self):
+        dates = days(30)
+        table = report_table(
+            ["series", *dates, "min", "mean", "max", "count"], line_rows(2, dates), pollutant="o3", unit="ppm",
+            site_names={"34-021-0000": "Camden"},
+        )
+        assert table.daily is not None
+        (part,) = table.daily.parts
+        self.assertEqual(part.headers, ("Date", "Camden\n34-021-0000", "34-021-0001"))
+
     def test_no_standard_without_days_or_in_another_unit(self):
         hourly = report_table(["series", "min", "mean", "max", "count"], [
             {"series": "a", "min": 1.0, "mean": 2.0, "max": 3.0, "count": 24},
@@ -285,9 +295,17 @@ class MonitorSummaryTests(unittest.TestCase):
         self.assertTrue(table.rows[0][table.headers.index("Value (ppm)")].emphasis)
 
     def test_missing_statistics_print_a_dash(self):
-        table = report_table(SUMMARY_COLUMNS, [summary_row(min=None, observation_percent=float("nan"))], pollutant="o3")
+        rows = [summary_row(min=None, observation_percent=float("nan")), summary_row(site_id="34-003-0011")]
+        table = report_table(SUMMARY_COLUMNS, rows, pollutant="o3")
         cells = dict(zip(table.headers, texts(table)[0], strict=True))
         self.assertEqual((cells["Min (ppm)"], cells["% observed"]), ("—", "—"))
+
+    def test_a_column_missing_in_every_row_is_left_out(self):
+        rows = [summary_row(min=None), summary_row(site_id="34-003-0011", min=float("nan"))]
+        table = report_table(SUMMARY_COLUMNS, rows, pollutant="o3")
+        self.assertNotIn("Min (ppm)", table.headers)
+        self.assertIn("Max (ppm)", table.headers)
+        self.assertTrue(all(len(row) == len(table.headers) for row in table.rows))
 
     def test_site_name_falls_back_to_aqs_name(self):
         table = report_table(SUMMARY_COLUMNS, [summary_row(name=None)], pollutant="o3")
@@ -371,6 +389,11 @@ class GenericTests(unittest.TestCase):
     def test_nan_and_empty_string_print_a_dash(self):
         table = report_table(["a", "b"], [{"a": float("nan"), "b": ""}])
         self.assertEqual(texts(table), [["—", "—"]])
+        # Every column is missing, so none is left out.
+        table = report_table(["a", "b"], [{"a": None, "b": ""}] * 2)
+        self.assertEqual(texts(table), [["—", "—"]] * 2)
+        table = report_table(["a", "b", "c"], [{"a": 1, "b": None, "c": ""}, {"a": 2, "b": None, "c": "x"}])
+        self.assertEqual((table.headers, texts(table)), (("a", "c"), [["1", "—"], ["2", "x"]]))
 
     def test_long_text_is_not_cut(self):
         text = "x" * 500

@@ -1,7 +1,8 @@
 """A document as the app shows it: its sections' blocks as JSON, each figure drawn when the page asks for it.
 
 ``document_view`` gives every section in order, numbered as the Word export
-numbers them, with its blocks: headings, paragraphs and lists whose findings
+numbers them (a section the Word file leaves out has no number and says so),
+with its blocks: headings, paragraphs and lists whose findings
 are their printed values (each naming the run and finding it came from),
 figures with their captions and panels but no pictures, report tables in full,
 gaps and notices. Wordings and captions are the Word export's (``resolve``). A
@@ -19,9 +20,10 @@ review (``review_view``).
 part a person cannot type shows: findings, section references, figures,
 tables and gaps.
 
-``figure_view`` draws one figure's panels at VIEW_DPI, as the page reaches it,
-through a FigureCache so a figure seen again is not drawn again; a figure of a
-suggestion is asked for by the suggestion's id.
+``figure_view`` draws one figure's panels, and the key its maps share, at
+VIEW_DPI, as the page reaches it, through a FigureCache so a figure seen again
+is not drawn again; a figure of a suggestion is asked for by the suggestion's
+id.
 """
 from __future__ import annotations
 
@@ -59,21 +61,23 @@ from tta_backend.documents.nodes import (
     inline_nodes,
     table_refs,
 )
-from tta_backend.documents.print_figures import Extent, print_png
+from tta_backend.documents.print_figures import Frame, print_png
 from tta_backend.documents.report_tables import ReportTable
 from tta_backend.documents.resolve import (
     APPENDIX_LETTER,
     APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
+    LEFT_OUT_NOTE,
     NOT_WRITTEN,
     UNVERIFIED_NOTE,
+    Lineage,
     Panel,
     RenderReader,
     Resolved,
     ResolvedTable,
     appendix_captions,
     bodies,
-    draw_panels,
+    draw_figure_plan,
     empty_note,
     figure_caption,
     figure_sources,
@@ -81,7 +85,9 @@ from tta_backend.documents.resolve import (
     is_empty,
     letter,
     plan_figure,
+    prints,
     resolve,
+    section_numbers,
     table_caption,
     unavailable,
     undrawn,
@@ -125,7 +131,7 @@ class FigureCache:
                 _, dropped = self._entries.popitem(last=False)
                 self._bytes -= len(dropped) if dropped is not None else 0
 
-    def for_user(self, user_id: str) -> MutableMapping[tuple[str, float, Any], bytes | None]:
+    def for_user(self, user_id: str) -> MutableMapping[tuple[str, float, Frame], bytes | None]:
         """The cache as draw_panels reads and fills it, for one user's figures."""
         return _UserCache(self, user_id)
 
@@ -134,7 +140,7 @@ class StaleFigure(Exception):
     """The figure was asked for from a version of the section that is no longer its current one."""
 
 
-class _UserCache(MutableMapping[tuple[str, float, Any], bytes | None]):
+class _UserCache(MutableMapping[tuple[str, float, Frame], bytes | None]):
     def __init__(self, cache: FigureCache, user_id: str) -> None:
         self._cache = cache
         self._user_id = user_id
@@ -142,19 +148,19 @@ class _UserCache(MutableMapping[tuple[str, float, Any], bytes | None]):
     def __contains__(self, key: object) -> bool:
         return isinstance(key, tuple) and self._cache.get((self._user_id, VIEW_DPI, *key))[0]
 
-    def __getitem__(self, key: tuple[str, float, Any]) -> bytes | None:
+    def __getitem__(self, key: tuple[str, float, Frame]) -> bytes | None:
         found, png = self._cache.get((self._user_id, VIEW_DPI, *key))
         if not found:
             raise KeyError(key)
         return png
 
-    def __setitem__(self, key: tuple[str, float, Any], png: bytes | None) -> None:
+    def __setitem__(self, key: tuple[str, float, Frame], png: bytes | None) -> None:
         self._cache.put((self._user_id, VIEW_DPI, *key), png)
 
-    def __delitem__(self, key: tuple[str, float, Any]) -> None:
+    def __delitem__(self, key: tuple[str, float, Frame]) -> None:
         raise NotImplementedError
 
-    def __iter__(self) -> Iterator[tuple[str, float, Any]]:
+    def __iter__(self) -> Iterator[tuple[str, float, Frame]]:
         return iter(())
 
     def __len__(self) -> int:
@@ -398,7 +404,7 @@ async def document_view(
     """The document as the page shows it; figures carry no pictures, which figure_view draws. ``review`` is the
     document's latest consistency review, if any."""
     shown = _shown(sections)
-    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    numbers = section_numbers(sections, revisions)
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
     blocks = _Blocks(resolved, numbers)
     # Each section's latest rewrite; rewrites come oldest first.
@@ -420,12 +426,15 @@ async def document_view(
             "key": section.key,
             # The version its figures are asked for at, so a figure is never drawn from a later text.
             "version": revision.version if revision is not None else None,
-            "number": numbers[section.key],
+            "number": numbers.get(section.key),
             "title": section.title,
             "guidance": section.guidance,
             "written": revision is not None,
             "blocks": section_blocks,
-            "notice": NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged else None,
+            "notice": (
+                NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged
+                else None if prints(revision) else LEFT_OUT_NOTE
+            ),
             "flagged": flagged,
             "comments": [_comment(c) for c in comments if c.section_id == section.id],
             "suggestions": pending,
@@ -448,7 +457,7 @@ async def edit_view(
     """``section``'s stored text and version for the editor, with each finding's printed value, each section
     reference's wording, and a line for each figure, table, gap and uploaded figure, by its place in the body."""
     shown = _shown(sections)
-    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    numbers = section_numbers(sections, revisions)
     revision = revisions.get(section.id)
     body = revision.body if revision is not None else SectionBody()
     # Matched by id: ``section`` may have been read before ``sections``.
@@ -497,8 +506,8 @@ async def edit_view(
     }
 
 
-async def _draw(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> bytes | None:
-    return await print_png(payload, width_in=width_in, extent=extent, dpi=VIEW_DPI)
+async def _draw(payload: Mapping[str, Any], width_in: float, frame: Frame) -> bytes | None:
+    return await print_png(payload, width_in=width_in, extent=frame.extent, legend=frame.legend, dpi=VIEW_DPI)
 
 
 async def figure_view(
@@ -506,7 +515,8 @@ async def figure_view(
     user_id: str, reader: RenderReader, cache: FigureCache, version: int | None = None,
     suggestion: Revision | None = None,
 ) -> Json | None:
-    """The ``index``-th figure of the section's current text, its panels drawn as PNG data URLs; None when the
+    """The ``index``-th figure of the section's current text, its panels and key drawn as PNG data URLs (``key``
+    None when the panels keep their own legends); None when the
     section is not shown or has no such figure. StaleFigure when ``version`` is given and the section's current
     text is another version, since its figures may then be other figures. With ``suggestion``, a pending
     suggestion on the section, the figure is the suggestion's and ``version`` is not compared."""
@@ -524,19 +534,21 @@ async def figure_view(
     chart_ids, table_ids = figure_sources([refs[index]])
     charts = await reader.charts(user_id, chart_ids)
     tables = await reader.tables(user_id, table_ids) if table_ids else {}
-    panels, width, extent = plan_figure(refs[index], charts, tables)
-    drawn = await draw_panels(panels, width, extent, _draw, cache.for_user(user_id))
+    area = await Lineage(reader, user_id).figure_area(refs[index], charts, tables)
+    plan = plan_figure(refs[index], charts, tables, area)
+    drawn, key = await draw_figure_plan(plan, _draw, cache.for_user(user_id))
     many = len(drawn) > 1
     return {
         "panels": [
-            {
-                **_panel(panel, position, many),
-                "problem": undrawn(panel),
-                "image": f"data:image/png;base64,{base64.b64encode(panel.png).decode('ascii')}" if panel.png else None,
-            }
+            {**_panel(panel, position, many), "problem": undrawn(panel), "image": _data_url(panel.png)}
             for position, panel in enumerate(drawn)
         ],
+        "key": None if key is None else {"image": _data_url(key.png), "problem": None if key.png else "Key not drawn."},
     }
+
+
+def _data_url(png: bytes | None) -> str | None:
+    return f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}" if png else None
 
 
 __all__ = [

@@ -107,6 +107,20 @@ test('a figure panel keeps only a png data url, else says why it has none', () =
   ] })
   assert.deepEqual(figure.panels.map(p => p.image), [PNG, null, null])
   assert.deepEqual(figure.panels.map(p => p.problem), [null, 'Figure not drawn.', 'Figure not available: tbl_9 was not found.'])
+  assert.equal(figure.key, null)
+})
+
+test('a figure keeps the key its maps share, or says why it has none', () => {
+  assert.deepEqual(normalizeFigure({ panels: [], key: { image: PNG } }).key, { image: PNG, problem: null })
+  assert.deepEqual(normalizeFigure({ panels: [], key: { image: 'x', problem: null } }).key, { image: null, problem: 'Key not drawn.' })
+})
+
+test('a section the Word file leaves out has no number', () => {
+  const shown = normalizeDocumentView({ id: 'doc_1', sections: [
+    { id: 'sec_1', number: 1, title: 'Kept' },
+    { id: 'sec_2', number: null, title: 'Only gaps', notice: 'Left out of the Word file.' },
+  ] })
+  assert.deepEqual(shown.sections.map(s => s.number), [1, null])
 })
 
 test('fetches go through the given fetcher and surface the server detail on failure', async () => {

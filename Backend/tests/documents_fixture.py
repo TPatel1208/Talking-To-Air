@@ -263,7 +263,8 @@ async def check_export(
         doc = open_docx(str(path))
     texts = [p.text for p in doc.paragraphs]
     headings = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Heading 1"]
-    test.assertEqual(headings[-3:], ["1 Introduction", f"2 {MONITORING_TITLE}", f"3 {GAP_TITLE}"])
+    # The gap section holds only a note for reviewers, so the Word file leaves it out.
+    test.assertEqual(headings, ["1 Introduction", f"2 {MONITORING_TITLE}"])
 
     ozone_decimals, pm_decimals = load_standards()["o3"].decimals, load_standards()["pm25"].decimals
     test.assertEqual((ozone_decimals, pm_decimals), (3, 1))
@@ -286,6 +287,7 @@ async def check_export(
         "Figure 2. PM2.5 concentration at 9 monitors, New Jersey, November 25, 2026. Source: AirNow (preliminary).",
     ])
     test.assertIn("described further in Section 1.", text)
-    test.assertIn(f"Missing: {GAP_MISSING}. {GAP_REASON}", texts)
+    test.assertNotIn(GAP_TITLE, text)
+    test.assertNotIn(GAP_REASON, text)
     test.assertIn("PM2.5", text)
     test.assertIn("25 November 2026", text)

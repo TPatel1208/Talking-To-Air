@@ -13,12 +13,16 @@ The rules, the same for every layout:
 - A cell holding a date prints "Jun 3, 2024", and a date and minute "Jun 3, 2024 14:00".
 - A standard-like column (``THRESHOLD_COLUMNS``) with one printed value in every row is left out and stated
   once in ``notes`` as "Standard: 0.070 ppm (8-hour).", which the caption carries after its what, where and when.
+- In a table of at least two rows, a column missing ("—") in every row is left out, unless every column is; a
+  day of a line summary stays, so a day with no values still shows. In a table of one row the dash is kept, as
+  the only sign its value is missing.
 - A column that restates another (``measured`` restates ``value``) is left out when they print the same in
   every row. In a generic table, a column that prints the same as an earlier one in every row is left out too,
   when there are at least two rows, its values are not all one, and it is not a statistic.
 - A line summary whose columns would number more than MAX_PORTRAIT_COLUMNS prints one row per line with its
   statistics; its day columns go to ``daily``, turned so each day is a row and each line a column, in parts
-  of at most MAX_APPENDIX_VALUE_COLUMNS lines, for an appendix.
+  of at most MAX_APPENDIX_VALUE_COLUMNS lines, for an appendix. A line's column is headed by its site's name
+  over its id, on two lines, when the name is known, else by its id.
 """
 from __future__ import annotations
 
@@ -219,6 +223,8 @@ class _Column:
     emphasis: list[bool] = field(default_factory=list)
     # The key of a column this one restates.
     restates: str | None = None
+    # Kept when missing in every row.
+    keep_empty: bool = False
 
     @property
     def header(self) -> str:
@@ -295,9 +301,14 @@ def _finish(
     """Headers, rows and notes, with the columns that say nothing left out (see the module's rules)."""
     cells = [_cells(column, pollutant) for column in columns]
     texts = [[cell.text for cell in made] for made in cells]
+    empty = {i for i, shown in enumerate(texts) if count >= 2 and set(shown) == {MISSING} and not columns[i].keep_empty}
+    if len(empty) == len(columns):
+        empty = set()
     keep: list[int] = []
     notes: list[str] = []
     for index, column in enumerate(columns):
+        if index in empty:
+            continue
         shown = texts[index]
         distinct = set(shown)
         if column.key in THRESHOLD_COLUMNS and count and len(distinct) == 1 and MISSING not in distinct:
@@ -485,7 +496,10 @@ def _line_summary(
     others = [_Column(c, c, [row.get(c) for row in rows]) for c in columns if c not in _LINE_OWN and c not in days]
     notes = [f"Standard: {standard.text}."] if standard is not None else []
     day_columns = [
-        _Column(d, table_date(d) or d, [row.get(d) for row in rows], shown_unit, reported, [above(row.get(d)) for row in rows])
+        _Column(
+            d, table_date(d) or d, [row.get(d) for row in rows], shown_unit, reported, [above(row.get(d)) for row in rows],
+            keep_empty=True,
+        )
         for d in days
     ]
     summary = lead + stats + tail + others
@@ -494,12 +508,21 @@ def _line_summary(
     moved = DailyValues(
         unit=shown_unit,
         standard=standard.text if standard is not None else None,
-        parts=_daily_parts(sites, day_columns, pollutant),
+        parts=_daily_parts(sites, day_columns, pollutant, names),
     )
     return _Layout(summary, notes, moved)
 
 
-def _daily_parts(sites: Sequence[Any], days: Sequence[_Column], pollutant: str | None) -> tuple[ReportTable, ...]:
+def _line_header(site: Any, names: Mapping[str, str]) -> str:
+    """A line's column header: its site's name over its id when the name is known, else its id."""
+    shown = _cell(site, None, 0, False, False).text
+    name = names.get(str(site))
+    return f"{name}\n{shown}" if name else shown
+
+
+def _daily_parts(
+    sites: Sequence[Any], days: Sequence[_Column], pollutant: str | None, names: Mapping[str, str],
+) -> tuple[ReportTable, ...]:
     """The day columns turned: a Date column and one column per line, the lines split evenly into parts of at
     most MAX_APPENDIX_VALUE_COLUMNS."""
     if not sites or not days:
@@ -517,7 +540,7 @@ def _daily_parts(sites: Sequence[Any], days: Sequence[_Column], pollutant: str |
     out: list[ReportTable] = []
     for start in range(0, len(sites), size):
         chunk = range(start, min(start + size, len(sites)))
-        headers = ("Date", *(_cell(sites[i], None, 0, False, False).text for i in chunk))
+        headers = ("Date", *(_line_header(sites[i], names) for i in chunk))
         rows = tuple((dates[d], *(lines[i][d] for i in chunk)) for d in range(len(days)))
         out.append(ReportTable(DAILY, headers, rows, total_rows=len(rows), truncated=False))
     return tuple(out)

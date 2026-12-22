@@ -16,6 +16,14 @@ own title is not printed in it.
 
 A table with no rows is not printed or numbered in the Word file; the document
 view shows a line in its place.
+
+Sections are numbered as the Word file prints them (``section_numbers``): an
+excluded section, and one whose text holds nothing but gaps, which are notes
+for reviewers, are left out and take no number.
+
+Maps of one kind in a figure share an extent covering the figure's area, read
+from the nearest records of their lineage that hold an area's bounds, and all
+they show; a panel figure of such maps draws their legend once, as its key.
 """
 from __future__ import annotations
 
@@ -42,8 +50,27 @@ from tta_backend.documents.captions import (
 )
 from tta_backend.documents.model import Revision, Section
 from tta_backend.documents.numbers import printed_finding
-from tta_backend.documents.nodes import FigureRef, FindingRef, SectionBody, TableRef, figure_refs, inline_nodes, table_refs
-from tta_backend.documents.print_figures import Extent, figure_kind, panel_width_in, shared_extent
+from tta_backend.documents.nodes import (
+    FigureRef,
+    FindingRef,
+    GapNode,
+    SectionBody,
+    TableRef,
+    figure_refs,
+    inline_nodes,
+    table_refs,
+)
+from tta_backend.documents.print_figures import (
+    KEY_TYPE,
+    TEXT_WIDTH_IN,
+    Extent,
+    Frame,
+    bounds_extent,
+    figure_kind,
+    map_key,
+    panel_width_in,
+    shared_extent,
+)
 from tta_backend.documents.report_tables import LINE_SUMMARY, MAX_REPORT_ROWS, ReportTable, report_table, table_layout
 from tta_backend.harness.capabilities.common import area_label
 from tta_backend.harness.handles.errors import HandleError
@@ -63,6 +90,8 @@ UNVERIFIED_NOTE = (
     "check them against the results."
 )
 EXTERNAL_FIGURE_PLACEHOLDER = "External figures are not available yet."
+# The document view's line on a section the Word file leaves out.
+LEFT_OUT_NOTE = "Left out of the Word file: nothing in this section prints there, so it takes no number."
 # The appendix wide tables' daily values print in, after the last section.
 APPENDIX_LETTER = "A"
 APPENDIX_TITLE = f"Appendix {APPENDIX_LETTER}. Daily values"
@@ -80,8 +109,8 @@ _MAP_KINDS = frozenset({"heatmap", "polygon_map", "monitor_map"})
 # Disclosure wordings that mark a run's data as preliminary.
 _PRELIMINARY_MARKERS = ("preliminary", "not yet certified")
 
-# Draws a payload at a width in inches, maps framed to an extent when given: PNG bytes, or None when it cannot.
-Draw = Callable[[Mapping[str, Any], float, Extent | None], Awaitable[bytes | None]]
+# Draws a payload at a width in inches, framed as given: PNG bytes, or None when it cannot.
+Draw = Callable[[Mapping[str, Any], float, Frame], Awaitable[bytes | None]]
 
 
 class RenderReader(Protocol):
@@ -200,6 +229,17 @@ class Panel:
 class ResolvedFigure:
     panels: tuple[Panel, ...]
     lineage: LineageText
+    # The legend a panel figure's maps share, drawn once below them; None when each panel keeps its own.
+    key: Panel | None = None
+
+
+@dataclass(frozen=True)
+class FigurePlan:
+    panels: tuple[Panel, ...]
+    # The width each panel is drawn at, and how: the extent maps of one kind share, and whether each draws a legend.
+    width: float
+    frame: Frame
+    key: Panel | None
 
 
 @dataclass(frozen=True)
@@ -225,6 +265,22 @@ class Resolved:
 
 def bodies(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> list[SectionBody]:
     return [revisions[s.id].body for s in sections if s.id in revisions]
+
+
+def prints(revision: Revision | None) -> bool:
+    """Whether a section not excluded prints in the Word file: unwritten, so its notice prints, or holding a block
+    other than a gap."""
+    return revision is None or any(not isinstance(block, GapNode) for block in revision.body.content)
+
+
+def word_sections(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> list[Section]:
+    """The sections the Word file prints, in order."""
+    return [s for s in sections if s.status != "excluded" and prints(revisions.get(s.id))]
+
+
+def section_numbers(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> dict[str, int]:
+    """Each printed section's number by key, 1, 2, 3 in order; sections left out of the Word file have none."""
+    return {s.key: index for index, s in enumerate(word_sections(sections, revisions), start=1)}
 
 
 class Lineage:
@@ -295,6 +351,30 @@ class Lineage:
             seen.update(generation)
         return {}
 
+    async def area_bounds(self, handle_ids: Sequence[str]) -> Extent | None:
+        """The bounds of the areas the nearest generation of the handles' lineage that records any holds, all of
+        them together; None when none is recorded."""
+        generation = list(dict.fromkeys(handle_ids))
+        seen = set(generation)
+        while generation and len(seen) <= _MAX_LINEAGE:
+            records = [r for r in [await self.record(h) for h in generation] if r is not None]
+            found = [
+                e for e in (
+                    bounds_extent(r.descriptor.region.get("bounds")) for r in records if isinstance(r.descriptor.region, dict)
+                ) if e is not None
+            ]
+            if found:
+                return (min(e[0] for e in found), max(e[1] for e in found), min(e[2] for e in found), max(e[3] for e in found))
+            generation = [p for r in records for p in r.parents if p not in seen]
+            seen.update(generation)
+        return None
+
+    async def figure_area(self, ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]]) -> Extent | None:
+        """The area a figure of maps covers, from its maps' lineage; None for a figure with no map."""
+        payloads = [p for p in _found(ref, charts, tables) if p is not None and figure_kind(p) in _MAP_KINDS]
+        handles = [h for p in payloads for h in source_handles(p)]
+        return await self.area_bounds(handles) if handles else None
+
     async def caption(self, payloads: Sequence[Mapping[str, Any]]) -> LineageText:
         handles = [h for p in payloads for h in source_handles(p)]
         return lineage_text(payloads, area=await self.area(handles), preliminary=await self.preliminary(payloads))
@@ -329,7 +409,7 @@ async def resolve(
     charts = await reader.charts(user_id, chart_ids)
     table_ids = figure_tables + [ref.attrs.table for ref in shown]
     tables = await reader.tables(user_id, list(dict.fromkeys(table_ids))) if table_ids else {}
-    drawn: dict[tuple[str, float, Any], bytes | None] = {}
+    drawn: dict[tuple[str, float, Frame], bytes | None] = {}
     for ref in figures:
         resolved.figures.append(await resolve_figure(ref, charts, tables, drawn, known, draw))
     for table_ref in shown:
@@ -343,21 +423,34 @@ def figure_sources(refs: Sequence[FigureRef]) -> tuple[list[str], list[str]]:
     return [i for i in ids if not is_table_id(i)], [i for i in ids if is_table_id(i)]
 
 
+def _found(
+    ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]],
+) -> list[Mapping[str, Any] | None]:
+    return [(tables if is_table_id(c) else charts).get(c) for c in ref.attrs.charts]
+
+
 def plan_figure(
     ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]],
-) -> tuple[list[Panel], float, Extent | None]:
-    """A figure's panels, undrawn, with the width each is drawn at and the extent maps of one kind share."""
-    found = [(c, (tables if is_table_id(c) else charts).get(c)) for c in ref.attrs.charts]
+    area: Extent | None = None,
+) -> FigurePlan:
+    """A figure's panels, undrawn, with the width each is drawn at and how. Maps of one kind share an extent: the
+    figure's ``area`` and all they show when the area is known, else, for several, all they show. Several maps
+    with a shared key draw no legend of their own."""
+    found = list(zip(ref.attrs.charts, _found(ref, charts, tables), strict=True))
     payloads = [p for _, p in found if p is not None]
     kinds = {figure_kind(p) for p in payloads}
-    extent = shared_extent(payloads) if len(payloads) > 1 and len(kinds) == 1 and kinds <= _MAP_KINDS else None
-    panels = [Panel(c, p, figure_kind(p) if p is not None else None, None) for c, p in found]
-    return panels, panel_width_in(len(ref.attrs.charts)), extent
+    maps = bool(payloads) and len(kinds) == 1 and kinds <= _MAP_KINDS
+    many = len(ref.attrs.charts) > 1
+    extent = shared_extent(payloads, area) if maps and (many or area is not None) else None
+    legend = map_key(payloads) if maps and many else None
+    key = Panel("key:" + ",".join(ref.attrs.charts), legend, KEY_TYPE, None) if legend is not None else None
+    panels = tuple(Panel(c, p, figure_kind(p) if p is not None else None, None) for c, p in found)
+    return FigurePlan(panels, panel_width_in(len(ref.attrs.charts)), Frame(extent, legend=key is None), key)
 
 
 async def draw_panels(
-    panels: Sequence[Panel], width: float, extent: Extent | None, draw: Draw,
-    drawn: MutableMapping[tuple[str, float, Any], bytes | None],
+    panels: Sequence[Panel], width: float, frame: Frame, draw: Draw,
+    drawn: MutableMapping[tuple[str, float, Frame], bytes | None],
 ) -> list[Panel]:
     """The panels with their pictures, reusing any ``drawn`` already holds; a panel that cannot be drawn keeps none.
 
@@ -367,12 +460,12 @@ async def draw_panels(
     for panel in panels:
         png: bytes | None = None
         if panel.payload is not None and panel.kind is not None:
-            key = (panel.artifact_id, width, extent)
+            key = (panel.artifact_id, width, frame)
             try:
                 png = drawn[key]
             except KeyError:
                 try:
-                    png = await draw(panel.payload, width, extent)
+                    png = await draw(panel.payload, width, frame)
                 except Exception as exc:
                     logger.warning("document_figure_failed", extra={"_chart_id": panel.artifact_id, "_error": type(exc).__name__})
                 else:
@@ -381,16 +474,26 @@ async def draw_panels(
     return out
 
 
+async def draw_figure_plan(
+    plan: FigurePlan, draw: Draw, drawn: MutableMapping[tuple[str, float, Frame], bytes | None],
+) -> tuple[list[Panel], Panel | None]:
+    """A planned figure's panels and key, drawn; the key at the text width."""
+    panels = await draw_panels(plan.panels, plan.width, plan.frame, draw, drawn)
+    key = (await draw_panels([plan.key], TEXT_WIDTH_IN, Frame(), draw, drawn))[0] if plan.key is not None else None
+    return panels, key
+
+
 async def resolve_figure(
     ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]],
-    drawn: dict[tuple[str, float, Any], bytes | None], known: Lineage, draw: Draw | None,
+    drawn: dict[tuple[str, float, Frame], bytes | None], known: Lineage, draw: Draw | None,
 ) -> ResolvedFigure:
-    """A figure's panels, drawn at their panel width when ``draw`` is given, maps of one kind framed alike."""
-    panels, width, extent = plan_figure(ref, charts, tables)
+    """A figure's panels and key, drawn when ``draw`` is given, maps of one kind framed alike."""
+    plan = plan_figure(ref, charts, tables, await known.figure_area(ref, charts, tables))
+    panels, key = list(plan.panels), plan.key
     if draw is not None:
-        panels = await draw_panels(panels, width, extent, draw, drawn)
+        panels, key = await draw_figure_plan(plan, draw, drawn)
     payloads = [p.payload for p in panels if p.payload is not None]
-    return ResolvedFigure(tuple(panels), await known.caption(payloads) if payloads else LineageText())
+    return ResolvedFigure(tuple(panels), await known.caption(payloads) if payloads else LineageText(), key)
 
 
 def plain_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
@@ -559,6 +662,28 @@ def caption_tail(
     return ". " + " ".join(parts) if parts else "."
 
 
+def list_entry(lineage: LineageText, sentence: str | None, titles: Sequence[str] = ()) -> str:
+    """What follows "Figure N" or "Table N" in a list of figures or tables: ". " then what was measured, where and
+    when, and the writer's sentence unless it only repeats that or a title, as the caption gives them; the titles
+    when there are neither; "." when there is nothing."""
+    parts = [with_period(lineage.what)] if lineage.what.strip() else []
+    if sentence and sentence.strip() and _plain(sentence) not in {_plain(t) for t in (lineage.what, *titles) if t.strip()}:
+        parts.append(with_period(sentence))
+    if not parts and any(t.strip() for t in titles):
+        parts.append(with_period("; ".join(t for t in titles if t.strip())))
+    return f". {' '.join(parts)}" if parts else "."
+
+
+def figure_entry(figure: ResolvedFigure, sentence: str | None) -> str:
+    """What follows "Figure N" in the list of figures."""
+    return list_entry(figure.lineage, sentence, panel_titles(figure.panels))
+
+
+def table_entry(table: ResolvedTable, sentence: str | None) -> str:
+    """What follows "Table N" in the list of tables."""
+    return list_entry(table.lineage, sentence, [table.title] if table.title else [])
+
+
 def figure_caption(figure: ResolvedFigure, sentence: str | None) -> str:
     """What follows "Figure N" in a figure's caption, in the Word file and the document view alike."""
     return caption_tail(figure.lineage, sentence, key=panel_key(figure.panels), titles=panel_titles(figure.panels))
@@ -587,6 +712,13 @@ def empty_note(table: ResolvedTable) -> str:
     return f"{EMPTY_TABLE_NOTE} {table.lineage.what}".strip()
 
 
+def appendix_entry(table: ResolvedTable, number: int, appendix_number: int) -> str:
+    """A table's daily values in the list of tables: "Table A1. Daily values for Table 2, in ppm."."""
+    daily = table.report.daily if table.report is not None else None
+    unit = f", in {daily.unit}" if daily is not None and daily.unit else ""
+    return f"Table {APPENDIX_LETTER}{appendix_number}. Daily values for Table {number}{unit}."
+
+
 def appendix_captions(table: ResolvedTable, number: int, appendix_number: int) -> list[str]:
     """The captions of the parts of a table's daily values: "Table A1. Daily values for Table 2, in ppm. ..."
     for the first, with what, where and when, the emphasis and the source; "Table A1 (continued)." after."""
@@ -594,7 +726,7 @@ def appendix_captions(table: ResolvedTable, number: int, appendix_number: int) -
     if daily is None:
         return []
     label = f"Table {APPENDIX_LETTER}{appendix_number}"
-    first = [f"Daily values for Table {number}{f', in {daily.unit}' if daily.unit else ''}."]
+    first = [appendix_entry(table, number, appendix_number).removeprefix(f"{label}. ")]
     if table.lineage.what:
         first.append(table.lineage.what)
     if daily.standard:
@@ -610,11 +742,13 @@ __all__ = [
     "DAILY_POINTER",
     "EMPTY_TABLE_NOTE",
     "EXTERNAL_FIGURE_PLACEHOLDER",
+    "LEFT_OUT_NOTE",
     "NOT_WRITTEN",
     "STORED_COPY_NOTICE",
     "UNVERIFIED_NOTE",
     "ChartSource",
     "Draw",
+    "FigurePlan",
     "Lineage",
     "Panel",
     "RenderReader",
@@ -624,26 +758,35 @@ __all__ = [
     "StoresReader",
     "TableSource",
     "appendix_captions",
+    "appendix_entry",
     "bodies",
     "caption_tail",
     "empty_note",
     "figure_caption",
+    "draw_figure_plan",
     "draw_panels",
+    "figure_entry",
     "figure_sources",
     "finding_pollutant",
     "has_daily",
     "is_empty",
     "letter",
+    "list_entry",
     "panel_key",
     "panel_titles",
     "plan_figure",
     "pollutant_named",
+    "word_sections",
+    "prints",
     "resolve",
     "resolve_figure",
     "resolve_table",
+    "section_numbers",
     "shared_title",
     "table_caption",
+    "table_entry",
     "unavailable",
     "undrawn",
     "with_period",
+    "word_sections",
 ]

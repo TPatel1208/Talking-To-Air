@@ -18,7 +18,7 @@ from tta_backend.documents.nodes import (
     OrderedList,
     Paragraph,
 )
-from tta_backend.documents.resolve import RenderReader, bodies, resolve
+from tta_backend.documents.resolve import RenderReader, bodies, resolve, section_numbers
 from tta_backend.documents.view import _Blocks, _shown
 
 
@@ -70,7 +70,7 @@ async def printed_sections(
     """Every written section not excluded, in order, with its current text's blocks as the page prints them;
     sections are numbered, and figures and tables counted, through the document as the page does."""
     shown = _shown(sections)
-    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    numbers = section_numbers(sections, revisions)
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
     blocks = _Blocks(resolved, numbers)
     out: list[PrintedSection] = []

@@ -24,6 +24,7 @@ from PIL import Image
 
 from tta_backend.documents.model import Document, Revision, Section
 from tta_backend.documents.nodes import FigureAttrs, FigureRef, SectionBody, TableAttrs, TableRef
+from tta_backend.documents.print_figures import KEY_TYPE
 from tta_backend.documents.render_docx import STORED_COPY_NOTICE, StoresReader, render_docx
 from tta_backend.documents.resolve import APPENDIX_TITLE
 from tta_backend.domain.charts.monitor_map import legend
@@ -261,32 +262,68 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_panels_sit_two_across_in_a_borderless_table_with_letters_and_one_extent(self):
         drawn: list[dict[str, Any]] = []
+        keys: list[tuple[Any, dict[str, Any]]] = []
 
         async def record(payload: Any, **kwargs: Any) -> bytes:
-            drawn.append(kwargs)
+            if payload.get("type") == KEY_TYPE:
+                keys.append((payload, kwargs))
+            else:
+                drawn.append(kwargs)
             return small_png()
 
         with mock.patch("tta_backend.documents.render_docx.print_png", record):
             data = await self.render(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001", "tbl_000000000002", "tbl_000000000001"))))
         doc = open_docx(io.BytesIO(data))
         [table] = doc.tables
-        self.assertEqual((len(table.rows), len(table.columns)), (2, 2))
+        # Two rows of panels, then the key in a row of its own spanning both columns.
+        self.assertEqual((len(table.rows), len(table.columns)), (3, 2))
         self.assertEqual([table.cell(0, 0).paragraphs[0].text, table.cell(0, 1).paragraphs[0].text,
                           table.cell(1, 0).paragraphs[0].text], ["(a)", "(b)", "(c)"])
+        self.assertEqual(len(table.rows[2]._tr.tc_lst), 1)
+        self.assertEqual(table.rows[2]._tr.tc_lst[0].tcPr.find(qn("w:gridSpan")).get(qn("w:val")), "2")
         borders = table._tbl.tblPr.find(qn("w:tblBorders"))
         self.assertEqual({b.get(qn("w:val")) for b in borders}, {"nil"})
-        self.assertEqual(len(doc.inline_shapes), 3)
-        # One extent for maps of one kind, each drawn at panel width; a repeated panel is drawn once.
+        self.assertEqual(len(doc.inline_shapes), 4)
+        # One extent for maps of one kind, covering the area, each drawn at panel width with no legend of its
+        # own; a repeated panel is drawn once.
         self.assertEqual(len(drawn), 2)
         self.assertEqual(len({d["extent"] for d in drawn}), 1)
-        self.assertIsNotNone(drawn[0]["extent"])
+        west, east, south, north = drawn[0]["extent"]
+        self.assertTrue(west < -75.6 and east > -73.9 and south < 38.9 and north > 41.4)
+        self.assertEqual({d["legend"] for d in drawn}, {False})
         self.assertLess(drawn[0]["width_in"], 3.25)
+        # The key, drawn once at the text width, lists the one category the panels show.
+        [(key, how)] = keys
+        self.assertEqual([e["label"].split(" (")[0] for e in key["entries"]], ["Moderate"])
+        self.assertEqual(how["width_in"], 6.5)
         # Panels on the same days are keyed by their titles, after the lineage.
         self.assertEqual(captions(data)[0].split(". ")[1:3], [
             "Ozone MDA8 at 5 monitors, New Jersey, July 15–17, 2026",
             "(a) Ozone 8-hour by AQI category, New Jersey; (b) Ozone 8-hour by AQI category, New Jersey; "
             "(c) Ozone 8-hour by AQI category, New Jersey",
         ])
+
+    async def test_without_a_recorded_area_a_lone_map_frames_its_own_sites(self):
+        drawn: list[dict[str, Any]] = []
+
+        async def record(payload: Any, **kwargs: Any) -> bytes:
+            drawn.append(kwargs)
+            return small_png()
+
+        nowhere = await self.resolver.mint(
+            user_id=USER, conversation_id="conv-1", kind="table", data=pd.DataFrame([{"site_id": "34-001-0001"}]),
+            descriptor=Descriptor(summary="Monitors", quantity="Ozone MDA8", unit="ppm", product="EPA AQS"),
+            operation="sources.monitors.exceedance_days", parameters={"pollutant": "o3"}, created_at=NOW,
+        )
+        self.tables["tbl_000000000009"] = map_table(nowhere, self.run_id)
+        with mock.patch("tta_backend.documents.render_docx.print_png", record):
+            await self.render(
+                FigureRef(attrs=FigureAttrs(charts=("tbl_000000000009",))),
+                FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))),
+            )
+        self.assertIsNone(drawn[0]["extent"])
+        self.assertIsNotNone(drawn[1]["extent"])
+        self.assertEqual([d["legend"] for d in drawn], [True, True])
 
     async def test_panels_of_one_title_are_labelled_by_their_days(self):
         for index, day in enumerate(("2026-07-15", "2026-07-16", "2026-07-17"), start=4):
@@ -436,8 +473,11 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
             "Table A1 (continued).",
         ])
 
-        # Twelve monitors split six and six, each part a Date column and a column per monitor, a row per day.
-        self.assertEqual([c.text for c in first.rows[0].cells], ["Date", *(f"34-021-{i:04d}" for i in range(6))])
+        # Twelve monitors split six and six, each part a Date column and a column per monitor, a row per day,
+        # headed by its name over its id when the name is known.
+        self.assertEqual([c.text for c in first.rows[0].cells], [
+            "Date", "Camden\n34-021-0000", "Newark\n34-021-0001", *(f"34-021-{i:04d}" for i in range(2, 6)),
+        ])
         self.assertEqual([c.text for c in second.rows[0].cells][1], "34-021-0006")
         self.assertEqual(len(first.rows), 31)
         self.assertIsNotNone(first.rows[0]._tr.trPr.find(qn("w:tblHeader")))
@@ -456,7 +496,7 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headings[-2:], ["1 Evidence", APPENDIX_TITLE])
         # The parts are laid out across the landscape text width.
         widths = sum(col.w for col in first._tbl.tblGrid.gridCol_lst)
-        self.assertGreater(widths, Inches(8.5))
+        self.assertAlmostEqual(widths, Inches(9), delta=Inches(0.01))
 
     async def test_a_table_that_fits_the_page_keeps_its_days_and_has_no_appendix(self):
         frame = line_frame(2, JUNE_DAYS[:3])
