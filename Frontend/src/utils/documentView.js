@@ -75,7 +75,6 @@ function normalizeBlock(block) {
         problem: typeof block.problem === 'string' ? block.problem : null,
         notice: typeof block.notice === 'string' ? block.notice : null,
         headers: list(block.headers).map(String),
-        units: Array.isArray(block.units) ? block.units.map(String) : null,
         rows: list(block.rows).map(row => list(row).map(cell => ({
           text: text(cell?.text), emphasis: cell?.emphasis === true, numeric: cell?.numeric === true,
         }))),
@@ -84,6 +83,9 @@ function normalizeBlock(block) {
       return { type: 'gap', missing: text(block.missing), reason: text(block.reason) }
     case 'notice':
       return { type: 'notice', text: text(block.text) }
+    // A line for the reader of the page only, such as a table the Word file leaves out.
+    case 'note':
+      return { type: 'note', text: text(block.text) }
     default:
       return null
   }
@@ -220,6 +222,12 @@ export function reviewSummary(review) {
   return `Review found ${count === 1 ? '1 disagreement' : `${count} disagreements`}; the reviewer's comments are on the sections below.`
 }
 
+// The daily values of wide tables, shown after the sections as the Word file prints them; null when none.
+function normalizeAppendix(appendix) {
+  const tables = list(appendix?.tables).map(normalizeBlock).filter(block => block?.type === 'table')
+  return tables.length ? { title: text(appendix.title), tables } : null
+}
+
 // The /view response as the viewer renders it; anything malformed is dropped.
 export function normalizeDocumentView(raw) {
   return {
@@ -238,6 +246,7 @@ export function normalizeDocumentView(raw) {
       suggestions: list(section.suggestions).filter(withId).map(normalizeSuggestion),
       rewrite: normalizeRewrite(section.rewrite),
     })),
+    appendix: normalizeAppendix(raw?.appendix),
     review: normalizeReview(raw?.review),
   }
 }

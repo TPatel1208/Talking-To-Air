@@ -9,8 +9,13 @@ handle when that is still stored, else from the rows stored with them.
 
 A caption reads "Table 1. {what, where, when}. {the writer's sentence}.
 Source: {source}.", the same in the Word file and the document view; a figure
-of several panels adds its panel key after the lineage. A chart's or table's
+of several panels adds its panel key after the lineage, and a table the notes
+on columns its layout left out ("Standard: 0.070 ppm (8-hour).") and, when its
+daily values print in the appendix, a pointer to them. A chart's or table's
 own title is not printed in it.
+
+A table with no rows is not printed or numbered in the Word file; the document
+view shows a line in its place.
 """
 from __future__ import annotations
 
@@ -39,7 +44,7 @@ from tta_backend.documents.model import Revision, Section
 from tta_backend.documents.numbers import printed_finding
 from tta_backend.documents.nodes import FigureRef, FindingRef, SectionBody, TableRef, figure_refs, inline_nodes, table_refs
 from tta_backend.documents.print_figures import Extent, figure_kind, panel_width_in, shared_extent
-from tta_backend.documents.report_tables import MAX_REPORT_ROWS, ReportTable, report_table
+from tta_backend.documents.report_tables import LINE_SUMMARY, MAX_REPORT_ROWS, ReportTable, report_table, table_layout
 from tta_backend.harness.capabilities.common import area_label
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
@@ -58,6 +63,13 @@ UNVERIFIED_NOTE = (
     "check them against the results."
 )
 EXTERNAL_FIGURE_PLACEHOLDER = "External figures are not available yet."
+# The appendix wide tables' daily values print in, after the last section.
+APPENDIX_LETTER = "A"
+APPENDIX_TITLE = f"Appendix {APPENDIX_LETTER}. Daily values"
+# Ends the caption of a table whose daily values are in the appendix.
+DAILY_POINTER = f"Daily values are in Appendix {APPENDIX_LETTER}, Table {APPENDIX_LETTER}{{number}}."
+# The document view's line for a table with no rows, which the Word file leaves out.
+EMPTY_TABLE_NOTE = "Table left out of the Word file: it has no rows."
 # Shown in place of a table whose rows were cut when stored and whose source data is gone.
 STORED_COPY_NOTICE = "The source data is no longer stored, so the table shows the {shown:,} of {total:,} rows kept with it."
 
@@ -91,6 +103,10 @@ class RenderReader(Protocol):
 
     async def table_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
         """Every row of the user's table handle ``handle_id``; None when it is not a stored table."""
+        ...
+
+    async def points_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        """The user's points handle ``handle_id`` (``id``, ``name``, ...); None when it is not stored points."""
         ...
 
 
@@ -143,10 +159,16 @@ class StoresReader:
         return found
 
     async def table_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        return await self._frame(user_id, handle_id, "table")
+
+    async def points_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        return await self._frame(user_id, handle_id, "points")
+
+    async def _frame(self, user_id: str, handle_id: str, kind: str) -> pd.DataFrame | None:
         if self._payloads is None:
             return None
         record = await self.handle(user_id, handle_id)
-        if record is None or record.kind != "table" or record.origin != "derived":
+        if record is None or record.kind != kind or record.origin != "derived":
             return None
         try:
             data = await self._payloads.open(record)
@@ -250,6 +272,28 @@ class Lineage:
             for disclosure in result.disclosures
             for marker in _PRELIMINARY_MARKERS
         )
+
+    async def site_names(self, record: HandleRecord) -> dict[str, str]:
+        """Site names by id from the points the nearest generation of the record's lineage holds, as the
+        monitors a series was read from are; empty when no points are stored."""
+        generation = list(record.parents)
+        seen = set(generation)
+        while generation and len(seen) <= _MAX_LINEAGE:
+            records = [r for r in [await self.record(h) for h in generation] if r is not None]
+            points = [r for r in records if r.kind == "points"]
+            if points:
+                names: dict[str, str] = {}
+                for found in points:
+                    frame = await self.reader.points_frame(self.user_id, found.id)
+                    if frame is not None and {"id", "name"} <= set(frame.columns):
+                        names.update(
+                            (str(i), str(n)) for i, n in zip(frame["id"], frame["name"], strict=True)
+                            if isinstance(n, str) and n.strip() and str(n) != str(i)
+                        )
+                return names
+            generation = [p for r in records for p in r.parents if p not in seen]
+            seen.update(generation)
+        return {}
 
     async def caption(self, payloads: Sequence[Mapping[str, Any]]) -> LineageText:
         handles = [h for p in payloads for h in source_handles(p)]
@@ -403,7 +447,8 @@ async def resolve_table(ref: TableRef, tables: Mapping[str, Mapping[str, Any]], 
         total = stored_total if isinstance(stored_total, int) and stored_total > len(rows) else len(rows)
         if total > len(rows) and len(rows) < MAX_REPORT_ROWS:
             notice = STORED_COPY_NOTICE.format(shown=len(rows), total=total)
-    report = report_table(columns, rows, pollutant=pollutant, unit=unit)
+    names = await known.site_names(record) if record is not None and table_layout(columns) == LINE_SUMMARY else {}
+    report = report_table(columns, rows, pollutant=pollutant, unit=unit, site_names=names)
     if total > report.total_rows:
         report = dataclasses.replace(report, total_rows=total, truncated=True)
     title = payload.get("title")
@@ -494,11 +539,13 @@ def _plain(text: str) -> str:
 
 def caption_tail(
     lineage: LineageText, sentence: str | None, *, key: str | None = None, titles: Sequence[str] = (),
+    notes: Sequence[str] = (), pointer: str | None = None,
 ) -> str:
-    """What follows a caption's number: ". " then what was measured, where and when; a panel figure's key; the
-    writer's sentence, unless it only repeats the lineage or one of ``titles`` (case and punctuation aside);
-    and the source, each ending a sentence."""
+    """What follows a caption's number: ". " then what was measured, where and when; a table's ``notes``; a
+    panel figure's key; the writer's sentence, unless it only repeats the lineage or one of ``titles`` (case and
+    punctuation aside); the source; and a ``pointer`` to the table's daily values, each ending a sentence."""
     parts = [lineage.what] if lineage.what else []
+    parts.extend(with_period(note) for note in notes if note.strip())
     if key and key.strip():
         parts.append(with_period(key))
     if sentence and sentence.strip():
@@ -507,6 +554,8 @@ def caption_tail(
             parts.append(with_period(sentence))
     if lineage.source:
         parts.append(lineage.source)
+    if pointer:
+        parts.append(with_period(pointer))
     return ". " + " ".join(parts) if parts else "."
 
 
@@ -515,12 +564,51 @@ def figure_caption(figure: ResolvedFigure, sentence: str | None) -> str:
     return caption_tail(figure.lineage, sentence, key=panel_key(figure.panels), titles=panel_titles(figure.panels))
 
 
-def table_caption(table: ResolvedTable, sentence: str | None) -> str:
-    """What follows "Table N" in a table's caption, in the Word file and the document view alike."""
-    return caption_tail(table.lineage, sentence, titles=[table.title] if table.title else [])
+def table_caption(table: ResolvedTable, sentence: str | None, appendix_number: int | None = None) -> str:
+    """What follows "Table N" in a table's caption, in the Word file and the document view alike; with
+    ``appendix_number``, it ends by pointing to the table's daily values there."""
+    notes = table.report.notes if table.report is not None else ()
+    pointer = DAILY_POINTER.format(number=appendix_number) if appendix_number is not None else None
+    return caption_tail(table.lineage, sentence, titles=[table.title] if table.title else [], notes=notes, pointer=pointer)
+
+
+def is_empty(table: ResolvedTable) -> bool:
+    """A table found with no rows, which the Word file leaves out and does not number."""
+    return table.report is not None and not table.report.rows
+
+
+def has_daily(table: ResolvedTable) -> bool:
+    """A table whose daily values print in the appendix."""
+    return table.report is not None and table.report.daily is not None and bool(table.report.daily.parts)
+
+
+def empty_note(table: ResolvedTable) -> str:
+    """The document view's line in place of a table with no rows."""
+    return f"{EMPTY_TABLE_NOTE} {table.lineage.what}".strip()
+
+
+def appendix_captions(table: ResolvedTable, number: int, appendix_number: int) -> list[str]:
+    """The captions of the parts of a table's daily values: "Table A1. Daily values for Table 2, in ppm. ..."
+    for the first, with what, where and when, the emphasis and the source; "Table A1 (continued)." after."""
+    daily = table.report.daily if table.report is not None else None
+    if daily is None:
+        return []
+    label = f"Table {APPENDIX_LETTER}{appendix_number}"
+    first = [f"Daily values for Table {number}{f', in {daily.unit}' if daily.unit else ''}."]
+    if table.lineage.what:
+        first.append(table.lineage.what)
+    if daily.standard:
+        first.append(f"Bold, shaded values are above the standard of {daily.standard}.")
+    if table.lineage.source:
+        first.append(table.lineage.source)
+    return [f"{label}. {' '.join(first)}"] + [f"{label} (continued)."] * (len(daily.parts) - 1)
 
 
 __all__ = [
+    "APPENDIX_LETTER",
+    "APPENDIX_TITLE",
+    "DAILY_POINTER",
+    "EMPTY_TABLE_NOTE",
     "EXTERNAL_FIGURE_PLACEHOLDER",
     "NOT_WRITTEN",
     "STORED_COPY_NOTICE",
@@ -535,12 +623,16 @@ __all__ = [
     "ResolvedTable",
     "StoresReader",
     "TableSource",
+    "appendix_captions",
     "bodies",
     "caption_tail",
+    "empty_note",
     "figure_caption",
     "draw_panels",
     "figure_sources",
     "finding_pollutant",
+    "has_daily",
+    "is_empty",
     "letter",
     "panel_key",
     "panel_titles",

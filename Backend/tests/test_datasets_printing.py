@@ -11,7 +11,9 @@ from tta_backend.datasets.printing import (
     printed_finding,
     printed_unit,
     prose_dates,
+    short_date,
     shown_unit,
+    table_date,
     unit_key,
 )
 
@@ -60,6 +62,18 @@ class DateTests(unittest.TestCase):
 
     def test_a_day_unit_after_a_number_prints(self):
         self.assertEqual(printed_finding(3, "day"), "3 day")
+
+
+class TableDateTests(unittest.TestCase):
+    def test_a_table_cell_prints_a_short_date(self):
+        self.assertEqual(short_date(datetime.date(2024, 6, 3)), "Jun 3, 2024")
+        self.assertEqual(table_date("2024-06-03"), "Jun 3, 2024")
+        self.assertEqual(table_date("2024-12-30 14:00"), "Dec 30, 2024 14:00")
+        self.assertEqual(table_date("2024-06-03T07:05"), "Jun 3, 2024 07:05")
+
+    def test_other_text_is_not_a_date(self):
+        for text in ("2024-13-01", "June 3", "2024-06-03 and later", "34-021-0005", ""):
+            self.assertIsNone(table_date(text), text)
 
 
 class SuperscriptTests(unittest.TestCase):

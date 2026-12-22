@@ -1,5 +1,7 @@
 """A report of print figures and tables from recorded workflow runs: AQS monitor maps as panels, a time series,
-the monitor summary and exceedance tables, a smoke map and a satellite heatmap.
+the monitor summary and exceedance tables, a month of daily readings at twelve monitors (a summary in the body,
+the day-by-day values in a landscape appendix), an exceedance table with no rows, a smoke map and a satellite
+heatmap.
 
 The runs are the workflow pack tests' recorded fakes. Sections are committed
 through the document service, so the checks accept map tables in figures,
@@ -17,8 +19,10 @@ from typing import Any
 
 import pandas as pd
 from docx import Document as open_docx
+from docx.enum.section import WD_ORIENT
 from docx.oxml.ns import qn
 
+from tests.test_harness_sources_monitors import daily_row, monitor_row
 from tests.test_harness_workflow_packs_run import JUNE, NO2, SMOKE_DATE, PackRun
 from tta_backend.documents.store import InMemoryDocumentStore
 from tta_backend.documents.nodes import (
@@ -97,6 +101,35 @@ class FixtureReader(StoresReader):
             return None
         return data if isinstance(data, pd.DataFrame) else None
 
+    async def points_frame(self, user_id: str, handle_id: str) -> pd.DataFrame | None:
+        env = await self.test.f.env(WRITER_RUN)
+        try:
+            data = await env.resolver.open(user_id, handle_id, "points")
+        except HandleError:
+            return None
+        return data if isinstance(data, pd.DataFrame) else None
+
+
+# Ten more New Jersey ozone monitors with readings from June 3 to June 30, 2024, so the month's table is wide;
+# the readings take the first ten monitors listed.
+MORE_SITES = [
+    {"state_code": "34", "county_code": f"{21 + 2 * i:03d}", "site_number": f"{5 + i:04d}",
+     "latitude": 39.6 + i * 0.15, "longitude": -74.9 + i * 0.08, "local_site_name": name}
+    for i, name in enumerate(("Trenton", "Rutgers", "Flemington", "Chester", "Ramapo", "Columbia", "Brigantine",
+                              "Clarksboro", "Millville", "Monmouth"))
+]
+
+
+def month_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The extra monitors and their daily values: a gentle cycle peaking above the level now and then, with one
+    missing day each."""
+    days = [f"2024-06-{day:02d}" for day in range(3, 31)]
+    readings = [
+        daily_row(site, day, round(0.040 + 0.004 * ((i + d) % 9) + 0.001 * i, 3))
+        for i, site in enumerate(MORE_SITES) for d, day in enumerate(days) if d != 5 + i
+    ]
+    return [monitor_row(site) for site in MORE_SITES], readings
+
 
 def text(value: str) -> Text:
     return Text(text=value)
@@ -131,6 +164,15 @@ class PrintFixtureTests(PackRun):
         series = await self.monitors("series", "2024-06-01", "2024-06-02")
         summary = await self.monitors("table", "2024-06-01", "2024-06-02")
         exceedances = await self.monitors("exceedances", "2024-06-01", "2024-06-02")
+        none_above = await self.monitors("exceedances", "2024-06-02", "2024-06-02")
+        monitors, readings = month_rows()
+        self.aqs.rows["monitors"].extend(monitors)
+        self.aqs.rows["dailyData"].extend(readings)
+        month = await self.f.start(
+            {**self.ozone, "dates": {"start": "2024-06-01", "end": "2024-06-30"}, "view": "table", "network": "aqs"},
+            name="monitor-readings", version=5,
+        )
+        self.assertEqual(month.status, "done", month.reason)
         smoke = await self.f.start({"date": SMOKE_DATE, "area": "New Jersey"}, name="smoke-map")
         satellite = await self.f.start({"quantity": NO2, "area": "New Jersey", "dates": JUNE}, name="map")
         for result in (smoke, satellite):
@@ -144,7 +186,7 @@ class PrintFixtureTests(PackRun):
         monitoring = await service.add_section(user, document.id, key="monitoring", title="Ozone at the monitors")
         context = await service.add_section(user, document.id, key="context", title="Smoke and satellite context")
 
-        monitoring_runs = [r.trace_id for r in (day_one, day_two, series, summary, exceedances)]
+        monitoring_runs = [r.trace_id for r in (day_one, day_two, series, summary, exceedances, none_above, month)]
         monitoring_body = SectionBody(content=(
             Paragraph(content=(
                 text("Across "), finding(exceedances, "monitors_found"), text(", the highest daily value above the level was "),
@@ -156,6 +198,13 @@ class PrintFixtureTests(PackRun):
             FigureRef(attrs=FigureAttrs(charts=series.charts)),
             TableRef(attrs=TableAttrs(table=only(summary, tables=True))),
             TableRef(attrs=TableAttrs(table=only(exceedances, tables=True), caption="Every day above the level.")),
+            Paragraph(content=(text("No monitor was above the level on June 2."),)),
+            TableRef(attrs=TableAttrs(table=only(none_above, tables=True), caption="Every day above the level on June 2.")),
+            Paragraph(content=(
+                text("Over the month, the highest daily value at the "), finding(month, "monitors_found"),
+                text(" was "), finding(month, "reading_max"), text("."),
+            )),
+            TableRef(attrs=TableAttrs(table=only(month, tables=True), caption="One row per monitor.")),
         ))
         context_body = SectionBody(content=(
             Paragraph(content=(text("Smoke and tropospheric NO2 over the same area are shown below."),)),
@@ -181,13 +230,33 @@ class PrintFixtureTests(PackRun):
         self.assertFalse([t for t in texts if t.startswith(("Figure not", "Table not", "[missing"))], texts)
         # Two map panels, the time series, the smoke map and the heatmap.
         self.assertEqual(len(doc.inline_shapes), 5)
-        panels, summary_table, exceedance_table = doc.tables
+        # The exceedance table of June 2 has no rows, so it prints nothing and takes no number.
+        panels, summary_table, exceedance_table, month_table, daily = doc.tables
         self.assertEqual([c.paragraphs[0].text for c in panels.rows[0].cells], ["(a)", "(b)"])
         self.assertEqual(summary_table.rows[0].cells[0].text, "Site ID")
-        self.assertEqual([c.text for c in exceedance_table.rows[0].cells][:4], ["Date", "Site ID", "Site name", "Value"])
-        self.assertEqual(len(exceedance_table.rows), 3)
+        self.assertEqual(
+            [c.text for c in exceedance_table.rows[0].cells], ["Date", "Site ID", "Site name", "Value (ppm)", "AQI"],
+        )
+        self.assertEqual([c.text for c in exceedance_table.rows[1].cells][:4], ["Jun 1, 2024", "34-003-0010", "Bergen", "0.075"])
+        self.assertEqual(len(exceedance_table.rows), 2)
+        # The month at ten monitors: a summary in the body, the days in the landscape appendix.
+        self.assertEqual([c.text for c in month_table.rows[0].cells], [
+            "Site ID", "Site name", "Min (ppm)", "Mean (ppm)", "Max (ppm)", "Days with data", "Days above standard",
+        ])
+        self.assertEqual(len(month_table.rows), 11)
+        self.assertEqual(month_table.rows[1].cells[1].text, "Monmouth")
+        self.assertEqual([c.text for c in daily.rows[0].cells][0], "Date")
+        self.assertEqual((len(daily.rows), len(daily.columns)), (31, 11))
+        self.assertEqual(daily.rows[1].cells[0].text, "Jun 1, 2024")
+        self.assertEqual([s.orientation for s in doc.sections], [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE])
+        self.assertFalse([t for t in texts if "no rows" in t or "on June 2." in t and t.startswith("Table")], texts)
         captions = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
-        self.assertEqual([c.split(".")[0] for c in captions], ["Figure 1", "Figure 2", "Table 1", "Table 2", "Figure 3", "Figure 4"])
+        self.assertEqual(
+            [c.split(".")[0] for c in captions],
+            ["Figure 1", "Figure 2", "Table 1", "Table 2", "Table 3", "Figure 3", "Figure 4", "Table A1"],
+        )
+        self.assertTrue(captions[4].endswith("Daily values are in Appendix A, Table A1."))
+        self.assertIn("Standard: 0.070 ppm (8-hour).", captions[3])
         self.assertIn("(a) ", captions[0])
         self.assertIn("New Jersey", captions[0])
         self.assertIn("Source: EPA AQS", captions[0])

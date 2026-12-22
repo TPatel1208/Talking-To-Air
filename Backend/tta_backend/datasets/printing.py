@@ -3,7 +3,8 @@
 A finding prints as ``printed_finding`` gives it: a number at its
 pollutant's reporting decimals when one is known, a date or a list of dates
 as prose, a unit that only says "this is a count" or "this is a date" left
-out, and square and cubic units with superscripts.
+out, and square and cubic units with superscripts. A date in a table cell
+prints short, as "Jun 3, 2024" (``table_date``).
 """
 from __future__ import annotations
 
@@ -102,6 +103,30 @@ def prose_date(day: datetime.date) -> str:
     return f"{day:%B} {day.day}, {day.year}"
 
 
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_ISO_MINUTE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})")
+
+
+def short_date(day: datetime.date) -> str:
+    """A day as a table cell prints it: "Jun 3, 2024"."""
+    return f"{_MONTHS[day.month - 1]} {day.day}, {day.year}"
+
+
+def table_date(value: str) -> str | None:
+    """An ISO date ("2024-06-03") as "Jun 3, 2024", or a date and minute ("2024-06-03 14:00") as
+    "Jun 3, 2024 14:00"; None when ``value`` is neither."""
+    text = value.strip()
+    minute = _ISO_MINUTE.fullmatch(text)
+    day_text, time = (minute.group(1), minute.group(2)) if minute else (text, None)
+    if not _ISO_DATE.fullmatch(day_text):
+        return None
+    try:
+        day = datetime.date.fromisoformat(day_text)
+    except ValueError:
+        return None
+    return f"{short_date(day)} {time}" if time else short_date(day)
+
+
 def prose_dates(days: Sequence[datetime.date]) -> str:
     """Days in order, each once, as prose: "June 3, 4 and 20, 2024", "June 30 and July 2, 2024", and every
     day with its year when they span years: "December 31, 2023 and January 2, 2024"."""
@@ -162,6 +187,8 @@ __all__ = [
     "printed_unit",
     "prose_date",
     "prose_dates",
+    "short_date",
     "shown_unit",
+    "table_date",
     "unit_key",
 ]

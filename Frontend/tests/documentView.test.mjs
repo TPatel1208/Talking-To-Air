@@ -56,9 +56,10 @@ test('a view keeps its sections and blocks and drops what is malformed', () => {
           { type: 'heading', level: 9, content: [{ type: 'text', text: 'Deep' }] },
           { type: 'list', ordered: true, items: [[[{ type: 'text', text: 'one' }]]] },
           { type: 'figure', number: 1, index: 0, caption: 'Figure 1. Map.', panels: [{ label: null, title: 'Map', problem: null }] },
-          { type: 'table', number: 1, caption: 'Table 1.', headers: ['Date'], units: null,
-            rows: [[{ text: '2026-07-15', emphasis: true }]], notice: 'Cut.', problem: null },
+          { type: 'table', number: 1, caption: 'Table 1.', headers: ['Value (ppm)'],
+            rows: [[{ text: '0.075', emphasis: true, numeric: true }]], notice: 'Cut.', problem: null },
           { type: 'gap', missing: 'NO2.', reason: 'No data.' },
+          { type: 'note', text: 'Table left out of the Word file: it has no rows.' },
           { type: 'unknown' },
         ],
       },
@@ -68,18 +69,34 @@ test('a view keeps its sections and blocks and drops what is malformed', () => {
   })
   assert.equal(shown.title, 'Report')
   assert.equal(shown.sections.length, 2)
-  const [paragraph, heading, items, figure, table, gap] = shown.sections[0].blocks
-  assert.equal(shown.sections[0].blocks.length, 6)
+  const [paragraph, heading, items, figure, table, gap, note] = shown.sections[0].blocks
+  assert.equal(shown.sections[0].blocks.length, 7)
   assert.deepEqual(paragraph.content.map(n => n.type), ['text', 'finding', 'text', 'section_ref'])
   assert.deepEqual(paragraph.content[1], { type: 'finding', text: '12 monitors', found: true, runId: 'run_1', name: 'monitors_found' })
   assert.equal(paragraph.content[2].unverified, true)
   assert.equal(heading.level, 4)
   assert.deepEqual(items.items, [[[{ type: 'text', text: 'one', bold: false, italic: false, unverified: false }]]])
   assert.equal(figure.index, 0)
-  assert.deepEqual(table.rows, [[{ text: '2026-07-15', emphasis: true, numeric: false }]])
+  assert.deepEqual(table.headers, ['Value (ppm)'])
+  assert.deepEqual(table.rows, [[{ text: '0.075', emphasis: true, numeric: true }]])
   assert.equal(gap.reason, 'No data.')
+  assert.deepEqual(note, { type: 'note', text: 'Table left out of the Word file: it has no rows.' })
+  assert.equal(shown.appendix, null)
   assert.equal(shown.sections[1].notice, 'This section has not been written.')
   assert.deepEqual(shown.sections.map(s => s.version), [4, null])
+})
+
+test('the appendix keeps its title and table parts and is null without them', () => {
+  const part = { type: 'table', number: null, label: 'Table A1', caption: 'Table A1. Daily values for Table 1, in ppm.',
+    headers: ['Date', '34-021-0005'], rows: [[{ text: 'Jun 1, 2024' }, { text: '0.080', emphasis: true, numeric: true }]] }
+  const shown = normalizeDocumentView({
+    id: 'doc_1', sections: [], appendix: { title: 'Appendix A. Daily values', tables: [part, { type: 'paragraph' }] },
+  })
+  assert.equal(shown.appendix.title, 'Appendix A. Daily values')
+  assert.equal(shown.appendix.tables.length, 1)
+  assert.equal(shown.appendix.tables[0].caption, 'Table A1. Daily values for Table 1, in ppm.')
+  assert.deepEqual(shown.appendix.tables[0].rows[0][1], { text: '0.080', emphasis: true, numeric: true })
+  assert.equal(normalizeDocumentView({ id: 'doc_1', appendix: { title: 'Appendix A.', tables: [] } }).appendix, null)
 })
 
 test('a figure panel keeps only a png data url, else says why it has none', () => {

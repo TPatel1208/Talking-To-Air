@@ -13,6 +13,10 @@ kind share an extent. Captions are ``resolve.figure_caption`` and
 ``resolve.table_caption``: the lineage's what, where and when, the writer's
 sentence, then the source.
 
+A table with no rows is left out, caption and number too. A wide table's
+daily values print after the last section, in a landscape "Appendix A. Daily
+values", in parts that fit the page, its header row repeated on each page.
+
 Section, figure, table and contents numbers are computed here and never
 stored. The contents and the lists of figures and tables are Word TOC fields,
 and each caption number is a SEQ field whose cached result is the computed
@@ -35,6 +39,7 @@ from typing import Any
 
 from docx import Document as open_docx
 from docx.document import Document as DocxDocument
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls
@@ -64,6 +69,7 @@ from tta_backend.documents.nodes import (
 )
 from tta_backend.documents.print_figures import Extent, print_png
 from tta_backend.documents.resolve import (
+    APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
     STORED_COPY_NOTICE,
@@ -72,11 +78,15 @@ from tta_backend.documents.resolve import (
     RenderReader,
     Resolved,
     ResolvedFigure,
+    ResolvedTable,
     StoresReader,
     TableSource,
+    appendix_captions,
     bodies,
     figure_caption,
     finding_pollutant,
+    has_daily,
+    is_empty,
     letter,
     pollutant_named,
     resolve,
@@ -242,7 +252,11 @@ class _Builder:
         self.resolved = resolved
         self.numbers = numbers
         self.figures = 0
+        # Tables numbered so far, and tables of the bodies met so far, numbered or not.
         self.tables = 0
+        self.table_refs = 0
+        # The numbered tables whose daily values print in the appendix, by their number.
+        self.appendix: list[tuple[int, ResolvedTable]] = []
         self.width = _text_width(doc)
         self.height = int(_text_height(doc) * _PICTURE_HEIGHT_SHARE)
         self.normal = _style(doc, "Normal")
@@ -372,41 +386,62 @@ class _Builder:
                 paragraph.paragraph_format.keep_with_next = True
 
     def table(self, block: TableRef) -> None:
-        shown = self.resolved.tables[self.tables]
+        shown = self.resolved.tables[self.table_refs]
+        self.table_refs += 1
+        if is_empty(shown):
+            return
         self.tables += 1
+        appendix_number: int | None = None
+        if has_daily(shown):
+            self.appendix.append((self.tables, shown))
+            appendix_number = len(self.appendix)
         caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
         caption.paragraph_format.keep_with_next = True
         _run(caption, "Table ")
         add_field(caption, TABLE_SEQ_INSTRUCTION, str(self.tables))
-        _run(caption, table_caption(shown, block.attrs.caption))
+        _run(caption, table_caption(shown, block.attrs.caption, appendix_number))
         if shown.report is None:
             _notice(self.doc, f"Table not available: table {shown.table_id} was not found.")
             return
-        if not shown.report.rows:
-            _notice(self.doc, "The table has no rows.")
-        else:
-            self.report(shown.report)
+        self.report(shown.report)
         if shown.notice:
             _notice(self.doc, shown.notice)
 
     def report(self, report: ReportTable) -> None:
-        """A report table: header and units rows repeated on each page, exceedances bold and shaded."""
+        """A report table: its header row repeated on each page, exceedances bold and shaded."""
         table = self.doc.add_table(rows=0, cols=len(report.headers))
         grid = _style(self.doc, "Table Grid")
         if grid is not None:
             table.style = grid
-        heads = [tuple(report.headers)] + ([tuple(report.units)] if report.units is not None else [])
-        for depth, texts in enumerate(heads):
-            row = table.add_row()
-            _row_property(row, "w:cantSplit")
-            _row_property(row, "w:tblHeader")
-            for cell, text in zip(_cells(row, table), texts, strict=True):
-                _shade(cell, _HEADER_FILL)
-                run = _run(cell.paragraphs[0], text)
-                run.font.size = _TABLE_FONT
-                run.bold = True if depth == 0 else None
-                run.italic = True if depth > 0 else None
+        row = table.add_row()
+        _row_property(row, "w:cantSplit")
+        _row_property(row, "w:tblHeader")
+        for cell, text in zip(_cells(row, table), report.headers, strict=True):
+            _shade(cell, _HEADER_FILL)
+            run = _run(cell.paragraphs[0], text)
+            run.font.size = _TABLE_FONT
+            run.bold = True
         _append_rows(table, report.rows)
+
+    def appendix_section(self) -> None:
+        """The daily values of wide tables, after the last section on landscape pages: per table, its parts
+        each under a caption."""
+        if not self.appendix:
+            return
+        section = self.doc.add_section(WD_SECTION.NEW_PAGE)
+        section.orientation = WD_ORIENT.LANDSCAPE
+        width, height = section.page_width, section.page_height
+        if width is not None and height is not None and width < height:
+            section.page_width, section.page_height = height, width
+        _paragraph(self.doc, APPENDIX_TITLE, _style(self.doc, "Heading 1"))
+        for appendix_number, (number, shown) in enumerate(self.appendix, start=1):
+            assert shown.report is not None and shown.report.daily is not None
+            texts = appendix_captions(shown, number, appendix_number)
+            for text, part in zip(texts, shown.report.daily.parts, strict=True):
+                caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
+                caption.paragraph_format.keep_with_next = True
+                _run(caption, text)
+                self.report(part)
 
     def picture(self, png: bytes) -> bool:
         """``png`` at the text width, or shorter to fit the page's height, keeping its shape; False when unreadable."""
@@ -544,6 +579,7 @@ def _build(
             builder.body(revision.body)
             if flagged_numbers(revision.body):
                 _notice(doc, UNVERIFIED_NOTE)
+    builder.appendix_section()
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()

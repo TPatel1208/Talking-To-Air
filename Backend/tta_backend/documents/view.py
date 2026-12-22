@@ -4,12 +4,16 @@
 numbers them, with its blocks: headings, paragraphs and lists whose findings
 are their printed values (each naming the run and finding it came from),
 figures with their captions and panels but no pictures, report tables in full,
-gaps and notices. Wordings and captions are the Word export's (``resolve``).
+gaps and notices. Wordings and captions are the Word export's (``resolve``). A
+table with no rows, which the Word file leaves out, is a muted line here and is
+not numbered. A wide table's daily values are under ``appendix``, after the
+sections, in the parts the Word file prints.
 
 Each section also carries its comments and its pending suggestions, a
 suggestion's blocks shown as the section's would be, its figures and tables
-numbered from where the section's own start. The document carries its latest
-consistency review (``review_view``).
+numbered from where the section's own start; a wide table's daily values follow
+it in the suggestion's blocks. The document carries its latest consistency
+review (``review_view``).
 
 ``edit_view`` gives one section's stored text for the editor, with what each
 part a person cannot type shows: findings, section references, figures,
@@ -58,16 +62,23 @@ from tta_backend.documents.nodes import (
 from tta_backend.documents.print_figures import Extent, print_png
 from tta_backend.documents.report_tables import ReportTable
 from tta_backend.documents.resolve import (
+    APPENDIX_LETTER,
+    APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
     UNVERIFIED_NOTE,
     Panel,
     RenderReader,
     Resolved,
+    ResolvedTable,
+    appendix_captions,
     bodies,
     draw_panels,
+    empty_note,
     figure_caption,
     figure_sources,
+    has_daily,
+    is_empty,
     letter,
     plan_figure,
     resolve,
@@ -159,14 +170,23 @@ class _Blocks:
 
     def __init__(
         self, resolved: Resolved, numbers: Mapping[str, int], *, figures_before: int = 0, tables_before: int = 0,
+        appendix_before: int = 0, inline_appendix: bool = False,
     ) -> None:
         self.resolved = resolved
         self.numbers = numbers
-        # How many figures and tables the document has before the first of these.
+        # How many figures, numbered tables and appendix tables the document has before the first of these.
         self.figures_before = figures_before
         self.tables_before = tables_before
+        self.appendix_before = appendix_before
+        # Daily values right after their table, as a suggestion shows them, rather than in ``appendix``.
+        self.inline_appendix = inline_appendix
         self.figures = 0
+        # Tables numbered so far, and tables of the bodies met so far, numbered or not.
         self.tables = 0
+        self.table_refs = 0
+        # Each part of the daily values of the tables met so far, as table blocks.
+        self.appendix: list[Json] = []
+        self.appendix_tables = 0
 
     def inlines(self, nodes: Iterable[Text | FindingRef | SectionRef]) -> list[Json]:
         out: list[Json] = []
@@ -212,7 +232,7 @@ class _Blocks:
                 blocks.append(self.figure(block, in_section))
                 in_section += 1
             elif isinstance(block, TableRef):
-                blocks.append(self.table(block))
+                blocks.extend(self.table(block))
             elif isinstance(block, ExternalFigure):
                 blocks.append({"type": "notice", "text": EXTERNAL_FIGURE_PLACEHOLDER})
             elif isinstance(block, GapNode):
@@ -234,23 +254,48 @@ class _Blocks:
             "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
         }
 
-    def table(self, block: TableRef) -> Json:
-        shown = self.resolved.tables[self.tables]
+    def table(self, block: TableRef) -> list[Json]:
+        """The table's block, a muted note when it has no rows; with ``inline_appendix``, its daily values after it."""
+        shown = self.resolved.tables[self.table_refs]
+        self.table_refs += 1
+        if is_empty(shown):
+            return [{"type": "note", "text": empty_note(shown)}]
         self.tables += 1
         number = self.tables_before + self.tables
+        daily: list[Json] = []
+        appendix_number: int | None = None
+        if has_daily(shown):
+            self.appendix_tables += 1
+            appendix_number = self.appendix_before + self.appendix_tables
+            daily = _daily_blocks(shown, number, appendix_number)
         found: Json = {
             "type": "table",
             "number": number,
-            "caption": f"Table {number}{table_caption(shown, block.attrs.caption)}",
-            "problem": None, "notice": shown.notice, "headers": [], "units": None, "rows": [],
+            "label": f"Table {number}",
+            "caption": f"Table {number}{table_caption(shown, block.attrs.caption, appendix_number)}",
+            "problem": None, "notice": shown.notice, "headers": [], "rows": [],
         }
         if shown.report is None:
             found["problem"] = f"Table not available: table {shown.table_id} was not found."
-        elif not shown.report.rows:
-            found["problem"] = "The table has no rows."
         else:
             found.update(_report(shown.report))
-        return found
+        if self.inline_appendix:
+            return [found, *daily]
+        self.appendix.extend(daily)
+        return [found]
+
+
+def _daily_blocks(shown: ResolvedTable, number: int, appendix_number: int) -> list[Json]:
+    """The parts of a table's daily values as table blocks, captioned as the Word file captions them."""
+    assert shown.report is not None and shown.report.daily is not None
+    captions = appendix_captions(shown, number, appendix_number)
+    return [
+        {
+            "type": "table", "number": None, "label": f"Table {APPENDIX_LETTER}{appendix_number}", "caption": caption,
+            "problem": None, "notice": None, **_report(part),
+        }
+        for caption, part in zip(captions, shown.report.daily.parts, strict=True)
+    ]
 
 
 def _panel(panel: Panel, index: int, many: bool) -> Json:
@@ -266,7 +311,6 @@ def _panel(panel: Panel, index: int, many: bool) -> Json:
 def _report(report: ReportTable) -> Json:
     return {
         "headers": list(report.headers),
-        "units": list(report.units) if report.units is not None else None,
         "rows": [[{"text": c.text, "emphasis": c.emphasis, "numeric": c.numeric} for c in row] for row in report.rows],
     }
 
@@ -327,10 +371,13 @@ def review_view(job: ReviewJob) -> Json:
 
 async def _suggestion(
     suggestion: Revision, section: Section, numbers: Mapping[str, int], figures_before: int, tables_before: int,
-    *, user_id: str, reader: RenderReader,
+    appendix_before: int, *, user_id: str, reader: RenderReader,
 ) -> Json:
     resolved = await resolve([suggestion.body], user_id=user_id, reader=reader)
-    blocks = _Blocks(resolved, numbers, figures_before=figures_before, tables_before=tables_before)
+    blocks = _Blocks(
+        resolved, numbers, figures_before=figures_before, tables_before=tables_before,
+        appendix_before=appendix_before, inline_appendix=True,
+    )
     return {
         "id": suggestion.id,
         "comment_id": suggestion.comment_id,
@@ -360,11 +407,11 @@ async def document_view(
     for section in shown:
         revision = revisions.get(section.id)
         flagged = flagged_numbers(revision.body) if revision is not None else 0
-        figures_before, tables_before = blocks.figures, blocks.tables
+        figures_before, tables_before, appendix_before = blocks.figures, blocks.tables, blocks.appendix_tables
         section_blocks = blocks.body(revision.body) if revision is not None else []
         pending = [
             await _suggestion(
-                s, section, numbers, figures_before, tables_before, user_id=user_id, reader=reader,
+                s, section, numbers, figures_before, tables_before, appendix_before, user_id=user_id, reader=reader,
             )
             for s in suggestions if s.section_id == section.id
         ]
@@ -389,6 +436,7 @@ async def document_view(
         "title": document.title,
         "updated_at": document.updated_at.isoformat(),
         "sections": out,
+        "appendix": {"title": APPENDIX_TITLE, "tables": blocks.appendix} if blocks.appendix else None,
         "review": review_view(review) if review is not None else None,
     }
 
@@ -407,9 +455,13 @@ async def edit_view(
     place = next((i for i, s in enumerate(shown) if s.id == section.id), 0)
     earlier = [revisions[s.id].body for s in shown[:place] if s.id in revisions]
     resolved = await resolve([body], user_id=user_id, reader=reader)
+    # Earlier tables are read to know which are numbered: one with no rows is not.
+    before = await resolve(earlier, user_id=user_id, reader=reader) if any(table_refs(b) for b in earlier) else Resolved()
     blocks = _Blocks(
         resolved, numbers,
-        figures_before=sum(len(figure_refs(b)) for b in earlier), tables_before=sum(len(table_refs(b)) for b in earlier),
+        figures_before=sum(len(figure_refs(b)) for b in earlier),
+        tables_before=sum(not is_empty(t) for t in before.tables),
+        appendix_before=sum(has_daily(t) and not is_empty(t) for t in before.tables),
     )
     rendered = blocks.body(body)
     lines: list[str | None] = []
@@ -418,7 +470,7 @@ async def edit_view(
             lines.append(block["caption"])
         elif block["type"] == "gap":
             lines.append(f"Missing: {block['missing']} {block['reason']}")
-        elif block["type"] == "notice":
+        elif block["type"] in ("notice", "note"):
             lines.append(block["text"])
         else:
             lines.append(None)

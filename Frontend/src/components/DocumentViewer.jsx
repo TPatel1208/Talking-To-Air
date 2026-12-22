@@ -50,6 +50,9 @@ const noticeStyle = {
   padding: '8px 12px', margin: '10px 0', fontSize: '13px', color: '#404040',
 }
 
+// A line for the page's reader only, quieter than a notice.
+const noteStyle = { fontSize: '12.5px', color: '#7f7f7f', fontStyle: 'italic', margin: '8px 0' }
+
 const captionStyle = { fontSize: '12.5px', color: '#404040', margin: '6px 0 18px', lineHeight: 1.5 }
 
 // Typed numbers and findings, in the Word file's yellow and as a dotted underline.
@@ -155,9 +158,6 @@ function TableBlock({ table }) {
           <table style={{ borderCollapse: 'collapse', width: '100%' }}>
             <thead>
               <tr>{table.headers.map((h, i) => <th key={i} style={{ ...head, fontWeight: 700 }}>{h}</th>)}</tr>
-              {table.units && (
-                <tr>{table.units.map((u, i) => <th key={i} style={{ ...head, top: '22px', fontWeight: 400, fontStyle: 'italic' }}>{u}</th>)}</tr>
-              )}
             </thead>
             <tbody>
               {table.rows.map((row, r) => (
@@ -209,6 +209,8 @@ function Block({ block, documentId, sectionId, version, suggestion = null, scrol
       )
     case 'notice':
       return <div style={noticeStyle}>{block.text}</div>
+    case 'note':
+      return <div style={noteStyle}>{block.text}</div>
     default:
       return null
   }
@@ -552,6 +554,12 @@ function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
           loading={loading}
         />
       ))}
+      {view.appendix && (
+        <section>
+          <h2 style={{ fontSize: '18px', margin: '28px 0 10px' }}>{view.appendix.title}</h2>
+          {view.appendix.tables.map((table, i) => <TableBlock key={i} table={table} />)}
+        </section>
+      )}
     </article>
   )
 }
