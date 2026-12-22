@@ -65,13 +65,13 @@ from tta_backend.documents.resolve import (
     RenderReader,
     Resolved,
     bodies,
-    caption_tail,
     draw_panels,
+    figure_caption,
     figure_sources,
     letter,
-    panel_titles,
     plan_figure,
     resolve,
+    table_caption,
     unavailable,
     undrawn,
     with_period,
@@ -230,7 +230,7 @@ class _Blocks:
             "type": "figure",
             "number": number,
             "index": index,
-            "caption": f"Figure {number}{caption_tail(panel_titles(figure.panels), figure.lineage, block.attrs.caption)}",
+            "caption": f"Figure {number}{figure_caption(figure, block.attrs.caption)}",
             "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
         }
 
@@ -238,11 +238,10 @@ class _Blocks:
         shown = self.resolved.tables[self.tables]
         self.tables += 1
         number = self.tables_before + self.tables
-        titles = [shown.title] if shown.title else []
         found: Json = {
             "type": "table",
             "number": number,
-            "caption": f"Table {number}{caption_tail(titles, shown.lineage, block.attrs.caption)}",
+            "caption": f"Table {number}{table_caption(shown, block.attrs.caption)}",
             "problem": None, "notice": shown.notice, "headers": [], "units": None, "rows": [],
         }
         if shown.report is None:

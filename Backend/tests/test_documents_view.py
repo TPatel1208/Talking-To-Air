@@ -18,6 +18,7 @@ from tests.test_documents_render_print import (
     USER,
     Charts,
     Tables,
+    all_texts,
     captions,
     exceedance_frame,
     map_table,
@@ -212,12 +213,63 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
                                              "title": "Ozone 8-hour by AQI category, New Jersey", "problem": None}])
         self.assertEqual([p["label"] for p in panels["panels"]], ["(a)", "(b)"])
         self.assertNotIn("image", single["panels"][0])
-        self.assertTrue(panels["caption"].startswith("Figure 2. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16."))
+        # Lineage, the writer's sentence, then the source; no chart or table title, and dates in prose.
+        self.assertEqual(single["caption"], (
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Colours are AQI categories. "
+            "Source: EPA AQS (preliminary)."
+        ))
+        self.assertEqual(table["caption"], "Table 1. Ozone MDA8, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).")
+        self.assertEqual(panels["caption"], (
+            "Figure 2. Ozone MDA8 at 3 monitors, New Jersey, July 15–16, 2026. (a) July 15; (b) July 16. "
+            "Source: EPA AQS (preliminary)."
+        ))
         self.assertEqual(table["number"], 1)
         self.assertEqual(len(table["rows"]), 250)
         self.assertIsNone(table["problem"])
         self.assertTrue(any(cell["emphasis"] for row in table["rows"] for cell in row))
         self.assertEqual(table["headers"][0], "Date")
+
+    async def test_a_writer_sentence_repeating_a_title_or_the_lineage_is_left_out_in_word_and_view(self):
+        blocks = (
+            TableRef(attrs=TableAttrs(table="tbl_000000000003", caption="Days above the ozone NAAQS!")),
+            FigureRef(attrs=FigureAttrs(
+                charts=("tbl_000000000001",), caption="ozone MDA8 at 3 monitors, New Jersey, July 15-17, 2026",
+            )),
+        )
+        table, figure = (await self.view_of(*blocks))["sections"][0]["blocks"]
+        sections, revisions = self.revision(*blocks)
+        with mock.patch("tta_backend.documents.render_docx.print_png", self._png):
+            exported = captions(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        self.assertEqual([table["caption"], figure["caption"]], exported)
+        self.assertEqual(exported, [
+            "Table 1. Ozone MDA8, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).",
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).",
+        ])
+
+    async def test_findings_print_the_same_legible_text_in_word_and_view(self):
+        run_id = new_run_id()
+        await self.stores.results.put(USER, Result(
+            status="done", mode=Mode.exploratory(), trace_id=run_id,
+            findings=(
+                Finding(name="days", value="2024-06-03, 2024-06-04, 2024-06-20, 2024-06-21, 2024-06-26", unit="date",
+                        source_handle=self.summary.id),
+                Finding(name="exceedances", value=11, unit="count", source_handle=self.summary.id),
+                Finding(name="area", value=138940.5, unit="km2", source_handle=self.summary.id),
+            ),
+        ))
+        blocks = (Paragraph(content=(
+            Text(text="Exceedances on "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="days")),
+            Text(text=" numbered "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="exceedances")),
+            Text(text=" over "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="area")), Text(text="."),
+        )),)
+        [paragraph] = (await self.view_of(*blocks))["sections"][0]["blocks"]
+        sections, revisions = self.revision(*blocks)
+        exported = all_texts(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        printed = "".join(part["text"] for part in paragraph["content"])
+        self.assertEqual(printed, "Exceedances on June 3, 4, 20, 21 and 26, 2024 numbered 11 over 138,941 km².")
+        self.assertIn(printed, exported)
 
     async def test_a_missing_table_or_chart_is_a_visible_problem(self):
         shown = await self.view_of(

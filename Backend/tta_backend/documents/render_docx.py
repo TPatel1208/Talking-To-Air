@@ -9,8 +9,9 @@ with python-docx off the event loop.
 
 A figure of several charts is a panel figure: its panels sit two across in a
 borderless table, labelled (a), (b) and so on, under one caption; maps of one
-kind share an extent. Captions name the chart or table, then its lineage
-(``captions.lineage``), then the writer's sentence.
+kind share an extent. Captions are ``resolve.figure_caption`` and
+``resolve.table_caption``: the lineage's what, where and when, the writer's
+sentence, then the source.
 
 Section, figure, table and contents numbers are computed here and never
 stored. The contents and the lists of figures and tables are Word TOC fields,
@@ -74,12 +75,12 @@ from tta_backend.documents.resolve import (
     StoresReader,
     TableSource,
     bodies,
-    caption_tail,
+    figure_caption,
     finding_pollutant,
     letter,
-    panel_titles,
     pollutant_named,
     resolve,
+    table_caption,
     undrawn,
     with_period,
 )
@@ -320,7 +321,6 @@ class _Builder:
     def figure(self, block: FigureRef) -> None:
         figure = self.resolved.figures[self.figures]
         self.figures += 1
-        titles = panel_titles(figure.panels)
         if len(figure.panels) > 1:
             self.panels(figure)
         else:
@@ -333,7 +333,7 @@ class _Builder:
         caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
         _run(caption, "Figure ")
         add_field(caption, SEQ_INSTRUCTION, str(self.figures))
-        _run(caption, caption_tail(["; ".join(titles)] if titles else [], figure.lineage, block.attrs.caption))
+        _run(caption, figure_caption(figure, block.attrs.caption))
 
     def panels(self, figure: ResolvedFigure) -> None:
         """The panels two across in a borderless table, each labelled (a), (b), ... above its picture."""
@@ -378,8 +378,7 @@ class _Builder:
         caption.paragraph_format.keep_with_next = True
         _run(caption, "Table ")
         add_field(caption, TABLE_SEQ_INSTRUCTION, str(self.tables))
-        titles = [shown.title] if shown.title else []
-        _run(caption, caption_tail(titles, shown.lineage, block.attrs.caption))
+        _run(caption, table_caption(shown, block.attrs.caption))
         if shown.report is None:
             _notice(self.doc, f"Table not available: table {shown.table_id} was not found.")
             return

@@ -37,7 +37,8 @@ from tta_backend.harness.workflows.runner import (
 from tta_backend.harness.writing.draft import Draft
 from tta_backend.harness.writing.evidence import DOCUMENT_STEP, eligible_runs
 from tta_backend.harness.writing.outline import OUTLINE_FAILED, OUTLINE_INVALID, OUTLINE_STEP, outline_prompt
-from tta_backend.harness.writing.evidence import Evidence, outline_view, writer_view
+from tta_backend.harness.handles.model import Descriptor, HandleRecord, InlineScalar, new_handle_id
+from tta_backend.harness.writing.evidence import Evidence, outline_view, printed_findings, writer_view
 from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Proposed, SectionBusy
 from tta_backend.harness.writing.run import (
     BAD_REPLY,
@@ -545,6 +546,21 @@ class WriteTests(WritingCase):
         self.assertNotIn('"figures"', sent)
         self.assertNotIn('"tables"', sent)
 
+    async def test_the_writer_reads_what_each_finding_prints_even_when_its_handles_cannot_be_read(self):
+        run = await seed(self.context)
+        paused = await self.paused(("Ozone", [run], ""))
+        self.drafts["Ozone"] = [draft_call(run)]
+
+        async def down(user_id: str, handle_id: str) -> Any:
+            raise RuntimeError("the registry is down")
+
+        self.context.storage.handles.get = down  # type: ignore[method-assign]
+        with self.assertLogs("tta_backend.harness.writing.run", level="WARNING"):
+            result = await self.resume(paused.trace_id, WRITE_IT)
+        self.assertEqual((result.status, result.gaps), ("done", ()))
+        self.assertIn('"name": "max ozone"}, "value": 71, "unit": "ppb", "period": "June 2024", "region": "New Jersey", '
+                      '"prints": "71 ppb"', human(self.model.received[-1]))
+
     async def test_at_most_three_sections_are_written_at_once(self):
         run = await seed(self.context)
         paused = await self.paused(*((f"Part {n}", [run], "") for n in range(1, 6)))
@@ -674,6 +690,31 @@ class WriteTests(WritingCase):
         self.assertEqual(self.finished(), ["needs_input", "failed"])
 
 
+class PrintedFindingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_finding_prints_at_the_reporting_decimals_its_handles_name(self):
+        context = make_run_context()
+        user_id = context.identity.user_id
+        now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        source = HandleRecord(
+            id=new_handle_id("scalar"), kind="scalar", origin="derived", user_id=user_id, conversation_id="conv-1",
+            descriptor=Descriptor(summary="Ozone maximum", quantity="Ozone concentration", unit="ppm", product="EPA AQS"),
+            operation="operations.reduce", created_at=now, payload=InlineScalar(value=0.0709),
+        )
+        await context.storage.handles.mint(source)
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, findings=(
+            Finding(name="peak", value=0.0709, unit="ppm", source_handle=source.id),
+            Finding(name="gone", value=0.0709, unit="ppm", source_handle="h_missing"),
+            Finding(name="sites", value=12, unit="monitors", source_handle=source.id),
+        ))
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+
+        printed = await printed_findings(context, [evidence])
+
+        self.assertEqual(printed, {(RUN, 0): "0.070 ppm", (RUN, 1): "0.0709 ppm", (RUN, 2): "12 monitors"})
+        self.assertEqual([f["prints"] for f in writer_view(evidence, {}, printed)["findings"]],
+                         ["0.070 ppm", "0.0709 ppm", "12 monitors"])
+
+
 class PromptRuleTests(unittest.TestCase):
     """Rules the models follow that no check can enforce, or that a check refusal depends on."""
 
@@ -753,6 +794,45 @@ class PromptRuleTests(unittest.TestCase):
 
         self.assertEqual(view["charts"], 2)
         self.assertNotIn("figures", view)
+
+    def test_the_writer_is_told_a_finding_prints_as_its_prints_text(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("A finding part prints exactly as its prints text", system)
+        self.assertIn("never type its unit again after it", system)
+        self.assertIn("supply the noun, as in \"11 monitor-days exceeded\", not \"11 count of\"", system)
+        self.assertNotIn("prints as its value followed by its unit", system)
+
+    def test_the_writer_never_opens_a_sentence_with_a_finding(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("Never open a sentence with a finding part", system)
+        self.assertIn("Every number stays a finding part", system)
+
+    def test_the_writer_keeps_captions_to_what_the_figure_shows(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("caption never restates what was measured, where, when or the source; code adds those", system)
+        self.assertIn("in one sentence, or is left out", system)
+
+    def test_each_finding_the_writer_reads_says_what_it_prints(self):
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, findings=(
+            Finding(name="days", value="2024-06-03, 2024-06-04, 2024-06-26", unit="date", source_handle="h_1"),
+            Finding(name="exceedances", value=11, unit="count", source_handle="h_1"),
+            Finding(name="area", value=138940.5, unit="km2", source_handle="h_1"),
+            Finding(name="peak", value=0.0709, unit="ppm", source_handle="h_1"),
+        ))
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+
+        view = writer_view(evidence, {})
+        exact = writer_view(evidence, {}, {(RUN, 3): "0.070 ppm"})
+
+        self.assertEqual([f["prints"] for f in view["findings"]],
+                         ["June 3, 4 and 26, 2024", "11", "138,941 km²", "0.0709 ppm"])
+        self.assertEqual(view["findings"][1], {
+            "cite": {"run_id": RUN, "name": "exceedances"}, "value": 11, "unit": "count", "prints": "11",
+        })
+        self.assertEqual(exact["findings"][3]["prints"], "0.070 ppm")
+        prompt = writer_prompt("Report", (), "NO2", "", (evidence,), printed={(RUN, 3): "0.070 ppm"})
+        self.assertIn('"prints": "0.070 ppm"', prompt.human)
+        self.assertNotIn("prints", str(outline_view(evidence)))
 
     def test_a_refused_draft_is_told_to_rewrite_the_sentence(self):
         prompt = writer_prompt("Report", (), "NO2", "", (), failures=["references: no finding named 'x'."])

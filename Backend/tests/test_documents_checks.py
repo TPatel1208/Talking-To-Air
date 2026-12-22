@@ -257,6 +257,9 @@ class RepeatedUnitTests(ChecksBase):
                 Finding(name="monitor_days_exceeding", value=20, unit="monitor-days", source_handle="h_1"),
                 Finding(name="reading_mean", value=70.7, unit="ug/m3", source_handle="h_1"),
                 Finding(name="note", value="smoke", source_handle="h_1"),
+                Finding(name="exceedance_count", value=11, unit="count", source_handle="h_1"),
+                Finding(name="smoke_area", value=138940.5, unit="km2", source_handle="h_1"),
+                Finding(name="exceedance_dates", value="2024-06-03, 2024-06-04", unit="date", source_handle="h_1"),
             ),
         ))
 
@@ -269,7 +272,7 @@ class RepeatedUnitTests(ChecksBase):
             ("exceedance_days", " days during the period.", "days"),
             ("monitors_found", " PM2.5 monitors and more.", "monitors"),
             ("monitor_days_exceeding", " individual monitor-day readings.", "monitor-days"),
-            ("reading_mean", " µg/m³ on average.", "ug/m3"),
+            ("reading_mean", " µg/m³ on average.", "µg/m³"),
         ):
             with self.subTest(after=after):
                 self.assert_one(
@@ -284,6 +287,9 @@ class RepeatedUnitTests(ChecksBase):
             ("monitors_found", " across the state, more than the other monitors."),
             ("exceedance_days", ", above the standard."),
             ("note", " notes in the notes."),
+            # A count or date unit prints nothing, so the words after it may name what was counted.
+            ("exceedance_count", " counts of monitor-days exceeded."),
+            ("exceedance_dates", " dates, both above the standard."),
         ):
             with self.subTest(after=after):
                 self.assertEqual(await self.written(name, after), [])
@@ -303,6 +309,17 @@ class RepeatedUnitTests(ChecksBase):
                          ["It saw ", "monitors_found", ", more than before."])
         self.assertEqual(await self.repaired(" monitors"), ["It saw ", "monitors_found"])
 
+    async def test_a_count_units_noun_is_kept_and_a_printed_superscript_unit_is_taken_out(self):
+        revision = body(
+            para(text("It saw "), finding(self.counts, "exceedance_count"), text(" counts of exceedance.")),
+            para(text("Smoke covered "), finding(self.counts, "smoke_area"), text(" km2 of the state.")),
+        )
+        fixed = await drop_repeated_units(revision, user_id=USER, run_ids=[self.counts], reader=self.reader)
+        self.assertEqual([n.text if isinstance(n, Text) else n.attrs.name for n in fixed.content[0].content],
+                         ["It saw ", "exceedance_count", " counts of exceedance."])
+        self.assertEqual([n.text if isinstance(n, Text) else n.attrs.name for n in fixed.content[1].content],
+                         ["Smoke covered ", "smoke_area", " of the state."])
+
     async def test_a_unit_further_on_or_a_person_s_paragraph_is_left(self):
         self.assertEqual(await self.repaired(" PM2.5 monitors and more."),
                          ["It saw ", "monitors_found", " PM2.5 monitors and more."])
@@ -313,6 +330,7 @@ class RepeatedUnitTests(ChecksBase):
     def test_units_compare_loosely(self):
         self.assertTrue(repeats_unit("monitors", "monitor readings"))
         self.assertTrue(repeats_unit("ug/m3", "(μg/m³)"))
+        self.assertTrue(repeats_unit("km²", "km2 of smoke"))
         self.assertFalse(repeats_unit("ppm", "parts per million"))
 
 

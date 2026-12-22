@@ -17,7 +17,7 @@ from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.trace import FailureCategory, StepFailure
 from tta_backend.harness.workflows.agent import Prompt, ask_structured, value_json
 from tta_backend.harness.writing.draft import Draft
-from tta_backend.harness.writing.evidence import Evidence, writer_view
+from tta_backend.harness.writing.evidence import Evidence, Printed, writer_view
 from tta_backend.harness.writing.port import DeskArtifact
 from tta_backend.harness.writing.recording import cut_text, usage_view
 from tta_backend.infrastructure.llm_usage import llm_step
@@ -38,8 +38,11 @@ SYSTEM = (
     "- A number with no finding listed under cite, such as one only in a disclosure, is left out: write the "
     "sentence so it reads whole without it, and never make up a finding name.\n"
     "- End every paragraph with a full stop; after a finding part that ends a sentence, add a text part \".\".\n"
-    "- A finding part prints as its value followed by its unit, as in \"10 monitors\" or \"2 days\". Never type "
-    "the unit again after it; write the sentence so it reads with the unit.\n"
+    "- A finding part prints exactly as its prints text, as in \"10 monitors\", \"June 3 and 4, 2024\" or \"11\". "
+    "Write the sentence around that text: never type its unit again after it, and when it prints a bare number, "
+    "supply the noun, as in \"11 monitor-days exceeded\", not \"11 count of\".\n"
+    "- Never open a sentence with a finding part: write \"Monitors recorded exceedances on 0 days\", not \"0 days "
+    "of exceedance were recorded\". Every number stays a finding part.\n"
     "- Keep each statement to the result it comes from, and keep the results' disclosures true: never contradict "
     "one, and never call an exceedance a violation.\n"
     "- Say only what the results say; do not add reasons, benefits or judgements of your own.\n"
@@ -47,6 +50,8 @@ SYSTEM = (
     "same kind, such as maps for different days, may go in one figure block as panels, at most 12.\n"
     "- Show tables only with table blocks naming an id listed under a run's tables. Never put a table id in a "
     "figure block or a figure id in a table block.\n"
+    "- A figure's or table's caption never restates what was measured, where, when or the source; code adds "
+    "those. It says only what the figure or table shows, in one sentence, or is left out.\n"
     "- When the section needs evidence the results do not hold, write a gap block saying what is missing and why; "
     "never fill it with general prose.\n"
     "- Do not repeat the section's title; use heading blocks only for subheadings.\n"
@@ -127,7 +132,9 @@ def writer_prompt(
     failures: Sequence[str] = (),
     artifacts: Mapping[str, DeskArtifact] | None = None,
     revising: Revising | None = None,
+    printed: Printed | None = None,
 ) -> Prompt:
+    """The writer's prompt; ``printed`` holds findings' printed texts (``evidence.printed_findings``)."""
     described = artifacts or {}
     lines = [
         f"Document: {document_title}",
@@ -137,7 +144,7 @@ def writer_prompt(
         "",
         "Results:",
     ]
-    lines.extend(value_json(writer_view(run, described)) for run in runs)
+    lines.extend(value_json(writer_view(run, described, printed)) for run in runs)
     if revising is not None:
         lines.extend(_revising_lines(revising))
     if failures:

@@ -34,6 +34,7 @@ from tta_backend.harness.writing.run import (
     _ended,
     _finish,
     _guarded,
+    _printed,
     _record_flags,
     _record_refusal,
     _release,
@@ -150,11 +151,12 @@ async def rewrite_section(
                 unavailable=ask.unavailable, persons_blocks=brief.persons_blocks,
             )
             artifacts = await _describe(desk, chosen, f"section {brief.key}", run_id)
+            printed = await _printed(context, chosen, f"section {brief.key}", run_id)
             failures: tuple[str, ...] = ()
             for attempt in (1, 2):
                 prompt = writer_prompt(
                     brief.document_title, brief.other_titles, brief.title, brief.guidance, chosen, failures,
-                    artifacts, revising,
+                    artifacts, revising, printed,
                 )
                 draft = await draft_section(
                     env, prompt, key=brief.key, attempt=attempt, run_ids=[run.run_id for run in chosen],

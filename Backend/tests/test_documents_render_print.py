@@ -174,9 +174,10 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_map_table_is_drawn_as_a_figure_with_a_lineage_caption(self):
         data = await self.render(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",), caption="Colours are AQI categories.")))
         self.assertEqual(len(open_docx(io.BytesIO(data)).inline_shapes), 1)
+        # No chart title: lineage, the writer's sentence, then the source.
         self.assertEqual(captions(data), [
-            "Figure 1. Ozone 8-hour by AQI category, New Jersey. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. "
-            "Source: EPA AQS (preliminary). Colours are AQI categories.",
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Colours are AQI categories. "
+            "Source: EPA AQS (preliminary).",
         ])
 
     async def test_a_map_table_figure_is_drawn_at_print_size(self):
@@ -209,8 +210,12 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({d["extent"] for d in drawn}), 1)
         self.assertIsNotNone(drawn[0]["extent"])
         self.assertLess(drawn[0]["width_in"], 3.25)
-        self.assertEqual(captions(data)[0].split(". ")[1], "(a) Ozone 8-hour by AQI category, New Jersey; (b) Ozone 8-hour by AQI category, New Jersey; (c) Ozone 8-hour by AQI category, New Jersey")
-        self.assertIn("at 5 monitors", captions(data)[0])
+        # Panels on the same days are keyed by their titles, after the lineage.
+        self.assertEqual(captions(data)[0].split(". ")[1:3], [
+            "Ozone MDA8 at 5 monitors, New Jersey, July 15–17, 2026",
+            "(a) Ozone 8-hour by AQI category, New Jersey; (b) Ozone 8-hour by AQI category, New Jersey; "
+            "(c) Ozone 8-hour by AQI category, New Jersey",
+        ])
 
     async def test_panels_of_one_title_are_labelled_by_their_days(self):
         for index, day in enumerate(("2026-07-15", "2026-07-16", "2026-07-17"), start=4):
@@ -222,8 +227,8 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
             )))
 
         self.assertEqual(captions(data), [
-            "Figure 1. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16; (c) July 17. "
-            "Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary). One panel per day.",
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. (a) July 15; (b) July 16; (c) July 17. "
+            "One panel per day. Source: EPA AQS (preliminary).",
         ])
 
     async def test_panels_titled_with_their_own_day_share_the_title_without_it(self):
@@ -235,8 +240,9 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("tta_backend.documents.render_docx.print_png", fake_print):
             data = await self.render(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005"))))
 
-        self.assertTrue(captions(data)[0].startswith(
-            "Figure 1. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16. ",
+        self.assertEqual(captions(data)[0], (
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–16, 2026. (a) July 15; (b) July 16. "
+            "Source: EPA AQS (preliminary)."
         ))
 
     async def test_a_report_table_prints_every_row_of_its_source_handle(self):
@@ -257,7 +263,7 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(value.paragraphs[0].runs[0].bold)
         self.assertIsNotNone(value._tc.tcPr.find(qn("w:shd")))
         self.assertEqual(captions(data), [
-            "Table 1. Days above the ozone NAAQS. Ozone MDA8, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).",
+            "Table 1. Ozone MDA8, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).",
         ])
         self.assertNotIn(STORED_COPY_NOTICE.split(",")[0], " ".join(all_texts(data)))
 

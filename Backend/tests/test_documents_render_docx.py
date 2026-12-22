@@ -217,7 +217,8 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_findings_print_at_the_pollutants_reporting_precision(self):
         texts = paragraph_texts(await self.render())
-        self.assertIn("Ozone reached 0.070 ppm and PM2.5 averaged 35.4 ug/m3; see Section 2.", texts)
+        # The pollutant's decimals hold, and its unit prints with a superscript.
+        self.assertIn("Ozone reached 0.070 ppm and PM2.5 averaged 35.4 µg/m³; see Section 2.", texts)
         self.assertIn("Counted 12.35 days at 7 monitors; worst at Camden Spruce St.", texts)
 
     async def test_marks_become_bold_and_italic_runs(self):
@@ -267,7 +268,8 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(doc.inline_shapes), 3)
         captions = [p for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
         self.assertEqual([p.text for p in captions], [
-            "Figure 1. Hourly ozone at Newark. Values are hourly averages.",
+            # A chart's own title is not printed; a panel figure keys its panels.
+            "Figure 1. Values are hourly averages.",
             "Figure 2. (a) Hourly ozone at Newark; (b) Daily PM2.5 at Camden.",
             "Figure 3. (a) Monitors near Newark.",
             "Table 1.",
@@ -322,10 +324,14 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         body = SectionBody(content=(
             # Nodes refuse lone surrogates; a stored chart payload can still carry one.
             para(text("a\x0bb\x0cc\x01d\ufffeef\tg\r\nh")),
-            FigureRef(attrs=FigureAttrs(charts=("chart-odd",), caption="Hourly\x0b values\x02.")),
+            # A panel figure keys its panels by their titles.
+            FigureRef(attrs=FigureAttrs(charts=("chart-odd", "chart-plain"), caption="Hourly\x0b values\x02.")),
             GapNode(attrs=GapAttrs(missing="Smoke\x00 imagery", reason="None \uffff found")),
         ))
-        reader = StoresReader(self.stores, FakeCharts({"chart-odd": {**TIMESERIES, "title": "Ozone\x1b at\ud800 Newark"}}))
+        reader = StoresReader(self.stores, FakeCharts({
+            "chart-odd": {**TIMESERIES, "title": "Ozone\x1b at\ud800 Newark"},
+            "chart-plain": {**TIMESERIES, "title": "Daily"},
+        }))
         document = Document(id=self.document.id, user_id=USER, title="Report\x0b2026\x07",
                             created_at=NOW, updated_at=NOW)
 
@@ -335,7 +341,7 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(texts[0], "Report\n2026")
         self.assertIn("1 Introduction", texts)
         self.assertIn("a\nb\ncdef\tg\nh", texts)
-        self.assertIn("Figure 1. Ozone at Newark. Hourly\n values.", texts)
+        self.assertIn("Figure 1. (a) Ozone at Newark; (b) Daily. Hourly\n values.", texts)
         self.assertIn("Missing: Smoke imagery. None  found.", texts)
 
     async def test_a_tall_picture_is_scaled_to_fit_the_page_keeping_its_shape(self):

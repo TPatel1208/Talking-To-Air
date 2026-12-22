@@ -191,5 +191,8 @@ class PrintFixtureTests(PackRun):
         self.assertIn("(a) ", captions[0])
         self.assertIn("New Jersey", captions[0])
         self.assertIn("Source: EPA AQS", captions[0])
-        self.assertTrue(captions[0].endswith("One panel per day."), captions[0])
-        self.assertTrue(captions[3].endswith("Every day above the level."), captions[3])
+        # The writer's sentence comes before the source; no caption carries an ISO date.
+        self.assertIn("(a) June 1; (b) June 2. One panel per day. Source: EPA AQS", captions[0])
+        self.assertIn(". Every day above the level. Source: EPA AQS", captions[3])
+        for caption in captions:
+            self.assertNotRegex(caption, r"\d{4}-\d{2}-\d{2}")

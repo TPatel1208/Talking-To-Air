@@ -4,14 +4,17 @@ from __future__ import annotations
 import unittest
 
 from tta_backend.documents.captions import (
+    LineageText,
     date_span,
     lineage,
+    lineage_text,
     panel_dates,
     product_name,
     quantity_text,
     recorded_sources,
     source_handles,
 )
+from tta_backend.documents.resolve import Panel, ResolvedFigure, ResolvedTable, caption_tail, figure_caption, table_caption
 
 MAP_METADATA = {"has_coordinates": True, "colouring": {"method": "aqi_category", "pollutant": "pm25"}}
 
@@ -127,6 +130,77 @@ class QuantityTextTests(unittest.TestCase):
     def test_a_snake_case_quantity_starts_its_sentence_in_capitals(self):
         chart = {"type": "heatmap", "provenance": {"sources": [source(quantity="smoke_extent")]}}
         self.assertTrue(lineage([chart]).startswith("Smoke extent, July 15–17, 2026."))
+
+
+class CaptionTests(unittest.TestCase):
+    """A caption: lineage's what, where and when, a panel key, the writer's sentence, then the source."""
+
+    LINEAGE = LineageText(what="Ozone concentration, New Jersey, June 1–30, 2024.", source="Source: EPA AQS.")
+
+    def test_lineage_splits_into_what_and_source(self):
+        text = lineage_text([monitor_map(10)], area="New Jersey")
+        self.assertEqual(text, LineageText(
+            what="PM2.5 daily mean at 10 monitors, New Jersey, July 15–17, 2026.", source="Source: EPA AQS.",
+        ))
+        self.assertEqual(str(text), lineage([monitor_map(10)], area="New Jersey"))
+
+    def test_lineage_dates_are_prose(self):
+        text = lineage_text([monitor_map(2, start="2024-06-01", end="2024-06-30")])
+        self.assertIn("June 1–30, 2024", text.what)
+        self.assertNotIn("2024-06", text.what)
+
+    def test_the_writer_sentence_sits_between_the_lineage_and_the_source(self):
+        self.assertEqual(
+            caption_tail(self.LINEAGE, "each line is one monitor"),
+            ". Ozone concentration, New Jersey, June 1–30, 2024. each line is one monitor. Source: EPA AQS.",
+        )
+
+    def test_an_empty_or_missing_sentence_adds_nothing(self):
+        for sentence in (None, "", "  "):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(
+                    caption_tail(self.LINEAGE, sentence), ". Ozone concentration, New Jersey, June 1–30, 2024. Source: EPA AQS.",
+                )
+        self.assertEqual(caption_tail(LineageText(), None), ".")
+
+    def test_a_sentence_repeating_the_lineage_or_a_title_is_left_out(self):
+        titles = ["Each line of EPA AQS daily Ozone at 10 monitors, 2024-06-01 to 2024-06-30: minimum, mean and maximum"]
+        for sentence in (
+            "ozone concentration new jersey june 1 30 2024",
+            "Ozone concentration, New Jersey, June 1-30, 2024",
+            "EACH LINE OF EPA AQS DAILY OZONE AT 10 MONITORS, 2024-06-01 TO 2024-06-30: MINIMUM, MEAN AND MAXIMUM.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(
+                    caption_tail(self.LINEAGE, sentence, titles=titles),
+                    ". Ozone concentration, New Jersey, June 1–30, 2024. Source: EPA AQS.",
+                )
+
+    def test_a_table_caption_drops_its_title(self):
+        title = "Each line of EPA AQS daily Ozone at 10 monitors, 2024-06-01 to 2024-06-30: minimum, mean and maximum."
+        table = ResolvedTable("tbl_000000000001", title, None, self.LINEAGE)
+        self.assertEqual(
+            table_caption(table, "Each line of EPA AQS daily ozone readings: minimum, mean and maximum."),
+            ". Ozone concentration, New Jersey, June 1–30, 2024. Each line of EPA AQS daily ozone readings: minimum, "
+            "mean and maximum. Source: EPA AQS.",
+        )
+        self.assertEqual(table_caption(table, title), ". Ozone concentration, New Jersey, June 1–30, 2024. Source: EPA AQS.")
+
+    def test_a_figure_caption_drops_its_title_and_keys_panels_by_their_days(self):
+        def dated(day: str) -> dict:
+            return {**monitor_map(3, start=day, end=day), "title": f"PM2.5 by AQI category, {day}"}
+
+        one = ResolvedFigure((Panel("tbl_000000000001", dated("2026-07-15"), "monitor_map", None),), self.LINEAGE)
+        self.assertEqual(figure_caption(one, None), ". Ozone concentration, New Jersey, June 1–30, 2024. Source: EPA AQS.")
+        panels = ResolvedFigure(tuple(
+            Panel(f"tbl_00000000000{i}", dated(day), "monitor_map", None)
+            for i, day in enumerate(("2026-07-15", "2026-07-16"), start=1)
+        ), self.LINEAGE)
+        self.assertEqual(
+            figure_caption(panels, "Colours are AQI categories."),
+            ". Ozone concentration, New Jersey, June 1–30, 2024. (a) July 15; (b) July 16. Colours are AQI categories. "
+            "Source: EPA AQS.",
+        )
 
 
 class SourcesTests(unittest.TestCase):

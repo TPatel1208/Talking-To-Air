@@ -11,8 +11,10 @@ from __future__ import annotations
 import datetime
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
+from tta_backend.datasets.printing import prose_date
 from tta_backend.datasets.registry import load_registry
 from tta_backend.documents.artifacts import is_map_table
 
@@ -67,9 +69,9 @@ def date_span(periods: Iterable[Mapping[str, Any]]) -> str | None:
     if last < first:
         first, last = last, first
     if first == last:
-        return f"{first:%B} {first.day}, {first.year}"
+        return prose_date(first)
     if first.year != last.year:
-        return f"{first:%B} {first.day}, {first.year} – {last:%B} {last.day}, {last.year}"
+        return f"{prose_date(first)} – {prose_date(last)}"
     if first.month != last.month:
         return f"{first:%B} {first.day} – {last:%B} {last.day}, {last.year}"
     return f"{first:%B} {first.day}–{last.day}, {last.year}"
@@ -134,6 +136,18 @@ def _features(payloads: Sequence[Mapping[str, Any]]) -> int | None:
     return sum(c for c in counts if isinstance(c, int)) if all(isinstance(c, int) for c in counts) else None
 
 
+@dataclass(frozen=True)
+class LineageText:
+    """A caption's lineage: what was measured, where and when, as one sentence, and its source sentence;
+    each empty when nothing for it was recorded."""
+
+    what: str = ""
+    source: str = ""
+
+    def __str__(self) -> str:
+        return " ".join(part for part in (self.what, self.source) if part)
+
+
 def lineage(
     payloads: Sequence[Mapping[str, Any]], *, area: str | None = None, preliminary: bool = False,
 ) -> str:
@@ -142,6 +156,13 @@ def lineage(
     ``area`` is the name the source handles give their area; ``preliminary``
     says a run behind the payloads disclosed preliminary data.
     """
+    return str(lineage_text(payloads, area=area, preliminary=preliminary))
+
+
+def lineage_text(
+    payloads: Sequence[Mapping[str, Any]], *, area: str | None = None, preliminary: bool = False,
+) -> LineageText:
+    """``lineage``'s two sentences apart, so a caption can put the writer's sentence between them."""
     sources = [s for payload in payloads for s in recorded_sources(payload)]
     quantities = list(dict.fromkeys(
         quantity_text(str(s["quantity"])) for s in sources if isinstance(s.get("quantity"), str) and s["quantity"]
@@ -157,15 +178,22 @@ def lineage(
     elif features is not None:
         what = f"{what}, {features} polygon{'s' if features != 1 else ''}".strip(", ")
     parts = [p for p in (what, area, date_span(periods)) if p]
-    sentences: list[str] = []
-    if parts:
-        first = ", ".join(parts)
-        sentences.append(first[0].upper() + first[1:] + ".")
+    first = ", ".join(parts)
+    source = ""
     if products:
         marked = preliminary or any(p in PRELIMINARY_PRODUCTS for p in products)
         credit = "; ".join(product_name(p) for p in products)
-        sentences.append(f"Source: {credit}{' (preliminary)' if marked else ''}.")
-    return " ".join(sentences)
+        source = f"Source: {credit}{' (preliminary)' if marked else ''}."
+    return LineageText(what=first[0].upper() + first[1:] + "." if first else "", source=source)
 
 
-__all__ = ["date_span", "lineage", "product_name", "quantity_text", "recorded_sources", "source_handles"]
+__all__ = [
+    "LineageText",
+    "date_span",
+    "lineage",
+    "lineage_text",
+    "product_name",
+    "quantity_text",
+    "recorded_sources",
+    "source_handles",
+]
