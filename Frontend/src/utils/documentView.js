@@ -8,6 +8,10 @@ export function documentViewUrl(apiBase, documentId) {
   return `${apiBase}/documents/${encodeURIComponent(documentId)}/view`
 }
 
+export function documentMethodsUrl(apiBase, documentId) {
+  return `${apiBase}/documents/${encodeURIComponent(documentId)}/methods`
+}
+
 // `version` is the section's version the page shows, so a figure is never drawn from a later text.
 // `suggestion` asks for a figure of that pending suggestion instead of the section's text.
 export function documentFigureUrl(apiBase, documentId, sectionId, index, version = null, suggestion = null) {
@@ -67,11 +71,11 @@ function normalizeBlock(block) {
     case 'figure':
       return {
         type: 'figure', number: Number(block.number) || 0, index: Number.isInteger(block.index) ? block.index : -1,
-        caption: text(block.caption), panels: list(block.panels).map(normalizePanel),
+        caption: text(block.caption), entry: text(block.entry), panels: list(block.panels).map(normalizePanel),
       }
     case 'table':
       return {
-        type: 'table', number: Number(block.number) || 0, caption: text(block.caption),
+        type: 'table', number: Number(block.number) || 0, caption: text(block.caption), entry: text(block.entry),
         problem: typeof block.problem === 'string' ? block.problem : null,
         notice: typeof block.notice === 'string' ? block.notice : null,
         headers: list(block.headers).map(String),
@@ -277,6 +281,92 @@ export function normalizeDocumentView(raw) {
       .filter(c => c.kind !== 'add' || c.section),
     appendix: normalizeAppendix(raw?.appendix),
     review: normalizeReview(raw?.review),
+  }
+}
+
+// The /methods response: the references and the methods appendix the Word file ends with, each null when it has none.
+export function normalizeMethods(raw) {
+  const items = list(raw?.references?.items)
+    .filter(r => r && typeof r.text === 'string')
+    .map(r => ({ number: Number(r.number) || 0, text: r.text }))
+  const blocks = list(raw?.methods?.blocks).map(normalizeBlock).filter(Boolean)
+  return {
+    references: items.length ? { title: text(raw.references.title), items, notice: orNull(raw.references.notice) } : null,
+    appendix: blocks.length ? { title: text(raw.methods.title), blocks } : null,
+  }
+}
+
+export async function fetchDocumentMethods({ apiBase, documentId, fetcher }) {
+  return normalizeMethods(await fetchJson(fetcher, documentMethodsUrl(apiBase, documentId), 'Loading the references and methods'))
+}
+
+export function documentContentsUrl(apiBase, documentId) {
+  return `${apiBase}/documents/${encodeURIComponent(documentId)}/contents`
+}
+
+const pageEntries = entries => list(entries).map(e => ({
+  text: text(e?.text), page: Number.isInteger(e?.page) && e.page > 0 ? e.page : null,
+}))
+
+// The Word file's contents and lists with the page each entry is on there, null for one with no known page.
+export function normalizePages(raw) {
+  return { contents: pageEntries(raw?.contents), figures: pageEntries(raw?.figures), tables: pageEntries(raw?.tables) }
+}
+
+export async function fetchDocumentPages({ apiBase, documentId, fetcher }) {
+  return normalizePages(await fetchJson(fetcher, documentContentsUrl(apiBase, documentId), 'Loading the page numbers'))
+}
+
+// Which text the page shows: the references, methods and page numbers are read again when it changes.
+export function documentTextKey(view) {
+  return view ? JSON.stringify([view.id, view.title, ...view.sections.map(s => [s.id, s.version, s.number, s.title])]) : ''
+}
+
+// The element ids the contents lead to.
+export const sectionAnchor = sectionId => `document-section-${sectionId}`
+export const blockAnchor = (part, index) => `${part}-block-${index}`
+export const REFERENCES_ANCHOR = 'document-references'
+export const APPENDIX_ANCHOR = 'document-appendix'
+export const METHODS_ANCHOR = 'document-methods'
+
+// The heading levels the Word file's contents hold.
+const CONTENTS_LEVELS = 3
+
+// The Word file's contents and lists of figures and tables, each entry with the element it leads to. Sections the
+// Word file leaves out are not listed. `methods` and `pages` are null until they have loaded; an entry has its page
+// only where the Word file has the same entry in the same place.
+export function documentContents(view, methods = null, pages = null) {
+  const contents = []
+  const figures = []
+  const tables = []
+  const blocks = (part, items) => items.forEach((block, index) => {
+    const anchor = blockAnchor(part, index)
+    if (block.type === 'heading' && block.level <= CONTENTS_LEVELS) {
+      contents.push({ level: block.level, text: block.content.map(node => node.text).join(''), anchor })
+    }
+    if (block.type === 'figure' && block.entry) figures.push({ level: 1, text: block.entry, anchor })
+    if (block.type === 'table' && block.entry) tables.push({ level: 1, text: block.entry, anchor })
+  })
+  for (const section of view.sections) {
+    if (!section.number) continue
+    const anchor = sectionAnchor(section.id)
+    contents.push({ level: 1, text: `${section.number} ${section.title}`, anchor })
+    blocks(anchor, section.blocks)
+  }
+  if (methods?.references) contents.push({ level: 1, text: methods.references.title, anchor: REFERENCES_ANCHOR })
+  if (view.appendix) {
+    contents.push({ level: 1, text: view.appendix.title, anchor: APPENDIX_ANCHOR })
+    blocks(APPENDIX_ANCHOR, view.appendix.tables)
+  }
+  if (methods?.appendix) {
+    contents.push({ level: 1, text: methods.appendix.title, anchor: METHODS_ANCHOR })
+    blocks(METHODS_ANCHOR, methods.appendix.blocks)
+  }
+  const paged = (entries, known) => entries.map((entry, i) => ({
+    ...entry, page: known?.[i]?.text === entry.text ? known[i].page : null,
+  }))
+  return {
+    contents: paged(contents, pages?.contents), figures: paged(figures, pages?.figures), tables: paged(tables, pages?.tables),
   }
 }
 

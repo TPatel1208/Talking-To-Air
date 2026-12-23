@@ -28,6 +28,7 @@ from docx.oxml.ns import qn
 
 from tests.test_harness_sources_monitors import daily_row, monitor_row
 from tests.test_harness_workflow_packs_run import JUNE, NO2, SMOKE_DATE, PackRun
+from tta_backend.documents.methods import StoresMethods
 from tta_backend.documents.store import InMemoryDocumentStore
 from tta_backend.documents.nodes import (
     FigureAttrs,
@@ -44,6 +45,7 @@ from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.service import DocumentService
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.results import Result
+from tta_backend.harness.testing import FakeEarthdata
 from tta_backend.services.artifact_store import is_table_id
 
 WRITE_ENV = "TTA_WRITE_FIXTURE_DOCX"
@@ -113,6 +115,28 @@ class FixtureReader(StoresReader):
         except HandleError:
             return None
         return data if isinstance(data, pd.DataFrame) else None
+
+
+# NASA's catalogue record of TEMPO_NO2's collection, as cite_dataset returns it.
+TEMPO_CITATION = {
+    "handle": "dataset_tempo", "concept_id": "C3685896708-LARC_CLOUD",
+    "doi": "10.5067/IS-40e/TEMPO/NO2_L3.004", "doi_authority": "https://doi.org/",
+    "collection_citations": [{
+        "Version": "V04", "Title": "TEMPO gridded NO2 tropospheric and stratospheric columns V04 (PROVISIONAL)",
+        "Creator": "Caroline R Nowlan, Gonzalo González Abad, Huiqun Wang, John C Houck, & Xiong Liu",
+        "ReleaseDate": "2025-09-17T00:00:00.000Z",
+    }],
+    "reference_citation_count": 0,
+}
+
+
+def catalogue() -> FakeEarthdata:
+    return FakeEarthdata({
+        "get_provenance": lambda args: {
+            "handle": args["handle"], "ancestors": [{"handle": "dataset_tempo", "depth": 1}], "events": [],
+        },
+        "cite_dataset": lambda args: TEMPO_CITATION,
+    })
 
 
 # Ten more New Jersey ozone monitors with readings from June 3 to June 30, 2024, so the month's table is wide;
@@ -250,7 +274,10 @@ class PrintFixtureTests(PackRun):
 
         sections = await store.sections(user, document.id)
         revisions = await store.current_revisions(user, document.id)
-        data = await render_docx(document, sections, revisions, user_id=user, reader=FixtureReader(self, artifacts))
+        data = await render_docx(
+            document, sections, revisions, user_id=user, reader=FixtureReader(self, artifacts),
+            methods=StoresMethods(self.f.stores, catalogue()),
+        )
         if os.environ.get(WRITE_ENV) == "1":
             OUTPUT.parent.mkdir(exist_ok=True)
             OUTPUT.write_bytes(data)
@@ -285,7 +312,7 @@ class PrintFixtureTests(PackRun):
         self.assertEqual([c.text for c in daily.rows[0].cells][:2], ["Date", "Monmouth\n34-039-0014"])
         self.assertEqual((len(daily.rows), len(daily.columns)), (31, 11))
         self.assertEqual(daily.rows[1].cells[0].text, "Jun 1, 2024")
-        self.assertEqual([s.orientation for s in doc.sections], [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE])
+        self.assertEqual([s.orientation for s in doc.sections], [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE, WD_ORIENT.PORTRAIT])
         self.assertFalse([t for t in texts if "no rows" in t or "on June 2." in t and t.startswith("Table")], texts)
         captions = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
         self.assertEqual(
@@ -305,13 +332,25 @@ class PrintFixtureTests(PackRun):
         # The front matter is filled when the file opens; the lists end with the appendix's table.
         paragraphs = [p.text for p in doc.paragraphs]
         front = paragraphs[1:paragraphs.index("1 Ozone at the monitors", 3)]
-        self.assertEqual(front[:5], [
-            "Contents", "1 Ozone at the monitors", "2 Smoke and satellite context", "Appendix A. Daily values",
-            "List of figures",
+        lists = front.index("List of figures")
+        self.assertEqual(front[:7], [
+            "Contents", "1 Ozone at the monitors", "2 Smoke and satellite context", "References",
+            "Appendix A. Daily values", "Appendix B. Methods", "Data sources",
         ])
-        self.assertEqual([t.split(".")[0] for t in front[5:]], [
+        # The contents list every heading, in the file's order, as Word will when it updates them.
+        headings = [p.text for p in doc.paragraphs if p.style is not None and p.style.name in ("Heading 1", "Heading 2")]
+        self.assertEqual(front[1:lists], [h for h in headings if h not in ("Contents", "List of figures", "List of tables")])
+        self.assertEqual([t.split(".")[0] for t in front[lists + 1:]], [
             "Figure 1", "Figure 2", "Figure 3", "Figure 4", "List of tables", "Table 1", "Table 2", "Table 3",
             "Table A1", "",
         ])
         self.assertEqual(front[-2], "Table A1. Daily values for Table 3, in ppm.")
         self.assertFalse([t for t in texts if "Update this field" in t])
+        # Each source is cited once, however many analyses read it.
+        self.assertEqual([t.split("\t")[0] for t in paragraphs if t.startswith("[")], ["[1]", "[2]", "[3]"])
+        self.assertIn("EPA AQS [1].", paragraphs)
+        used = [t.split(". ")[0] for t in paragraphs if t.startswith("Used for ")]
+        self.assertEqual(used, [
+            "Used for the text of Section 1, Table 2", "Used for the text of Section 1, Table 3", "Used for Figure 1",
+            "Used for Figure 1", "Used for Figure 2", "Used for Table 1", "Used for Figure 3", "Used for Figure 4",
+        ])

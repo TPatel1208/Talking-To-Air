@@ -261,6 +261,8 @@ class ResolvedTable:
     report: ReportTable | None
     lineage: LineageText = LineageText()
     notice: str | None = None
+    # The table as stored; None when it was not found.
+    payload: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -420,8 +422,10 @@ class Lineage:
 
 async def resolve(
     bodies: Sequence[SectionBody], *, user_id: str, reader: RenderReader, draw: Draw | None = None,
+    drawn: MutableMapping[tuple[str, float, Frame], bytes | None] | None = None,
 ) -> Resolved:
-    """Everything the bodies refer to: findings' printed values, figures (drawn when ``draw`` is given) and tables."""
+    """Everything the bodies refer to: findings' printed values, figures (drawn when ``draw`` is given, reusing any
+    ``drawn`` already holds) and tables."""
     resolved = Resolved()
     known = Lineage(reader, user_id)
     refs = list(dict.fromkeys(
@@ -447,7 +451,7 @@ async def resolve(
     charts = await reader.charts(user_id, chart_ids)
     table_ids = figure_tables + [ref.attrs.table for ref in shown]
     tables = await reader.tables(user_id, list(dict.fromkeys(table_ids))) if table_ids else {}
-    drawn: dict[tuple[str, float, Frame], bytes | None] = {}
+    drawn = {} if drawn is None else drawn
     for ref in figures:
         resolved.figures.append(await resolve_figure(ref, charts, tables, drawn, known, draw))
     for table_ref in shown:
@@ -523,7 +527,7 @@ async def draw_figure_plan(
 
 async def resolve_figure(
     ref: FigureRef, charts: Mapping[str, Mapping[str, Any]], tables: Mapping[str, Mapping[str, Any]],
-    drawn: dict[tuple[str, float, Frame], bytes | None], known: Lineage, draw: Draw | None,
+    drawn: MutableMapping[tuple[str, float, Frame], bytes | None], known: Lineage, draw: Draw | None,
 ) -> ResolvedFigure:
     """A figure's panels and key, drawn when ``draw`` is given, maps of one kind framed alike."""
     plan = plan_figure(ref, charts, tables, await known.figure_area(ref, charts, tables))
@@ -598,6 +602,7 @@ async def resolve_table(ref: TableRef, tables: Mapping[str, Mapping[str, Any]], 
     title = payload.get("title")
     return ResolvedTable(
         table_id, str(title) if title else None, report, await known.caption([payload]), notice or report.notice,
+        payload,
     )
 
 

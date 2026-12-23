@@ -83,7 +83,7 @@ describe('pending structural changes', () => {
     const panel = label.closest('[title]')
     expect(within(panel).getByText('Draft monitoring text.')).toBeInTheDocument()
     const order = screen.getAllByRole('heading', { level: 2 }).map(h => h.textContent)
-    expect(order).toEqual(['1 Introduction', 'Monitoring', '2 Results'])
+    expect(order).toEqual(['Contents', '1 Introduction', 'Monitoring', '2 Results'])
 
     await user.click(within(panel).getByRole('button', { name: 'Accept' }))
     expect(state.sent).toContainEqual(['POST', expect.stringMatching(/\/documents\/doc_1\/changes\/c1\/accept$/)])

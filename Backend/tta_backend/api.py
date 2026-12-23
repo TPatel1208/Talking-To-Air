@@ -102,9 +102,12 @@ from tta_backend.documents.model import (
 )
 from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.service import DocumentService
+from tta_backend.documents.methods import StoresMethods
+from tta_backend.documents.page_numbers import page_numbers
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import (
-    FigureCache, StaleFigure, change_view, document_view, edit_view, figure_view, review_view, rewrite_view,
+    FigureCache, StaleFigure, change_view, contents_view, document_view, edit_view, figure_view, methods_view, review_view,
+    rewrite_view,
 )
 from tta_backend.harness.supervisor.supervisor import AppAnswer
 from tta_backend.harness.handles.model import is_derived_id
@@ -1715,6 +1718,34 @@ async def view_document(document_id: str, request: Request) -> dict[str, Any]:
         )
 
 
+@app.get("/documents/{document_id}/methods")
+@limiter.limit("30/minute")
+async def view_document_methods(document_id: str, request: Request) -> dict[str, Any]:
+    """The document's references and methods appendix, as its Word file has them."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    _, sections, revisions = await _document_parts(store, user_id, document_id)
+    with user_id_context(user_id):
+        return await methods_view(
+            sections, revisions, user_id=user_id, reader=_document_reader(host),
+            methods=StoresMethods(host.stores, _data_service(request)),
+        )
+
+
+@app.get("/documents/{document_id}/contents")
+@limiter.limit("20/minute")
+async def view_document_contents(document_id: str, request: Request) -> dict[str, Any]:
+    """The contents and lists of the document's Word file, with the page each entry is on there."""
+    host, store = _documents_host()
+    user_id = request.state.current_user.id
+    document, sections, revisions = await _document_parts(store, user_id, document_id)
+    with user_id_context(user_id):
+        return await contents_view(
+            document, sections, revisions, user_id=user_id, reader=_document_reader(host),
+            methods=StoresMethods(host.stores, _data_service(request)), pages=page_numbers, cache=_document_figures,
+        )
+
+
 @app.get("/documents/{document_id}/sections/{section_id}/figures/{index}")
 @limiter.limit("240/minute")
 async def view_document_figure(
@@ -1755,7 +1786,10 @@ async def export_document_docx(document_id: str, request: Request) -> Response:
     user_id = request.state.current_user.id
     document, sections, revisions = await _document_parts(store, user_id, document_id)
     with user_id_context(user_id):
-        data = await render_docx(document, sections, revisions, user_id=user_id, reader=_document_reader(host))
+        data = await render_docx(
+            document, sections, revisions, user_id=user_id, reader=_document_reader(host),
+            methods=StoresMethods(host.stores, _data_service(request)), pages=page_numbers,
+        )
     filename = _safe_artifact_filename(document.title or document.id)
     return Response(
         content=data,

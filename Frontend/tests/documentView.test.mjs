@@ -12,6 +12,8 @@ import {
   cancelRewrite,
   categoryLabel,
   decideSuggestion,
+  documentContents,
+  documentTextKey,
   documentFigureUrl,
   documentViewUrl,
   fetchDocumentFigure,
@@ -20,6 +22,8 @@ import {
   findingSource,
   normalizeDocumentView,
   normalizeFigure,
+  normalizeMethods,
+  normalizePages,
   resolveComment,
   rewriteFromComment,
   rewriteRunning,
@@ -84,6 +88,61 @@ test('a view keeps its sections and blocks and drops what is malformed', () => {
   assert.equal(shown.appendix, null)
   assert.equal(shown.sections[1].notice, 'This section has not been written.')
   assert.deepEqual(shown.sections.map(s => s.version), [4, null])
+})
+
+const headingBlock = (level, text) => ({ type: 'heading', level, content: [{ type: 'text', text }] })
+const METHODS = {
+  references: { title: 'References', items: [{ number: 1, text: 'EPA.' }, { number: 2 }], notice: null },
+  methods: { title: 'Appendix B. Methods', blocks: [headingBlock(2, 'Data sources'), { type: 'unknown' }] },
+}
+
+test('the contents and lists follow the Word file, each entry with its place on the page', () => {
+  const view = normalizeDocumentView({
+    id: 'doc_1',
+    sections: [
+      { id: 's1', number: 1, title: 'Results', blocks: [
+        headingBlock(2, 'Ozone'), headingBlock(4, 'Too deep'),
+        { type: 'figure', index: 0, number: 1, entry: 'Figure 1. Map.', panels: [] },
+        { type: 'table', number: 1, entry: 'Table 1. Days.' },
+      ] },
+      { id: 's2', number: null, title: 'Only gaps', blocks: [headingBlock(2, 'Hidden')] },
+    ],
+    appendix: { title: 'Appendix A. Daily values', tables: [
+      { type: 'table', entry: 'Table A1. Daily values for Table 1.' }, { type: 'table', entry: null },
+    ] },
+  })
+  const texts = entries => entries.map(e => e.text)
+  assert.deepEqual(texts(documentContents(view).contents), ['1 Results', 'Ozone', 'Appendix A. Daily values'])
+  const { contents, figures, tables } = documentContents(view, normalizeMethods(METHODS))
+  assert.deepEqual(texts(contents), [
+    '1 Results', 'Ozone', 'References', 'Appendix A. Daily values', 'Appendix B. Methods', 'Data sources',
+  ])
+  assert.deepEqual(contents[1], { level: 2, text: 'Ozone', anchor: 'document-section-s1-block-0', page: null })
+  assert.deepEqual(figures, [{ level: 1, text: 'Figure 1. Map.', anchor: 'document-section-s1-block-2', page: null }])
+  assert.deepEqual(texts(tables), ['Table 1. Days.', 'Table A1. Daily values for Table 1.'])
+})
+
+test('an entry has its page only where the Word file has the same entry', () => {
+  const view = normalizeDocumentView({ id: 'd', sections: [
+    { id: 'a', number: 1, title: 'One' }, { id: 'b', number: 2, title: 'Two' }, { id: 'c', number: 3, title: 'Three' },
+  ] })
+  const pages = normalizePages({ contents: [{ text: '1 One', page: 2 }, { text: '2 Older title', page: 3 }, { text: '3 Three', page: null }] })
+  assert.deepEqual(documentContents(view, null, pages).contents.map(e => e.page), [2, null, null])
+  assert.deepEqual(normalizePages(null), { contents: [], figures: [], tables: [] })
+})
+
+test('methods drop what is malformed and are null without content', () => {
+  const found = normalizeMethods(METHODS)
+  assert.deepEqual(found.references.items, [{ number: 1, text: 'EPA.' }])
+  assert.equal(found.appendix.blocks.length, 1)
+  assert.deepEqual(normalizeMethods({ references: null, methods: null }), { references: null, appendix: null })
+})
+
+test('the text key changes with a section version or number and not with a review', () => {
+  const view = (version, review = null) => normalizeDocumentView({ id: 'd', sections: [{ id: 's', version, number: 1 }], review })
+  assert.equal(documentTextKey(view(1)), documentTextKey(view(1, { id: 'r', status: 'reviewing' })))
+  assert.notEqual(documentTextKey(view(1)), documentTextKey(view(2)))
+  assert.equal(documentTextKey(null), '')
 })
 
 test('the appendix keeps its title and table parts and is null without them', () => {

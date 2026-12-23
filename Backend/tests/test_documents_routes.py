@@ -108,6 +108,23 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         malformed = await self.get("/documents/not-an-id/view", self.mine)
         self.assertEqual((other.status_code, malformed.status_code), (404, 404))
 
+    async def test_the_methods_are_the_callers_documents_and_hide_anothers(self):
+        document = await self.written("user-a", "Ozone report")
+        response = await self.get(f"/documents/{document.id}/methods", self.mine)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json()), {"references", "methods"})
+        other = await self.get(f"/documents/{document.id}/methods", self.theirs)
+        malformed = await self.get("/documents/not-an-id/methods", self.mine)
+        self.assertEqual((other.status_code, malformed.status_code), (404, 404))
+
+    async def test_the_contents_are_the_callers_documents_and_hide_anothers(self):
+        document = await self.written("user-a", "Ozone report")
+        response = await self.get(f"/documents/{document.id}/contents", self.mine)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([e["text"] for e in response.json()["contents"]], ["1 Overview"])
+        other = await self.get(f"/documents/{document.id}/contents", self.theirs)
+        self.assertEqual(other.status_code, 404)
+
     async def test_a_figure_that_is_not_there_is_404(self):
         document = await self.written("user-a", "Mine")
         [section] = await self.store.sections("user-a", document.id)

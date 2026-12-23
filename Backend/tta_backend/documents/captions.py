@@ -101,14 +101,14 @@ def product_name(product: str) -> str:
 
 
 # Names a recorded quantity may spell in lower case, as a caption prints them.
-_NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm25": "PM2.5", "pm10": "PM10", "aod": "AOD"}
+NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm25": "PM2.5", "pm10": "PM10", "aod": "AOD"}
 
 
 def quantity_text(quantity: str) -> str:
     """A recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
     comma left out, a leading "the" after the pollutant dropped, and chemical names in capitals."""
     text = re.split(r"[(,]", quantity, maxsplit=1)[0].replace("_", " ")
-    words = [_NAMES.get(word.lower(), word) for word in text.split()]
+    words = [NAMES.get(word.lower(), word) for word in text.split()]
     if len(words) > 2 and words[1].lower() == "the":
         del words[1]
     return " ".join(words)
@@ -188,6 +188,7 @@ def lineage_text(
 
 
 __all__ = [
+    "NAMES",
     "LineageText",
     "date_span",
     "lineage",
