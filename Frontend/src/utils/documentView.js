@@ -119,6 +119,42 @@ function normalizeComment(comment) {
   }
 }
 
+const CHANGE_KINDS = ['add', 'remove', 'move', 'rename']
+
+function normalizeSection(section) {
+  return {
+    id: section.id,
+    key: text(section.key),
+    // Null for a section the Word file leaves out, or one not in the document yet.
+    number: Number.isInteger(section.number) && section.number > 0 ? section.number : null,
+    title: text(section.title),
+    version: Number.isInteger(section.version) ? section.version : null,
+    written: section.written === true,
+    notice: typeof section.notice === 'string' ? section.notice : null,
+    blocks: list(section.blocks).map(normalizeBlock).filter(Boolean),
+    comments: list(section.comments).filter(withId).map(normalizeComment),
+    suggestions: list(section.suggestions).filter(withId).map(normalizeSuggestion),
+    rewrite: normalizeRewrite(section.rewrite),
+  }
+}
+
+// A pending structural change; an add carries the hidden section it would put in the document.
+function normalizeChange(change) {
+  const optional = value => (typeof value === 'string' ? value : null)
+  return {
+    id: change.id,
+    kind: change.kind,
+    sectionKey: text(change.section_key),
+    sectionTitle: text(change.section_title),
+    afterKey: optional(change.after_key),
+    afterTitle: optional(change.after_title),
+    title: optional(change.title),
+    request: text(change.request),
+    createdAt: text(change.created_at),
+    section: change.kind === 'add' && change.section && typeof change.section.id === 'string' ? normalizeSection(change.section) : null,
+  }
+}
+
 function normalizeSuggestion(suggestion) {
   return {
     id: suggestion.id,
@@ -234,19 +270,11 @@ export function normalizeDocumentView(raw) {
     id: text(raw?.id),
     title: text(raw?.title).trim() || 'Report',
     updatedAt: text(raw?.updated_at),
-    sections: list(raw?.sections).filter(s => s && typeof s.id === 'string').map(section => ({
-      id: section.id,
-      // Null for a section the Word file leaves out.
-      number: Number.isInteger(section.number) && section.number > 0 ? section.number : null,
-      title: text(section.title),
-      version: Number.isInteger(section.version) ? section.version : null,
-      written: section.written === true,
-      notice: typeof section.notice === 'string' ? section.notice : null,
-      blocks: list(section.blocks).map(normalizeBlock).filter(Boolean),
-      comments: list(section.comments).filter(withId).map(normalizeComment),
-      suggestions: list(section.suggestions).filter(withId).map(normalizeSuggestion),
-      rewrite: normalizeRewrite(section.rewrite),
-    })),
+    sections: list(raw?.sections).filter(s => s && typeof s.id === 'string').map(normalizeSection),
+    changes: list(raw?.changes)
+      .filter(c => c && withId(c) && CHANGE_KINDS.includes(c.kind))
+      .map(normalizeChange)
+      .filter(c => c.kind !== 'add' || c.section),
     appendix: normalizeAppendix(raw?.appendix),
     review: normalizeReview(raw?.review),
   }
@@ -327,6 +355,12 @@ export async function cancelRewrite({ apiBase, documentId, rewriteId, fetcher })
 export async function decideSuggestion({ apiBase, documentId, suggestionId, accept, fetcher }) {
   const url = `${documentPath(apiBase, documentId)}/suggestions/${encodeURIComponent(suggestionId)}/${accept ? 'accept' : 'reject'}`
   return fetchJson(fetcher, url, accept ? 'Accepting the suggestion' : 'Rejecting the suggestion', post())
+}
+
+// Accepts or rejects a pending structural change; a 409 throws with the server's reason.
+export async function decideChange({ apiBase, documentId, changeId, accept, fetcher }) {
+  const url = `${documentPath(apiBase, documentId)}/changes/${encodeURIComponent(changeId)}/${accept ? 'accept' : 'reject'}`
+  return fetchJson(fetcher, url, accept ? 'Accepting the change' : 'Rejecting the change', post())
 }
 
 // Starts a consistency review in the background; the review as normalizeReview gives it.

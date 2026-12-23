@@ -928,7 +928,7 @@ export default function OutputPanel({
   focusedOutput, onFocusOutput, onSend,
   compareMode = 'off', compareCount = 2, compareSelection = [],
   onStartCompare, onCancelChooseCompare, onEnterCompare, onExitCompare,
-  widened = false, onToggleWiden, onClose, resultDownload = null,
+  widened = false, onToggleWiden, onClose, resultDownload = null, documentMentions = 0,
 }) {
   const kind = focusedOutput?.kind
   const chart = kind === 'chart' ? asSmokeMap(focusedOutput.data) : null
@@ -1089,7 +1089,7 @@ export default function OutputPanel({
           <div title={doc.title} style={panelTitleStyle}>{doc.title || 'Report'}</div>
           <PaneControls {...paneControlProps} />
         </div>
-        <DocumentViewer key={doc.id} documentId={doc.id} title={doc.title} />
+        <DocumentViewer key={doc.id} documentId={doc.id} title={doc.title} mentions={documentMentions} />
       </div>
     )
   }

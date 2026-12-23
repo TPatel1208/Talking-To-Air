@@ -33,7 +33,7 @@ from tta_backend.infrastructure.metrics import LLM_USAGE_ROWS_DROPPED_TOTAL
 logger = logging.getLogger(__name__)
 
 FEATURES = frozenset({"chat", "document", "rewrite", "review"})
-STEPS = frozenset({"supervisor", "summary", "explore", "workflow", "outline", "writer", "reviewer"})
+STEPS = frozenset({"supervisor", "summary", "explore", "workflow", "outline", "revision_plan", "writer", "reviewer"})
 # What a call made outside any charged scope is recorded under; a series of
 # these means an entry point or call site that sets neither.
 UNKNOWN = "unknown"

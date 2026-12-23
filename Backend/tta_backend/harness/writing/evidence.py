@@ -2,7 +2,8 @@
 
 A document run's first trace entry is an ``agent`` entry of step
 ``DOCUMENT_STEP`` holding the user's request; a section rewrite's is one of
-step ``REWRITE_STEP`` holding the comment, and a consistency review's one of step
+step ``REWRITE_STEP`` holding the comment, a revision from chat's one of step
+``REVISE_STEP`` holding the request, and a consistency review's one of step
 ``REVIEW_STEP``. Evidence is the conversation's
 top-level runs with a saved result that ended done, incomplete,
 insufficient_evidence or failed, other than document runs and runs whose
@@ -26,6 +27,8 @@ from tta_backend.harness.writing.port import DeskArtifact
 DOCUMENT_STEP = "document.request"
 REWRITE_STEP = "document.rewrite"
 REVIEW_STEP = "document.review"
+REVISE_STEP = "document.revise"
+_DOCUMENT_STEPS = frozenset({DOCUMENT_STEP, REWRITE_STEP, REVIEW_STEP, REVISE_STEP})
 EVIDENCE_STATUSES = frozenset({"done", "incomplete", "insufficient_evidence", "failed"})
 # Statuses a section's writer is given a run in; the others make the section a gap.
 WRITABLE_STATUSES = frozenset({"done", "incomplete"})
@@ -52,7 +55,7 @@ class Evidence:
 
 def is_document_entries(entries: Sequence[TraceEntry]) -> bool:
     """Whether a run with these entries, in order, is a document run."""
-    return bool(entries) and entries[0].kind == "agent" and entries[0].step in (DOCUMENT_STEP, REWRITE_STEP, REVIEW_STEP)
+    return bool(entries) and entries[0].kind == "agent" and entries[0].step in _DOCUMENT_STEPS
 
 
 async def is_document_run(context: RunContext, run_id: str) -> bool:

@@ -39,7 +39,14 @@ from tta_backend.harness.writing.evidence import DOCUMENT_STEP, eligible_runs
 from tta_backend.harness.writing.outline import OUTLINE_FAILED, OUTLINE_INVALID, OUTLINE_STEP, outline_prompt
 from tta_backend.harness.handles.model import Descriptor, HandleRecord, InlineScalar, new_handle_id
 from tta_backend.harness.writing.evidence import Evidence, outline_view, printed_findings, writer_view
-from tta_backend.harness.writing.port import DeskArtifact, DeskSection, Proposed, SectionBusy
+from tta_backend.harness.writing.port import (
+    DeskArtifact,
+    DeskBrief,
+    DeskDocument,
+    DeskSection,
+    Proposed,
+    SectionBusy,
+)
 from tta_backend.harness.writing.run import (
     BAD_REPLY,
     CHECK_STEP,
@@ -87,8 +94,9 @@ class TickingClock:
 
 
 class FakeDesk:
-    """A document desk in memory that records every call. ``refuse[key]`` proposals of a section are
-    refused, ``busy`` keys cannot be claimed, ``broken`` keys raise on propose."""
+    """A document desk in memory that records every call. ``refuse[key]`` proposals or suggestions of a section
+    are refused, ``busy`` keys cannot be claimed, ``broken`` keys raise on propose or suggest. ``documents`` are
+    what a revision reads; section ids are ``{document_id}-{key}``."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
@@ -106,6 +114,12 @@ class FakeDesk:
         # Per section key, the typed numbers a flagging proposal reports marked; and each proposal's flag_numbers.
         self.flags: dict[str, int] = {}
         self.flagging: list[bool] = []
+        self.documents: dict[str, DeskDocument] = {}
+        # Per document, every section key made, excluded ones included.
+        self.keys: dict[str, list[str]] = {}
+        # Per section id, where add_section placed it and whether it is hidden.
+        self.placed: dict[str, tuple[str | None, bool]] = {}
+        self.change_error: Exception | None = None
 
     @staticmethod
     def key(section_id: str) -> str:
@@ -117,9 +131,68 @@ class FakeDesk:
         self.calls.append(("create", title))
         return document_id
 
-    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+    async def add_section(
+        self, document_id: str, *, key: str, title: str, guidance: str = "", after: str | None = None,
+        hidden: bool = False,
+    ) -> DeskSection:
         self.calls.append(("add_section", document_id, key, title, guidance))
+        self.keys.setdefault(document_id, []).append(key)
+        self.placed[f"{document_id}-{key}"] = (after, hidden)
         return DeskSection(id=f"{document_id}-{key}", version=1)
+
+    async def next_key(self, document_id: str) -> str:
+        known = self.documents.get(document_id)
+        made = [*(s.key for s in known.sections), *self.keys.get(document_id, [])] if known else self.keys.get(document_id, [])
+        return f"s{len(set(made)) + 1}"
+
+    async def document(self, document_id: str) -> DeskDocument | None:
+        self.calls.append(("document", document_id))
+        return self.documents.get(document_id)
+
+    async def propose_change(
+        self, document_id: str, *, kind: Any, section_id: str, after: str | None = None, title: str | None = None,
+        run_id: str, request: str,
+    ) -> str:
+        self.calls.append(("propose_change", document_id, kind, section_id, after, title, run_id, request))
+        if self.change_error is not None:
+            raise self.change_error
+        return f"chg_{len(self.made('propose_change'))}"
+
+    async def brief(self, section_id: str) -> DeskBrief | None:
+        self.calls.append(("brief", section_id))
+        for document in self.documents.values():
+            for section in document.sections:
+                if section.id == section_id:
+                    current = (
+                        ({"type": "paragraph", "parts": [{"type": "text", "text": section.excerpt}]},)
+                        if section.excerpt else ()
+                    )
+                    return DeskBrief(
+                        document_id=document.id, document_title=document.title, key=section.key, title=section.title,
+                        guidance=section.guidance,
+                        other_titles=tuple(s.title for s in document.sections if s.id != section_id),
+                        version=2, run_ids=section.run_ids, current=current,
+                    )
+        return None
+
+    async def suggest(
+        self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
+        comment_id: str | None, flag_numbers: bool = False,
+    ) -> Proposed:
+        self.calls.append(("suggest", section_id, base_version, run_id, tuple(run_ids), comment_id))
+        self.flagging.append(flag_numbers)
+        await asyncio.sleep(0)
+        key = self.key(section_id)
+        if key in self.broken:
+            raise RuntimeError("the store is down")
+        if self.refuse.get(key, 0) > 0:
+            self.refuse[key] -= 1
+            return Proposed(accepted=False, failures=self.failures)
+        self.drafts[section_id] = draft
+        return Proposed(
+            accepted=True, flagged=self.flags.get(key, 0) if flag_numbers else 0,
+            revision_id=f"rev_{len(self.made('suggest'))}",
+        )
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
         self.calls.append(("claim", section_id, run_id, seconds))
@@ -726,6 +799,11 @@ class PromptRuleTests(unittest.TestCase):
         system = writer_prompt("Report", (), "NO2", "", ()).system
         self.assertIn("never make up a finding name", system)
         self.assertIn("End every paragraph with a full stop", system)
+
+    def test_the_writer_takes_no_claim_from_its_brief_or_about_results_not_given(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("say what to write about, not what is true", system)
+        self.assertIn("Leave out anything about results not listed", system)
 
     def test_the_writer_is_told_how_to_show_figures_and_tables(self):
         system = writer_prompt("Report", (), "NO2", "", ()).system

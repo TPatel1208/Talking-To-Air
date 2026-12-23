@@ -31,6 +31,10 @@ ACTIVE_REWRITE: frozenset[str] = frozenset({"fetching", "waiting", "asking", "wr
 # reviewing: the reviewer reads the document, and what it finds becomes comments and rewrites.
 ReviewStatus = Literal["reviewing", "done", "failed", "cancelled"]
 ACTIVE_REVIEW: frozenset[str] = frozenset({"reviewing"})
+# A structural change a revision proposes, which waits for a person to accept it.
+ChangeKind = Literal["add", "remove", "move", "rename"]
+# superseded: a later change of the same kind on the same section, or the section's removal, replaced it.
+ChangeState = Literal["pending", "accepted", "rejected", "superseded"]
 
 DOCUMENT_ID_PATTERN = re.compile(r"^doc_[0-9a-f]{32}$")
 SECTION_ID_PATTERN = re.compile(r"^sec_[0-9a-f]{32}$")
@@ -38,9 +42,12 @@ REVISION_ID_PATTERN = re.compile(r"^rev_[0-9a-f]{32}$")
 COMMENT_ID_PATTERN = re.compile(r"^cmt_[0-9a-f]{32}$")
 REWRITE_ID_PATTERN = re.compile(r"^rwr_[0-9a-f]{32}$")
 REVIEW_ID_PATTERN = re.compile(r"^rvw_[0-9a-f]{32}$")
+CHANGE_ID_PATTERN = re.compile(r"^chg_[0-9a-f]{32}$")
 # Longest comment and quote a person may write.
 MAX_COMMENT_CHARS = 2000
 MAX_QUOTE_CHARS = 1000
+# How much of the chat request a structural change keeps.
+MAX_CHANGE_REQUEST_CHARS = 1000
 
 
 def new_document_id() -> str:
@@ -65,6 +72,10 @@ def new_rewrite_id() -> str:
 
 def new_review_id() -> str:
     return f"rvw_{secrets.token_hex(16)}"
+
+
+def new_change_id() -> str:
+    return f"chg_{secrets.token_hex(16)}"
 
 
 class DocumentNotFound(Exception):
@@ -145,6 +156,38 @@ class ReviewClosed(Exception):
         super().__init__(f"review {review_id} is {status}")
         self.review_id = review_id
         self.status = status
+
+
+class ChangeNotFound(Exception):
+    """A missing structural change, or one on another user's document."""
+
+    def __init__(self, change_id: str) -> None:
+        super().__init__(f"no change: {change_id}")
+        self.change_id = change_id
+
+
+class ChangeClosed(Exception):
+    """The change is no longer pending, so it cannot be accepted or rejected."""
+
+    def __init__(self, change_id: str, state: str) -> None:
+        super().__init__(f"change {change_id} is {state}, not pending")
+        self.change_id = change_id
+        self.state = state
+
+
+CHANGE_SECTION_BUSY = "A person is editing this section; try again when they are done."
+CHANGE_SECTION_GONE = "This section is no longer in the document."
+CHANGE_ANCHOR_GONE = "The section this was to follow is no longer in the document."
+CHANGE_ANCHOR_PROPOSED = "The section this was to follow is itself a proposed new section; accept that section first."
+
+
+class ChangeOutOfDate(Exception):
+    """The document has moved on so the change cannot be applied; ``reason`` says why in fixed wording."""
+
+    def __init__(self, change_id: str, reason: str) -> None:
+        super().__init__(f"change {change_id} cannot be applied: {reason}")
+        self.change_id = change_id
+        self.reason = reason
 
 
 class SectionChanged(Exception):
@@ -334,6 +377,31 @@ class ReviewJob:
     updated_at: datetime.datetime
 
 
+@dataclass(frozen=True, kw_only=True)
+class DocumentChange:
+    """A structural change to a document that waits for a person: adding, removing, moving or renaming a section.
+
+    An ``add`` points at a real section kept ``excluded`` until the change is accepted.
+    """
+
+    id: str
+    document_id: str
+    user_id: str
+    kind: ChangeKind
+    section_id: str
+    # The section a move or an add is placed after; None places it first.
+    after_section_id: str | None = None
+    # A rename's new title.
+    title: str | None = None
+    # The revision run that proposed it.
+    run_id: str | None = None
+    # The chat request it came from, cut to MAX_CHANGE_REQUEST_CHARS.
+    request: str = ""
+    state: ChangeState
+    created_at: datetime.datetime
+    decided_at: datetime.datetime | None = None
+
+
 class DocumentStore(Protocol):
     async def create_document(
         self, user_id: str, title: str, *, facts: dict[str, Any] | None = None,
@@ -350,9 +418,10 @@ class DocumentStore(Protocol):
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "", hidden: bool = False,
     ) -> Section:
         """A new empty section; at the end when ``position`` is None, else before the section now there.
+        ``hidden`` makes it ``excluded``, for a proposed section a person has not accepted yet.
 
         DuplicateSectionKey when the document already has ``key``.
         """
@@ -503,6 +572,44 @@ class DocumentStore(Protocol):
 
     async def stop_stale_reviews(self, reason: str, *, before: datetime.datetime) -> int:
         """Fail every user's reviews under way last touched before ``before``, whose process has gone; how many."""
+        ...
+
+    async def add_change(
+        self, user_id: str, document_id: str, *, kind: ChangeKind, section_id: str,
+        after_section_id: str | None = None, title: str | None = None, run_id: str | None = None, request: str = "",
+    ) -> DocumentChange:
+        """A new pending structural change; ``request`` is cut to MAX_CHANGE_REQUEST_CHARS. A pending move, rename
+        or remove supersedes the section's older pending change of the same kind.
+
+        DocumentNotFound for another user's document; SectionNotFound when ``section_id`` or ``after_section_id``
+        is not a section of it; ValueError for an unknown kind, a rename without a title, or a move after itself.
+        """
+        ...
+
+    async def get_change(self, user_id: str, change_id: str) -> DocumentChange:
+        """ChangeNotFound for a missing change and another user's alike."""
+        ...
+
+    async def changes(self, user_id: str, document_id: str) -> list[DocumentChange]:
+        """The document's pending changes, oldest first. DocumentNotFound for another user's."""
+        ...
+
+    async def accept_change(self, user_id: str, change_id: str) -> DocumentChange:
+        """Apply a pending change, in one transaction holding the document and then the section.
+
+        remove: the section becomes ``excluded`` and its other pending changes are superseded. move: the section
+        is placed directly after ``after_section_id`` (first when None), positions renumbered 0..n-1. add: the
+        hidden section is shown, ``gap`` for a body only of gaps, ``draft`` for any other body, ``empty`` with
+        none. rename: the section takes ``title``. The document's ``updated_at`` moves.
+
+        ChangeNotFound as for get_change; ChangeClosed when it is not pending; ChangeOutOfDate when a person
+        holds the section, a move's anchor is no longer shown, or the section a move or rename names is excluded.
+        """
+        ...
+
+    async def reject_change(self, user_id: str, change_id: str) -> DocumentChange:
+        """Mark a pending change ``rejected``; a rejected add's section stays excluded. ChangeNotFound or
+        ChangeClosed as for accepting."""
         ...
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:

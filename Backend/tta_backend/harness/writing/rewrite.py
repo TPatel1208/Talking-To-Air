@@ -16,15 +16,17 @@ conversation the context names, its first entry of step ``REWRITE_STEP``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from tta_backend.harness.models import DEFAULT_BACKOFF, Backoff
 from tta_backend.harness.results import Result
-from tta_backend.harness.run_context import RunContext
+from tta_backend.harness.run_context import RunContext, RunEnv
 from tta_backend.harness.trace import Run, new_run_id
 from tta_backend.harness.workflows.runner import EnvFactory
-from tta_backend.harness.writing.evidence import REWRITE_STEP, WRITABLE_STATUSES, evidence_for
-from tta_backend.harness.writing.port import SectionBusy
+from tta_backend.harness.writing.evidence import REWRITE_STEP, WRITABLE_STATUSES, Evidence, evidence_for
+from tta_backend.harness.writing.port import DeskBrief, DocumentDesk, SectionBusy
 from tta_backend.harness.writing.recording import cut_text
 from tta_backend.harness.writing.run import (
     LEASE_SECONDS,
@@ -106,14 +108,11 @@ async def rewrite_section(
     brief = await desk.brief(ask.section_id)
     if brief is None:
         raise RewriteRefused(NO_SECTION)
-    wanted = tuple(dict.fromkeys((*brief.run_ids, *ask.run_ids)))
-    if not wanted:
+    if not (brief.run_ids or ask.run_ids):
         raise RewriteRefused(NO_RESULTS)
-    chosen = [run for run in await evidence_for(context, wanted) if run.status in WRITABLE_STATUSES]
+    chosen, kept = await rewrite_evidence(context, brief.run_ids, ask.run_ids)
     if not chosen:
         raise RewriteRefused(NOT_FINISHED)
-    # The section's runs stay its runs; a fetched run joins them once the writer could draw on it.
-    kept = tuple(dict.fromkeys((*brief.run_ids, *(run.run_id for run in chosen))))
     run_id = new_run_id()
     try:
         lease = await desk.claim(ask.section_id, run_id=run_id, seconds=LEASE_SECONDS)
@@ -150,36 +149,17 @@ async def rewrite_section(
                 current=brief.current, comment=ask.comment, quote=ask.quote, category=ask.category,
                 unavailable=ask.unavailable, persons_blocks=brief.persons_blocks,
             )
-            artifacts = await _describe(desk, chosen, f"section {brief.key}", run_id)
-            printed = await _printed(context, chosen, f"section {brief.key}", run_id)
-            failures: tuple[str, ...] = ()
-            for attempt in (1, 2):
-                prompt = writer_prompt(
-                    brief.document_title, brief.other_titles, brief.title, brief.guidance, chosen, failures,
-                    artifacts, revising, printed,
-                )
-                draft = await draft_section(
-                    env, prompt, key=brief.key, attempt=attempt, run_ids=[run.run_id for run in chosen],
-                    backoff=backoff,
-                )
-                if draft is None:
-                    outcome.reason = WRITER_FAILED
-                    return await _finish(context, _ended(run_id, "failed", WRITER_FAILED))
-                proposed = await desk.suggest(
-                    ask.section_id, draft, base_version=lease.version, run_id=run_id, run_ids=kept,
-                    comment_id=ask.comment_id, flag_numbers=attempt == 2,
-                )
-                if proposed.accepted:
-                    outcome.suggestion_id, outcome.flagged = proposed.revision_id, proposed.flagged
-                    if proposed.flagged:
-                        await _record_flags(env, brief.key, attempt, proposed.flagged)
-                    return await _finish(context, Result(
-                        status="done", mode=MODE, documents=(brief.document_id,), trace_id=run_id,
-                    ))
-                failures = proposed.failures
-                await _record_refusal(env, brief.key, attempt, failures)
-            outcome.reason = WRITER_REFUSED
-            return await _finish(context, _ended(run_id, "failed", WRITER_REFUSED))
+            made = await suggest_rewrite(
+                env, desk, brief, section_id=ask.section_id, base_version=lease.version, chosen=chosen, kept=kept,
+                revising=revising, comment_id=ask.comment_id, backoff=backoff,
+            )
+            if not made.accepted:
+                outcome.reason = WRITER_FAILED if made.failed == "writer" else WRITER_REFUSED
+                return await _finish(context, _ended(run_id, "failed", outcome.reason))
+            outcome.suggestion_id, outcome.flagged = made.revision_id, made.flagged
+            return await _finish(context, Result(
+                status="done", mode=MODE, documents=(brief.document_id,), trace_id=run_id,
+            ))
 
         result = await _guarded(context, run_id, body)
     finally:
@@ -187,3 +167,70 @@ async def rewrite_section(
     if result.status != "done" or outcome.suggestion_id is None:
         return Rewritten(run_id=run_id, suggestion_id=None, reason=outcome.reason or result.reason)
     return Rewritten(run_id=run_id, suggestion_id=outcome.suggestion_id, flagged=outcome.flagged)
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """What came of writing a section again as a suggestion."""
+
+    accepted: bool
+    revision_id: str | None = None
+    # Typed numbers the suggestion holds marked unverified.
+    flagged: int = 0
+    # Why none was kept: "writer" when no model gave a draft, "refused" when the checks refused two.
+    failed: Literal["writer", "refused"] | None = None
+
+
+async def rewrite_evidence(
+    context: RunContext, own: Sequence[str], extra: Sequence[str],
+) -> tuple[tuple[Evidence, ...], tuple[str, ...]]:
+    """The finished runs a rewrite writes from, of the section's own runs and ``extra``, and the runs its
+    suggestion cites: the section's runs stay its runs, and an extra run joins them once the writer could draw on it."""
+    wanted = tuple(dict.fromkeys((*own, *extra)))
+    found = await evidence_for(context, wanted) if wanted else ()
+    chosen = tuple(run for run in found if run.status in WRITABLE_STATUSES)
+    kept = tuple(dict.fromkeys((*own, *(run.run_id for run in chosen))))
+    return chosen, kept
+
+
+async def suggest_rewrite(
+    env: RunEnv,
+    desk: DocumentDesk,
+    brief: DeskBrief,
+    *,
+    section_id: str,
+    base_version: int,
+    chosen: Sequence[Evidence],
+    kept: Sequence[str],
+    revising: Revising,
+    comment_id: str | None,
+    backoff: Backoff,
+    title: str | None = None,
+) -> Suggestion:
+    """Have the writer write the leased section again from ``chosen`` and keep the draft as a suggestion citing
+    ``kept``. A refused draft is written again once with the failures, and that one keeps typed numbers marked
+    unverified. ``title`` is the heading the writer is told, the section's own when None."""
+    artifacts = await _describe(desk, chosen, f"section {brief.key}", env.run_id)
+    printed = await _printed(env.context, chosen, f"section {brief.key}", env.run_id)
+    failures: tuple[str, ...] = ()
+    for attempt in (1, 2):
+        prompt = writer_prompt(
+            brief.document_title, brief.other_titles, title or brief.title, brief.guidance, chosen, failures,
+            artifacts, revising, printed,
+        )
+        draft = await draft_section(
+            env, prompt, key=brief.key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,
+        )
+        if draft is None:
+            return Suggestion(accepted=False, failed="writer")
+        proposed = await desk.suggest(
+            section_id, draft, base_version=base_version, run_id=env.run_id, run_ids=kept,
+            comment_id=comment_id, flag_numbers=attempt == 2,
+        )
+        if proposed.accepted:
+            if proposed.flagged:
+                await _record_flags(env, brief.key, attempt, proposed.flagged)
+            return Suggestion(accepted=True, revision_id=proposed.revision_id, flagged=proposed.flagged)
+        failures = proposed.failures
+        await _record_refusal(env, brief.key, attempt, failures)
+    return Suggestion(accepted=False, failed="refused")

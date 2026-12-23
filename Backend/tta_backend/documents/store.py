@@ -18,14 +18,24 @@ from psycopg.types.json import Jsonb
 from tta_backend.documents.model import (
     ACTIVE_REVIEW,
     ACTIVE_REWRITE,
+    CHANGE_ANCHOR_GONE,
+    CHANGE_ANCHOR_PROPOSED,
+    CHANGE_SECTION_BUSY,
+    CHANGE_SECTION_GONE,
+    MAX_CHANGE_REQUEST_CHARS,
     MAX_COMMENT_CHARS,
     MAX_QUOTE_CHARS,
     AuthorKind,
+    ChangeClosed,
+    ChangeKind,
+    ChangeNotFound,
+    ChangeOutOfDate,
     Comment,
     CommentAuthor,
     CommentCategory,
     CommentNotFound,
     Document,
+    DocumentChange,
     DocumentNotFound,
     DuplicateSectionKey,
     NotASuggestion,
@@ -49,6 +59,7 @@ from tta_backend.documents.model import (
     SectionNotFound,
     SectionStatus,
     SuggestionStale,
+    new_change_id,
     new_comment_id,
     new_document_id,
     new_review_id,
@@ -215,6 +226,63 @@ def _clamp_position(position: int | None, count: int) -> int:
     return max(0, min(position, count))
 
 
+_CHANGE_KINDS = frozenset(get_args(ChangeKind))
+# A new pending change of one of these kinds replaces the section's older pending one of the same kind.
+_REPLACING_KINDS = frozenset({"move", "rename", "remove"})
+
+
+def _change_parts(
+    kind: str, section_id: str, after_section_id: str | None, title: str | None, run_id: str | None, request: str,
+) -> tuple[str | None, str | None, str]:
+    """The change's anchor, title and request as stored: an anchor only for a move or an add, a title only for a
+    rename, the request cut. ValueError for any part that does not fit."""
+    if kind not in _CHANGE_KINDS:
+        raise ValueError(f"unknown change kind: {kind!r}")
+    if kind not in ("move", "add"):
+        after_section_id = None
+    if kind == "rename":
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("a rename needs a title")
+    else:
+        title = None
+    if after_section_id == section_id:
+        raise ValueError("a section cannot be placed after itself")
+    request = request[:MAX_CHANGE_REQUEST_CHARS]
+    _check_text(section_id, after_section_id, title, run_id, request)
+    return after_section_id, title, request
+
+
+def _out_of_date(
+    change: DocumentChange, section: Section | None, anchor: Section | None, *, anchor_proposed: bool,
+) -> str | None:
+    """Why the change can no longer be applied to the document as it is now; None when it can."""
+    if section is None:
+        return CHANGE_SECTION_GONE
+    if section.locked_by_user is not None:
+        return CHANGE_SECTION_BUSY
+    if change.kind in ("move", "rename") and section.status == "excluded":
+        return CHANGE_SECTION_GONE
+    if change.kind == "move" and change.after_section_id is not None:
+        if anchor is None:
+            return CHANGE_ANCHOR_GONE
+        if anchor.status == "excluded":
+            return CHANGE_ANCHOR_PROPOSED if anchor_proposed else CHANGE_ANCHOR_GONE
+    return None
+
+
+def _moved(order: Sequence[str], section_id: str, after_section_id: str | None) -> list[str]:
+    """Section ids in position order with ``section_id`` directly after ``after_section_id``, or first for None."""
+    rest = [s for s in order if s != section_id]
+    at = 0 if after_section_id is None else rest.index(after_section_id) + 1
+    return [*rest[:at], section_id, *rest[at:]]
+
+
+def _shown_status(body: SectionBody | None) -> SectionStatus:
+    """A hidden section's status once shown: as a commit of its body would set it, ``empty`` with no body."""
+    return "empty" if body is None else _status_for(body, "draft")
+
+
 class InMemoryDocumentStore:
     def __init__(self) -> None:
         self._documents: dict[str, Document] = {}
@@ -226,6 +294,8 @@ class InMemoryDocumentStore:
         self._comments: dict[str, Comment] = {}
         self._rewrites: dict[str, RewriteJob] = {}
         self._reviews: dict[str, ReviewJob] = {}
+        # Structural changes in the order they were added.
+        self._changes: dict[str, DocumentChange] = {}
 
     def _document(self, user_id: str, document_id: str) -> Document:
         document = self._documents.get(document_id)
@@ -280,7 +350,7 @@ class InMemoryDocumentStore:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "", hidden: bool = False,
     ) -> Section:
         _check_section(key, title, min_mode)
         _check_text(guidance)
@@ -293,7 +363,7 @@ class InMemoryDocumentStore:
             self._sections[other.id] = dataclasses.replace(other, position=i if i < at else i + 1)
         section = Section(
             id=new_section_id(), document_id=document_id, key=key, position=at,
-            title=title, status="empty", min_mode=min_mode, guidance=guidance,
+            title=title, status="excluded" if hidden else "empty", min_mode=min_mode, guidance=guidance,
         )
         self._sections[section.id] = section
         self._documents[document_id] = dataclasses.replace(document, updated_at=_now())
@@ -561,6 +631,92 @@ class InMemoryDocumentStore:
             self._reviews[job.id] = dataclasses.replace(job, status="failed", reason=reason, updated_at=_now())
         return len(stopped)
 
+    async def add_change(
+        self, user_id: str, document_id: str, *, kind: ChangeKind, section_id: str,
+        after_section_id: str | None = None, title: str | None = None, run_id: str | None = None, request: str = "",
+    ) -> DocumentChange:
+        after_section_id, title, request = _change_parts(kind, section_id, after_section_id, title, run_id, request)
+        self._document(user_id, document_id)
+        ids = {s.id for s in self._in_document(document_id)}
+        for wanted in (section_id, after_section_id):
+            if wanted is not None and wanted not in ids:
+                raise SectionNotFound(wanted)
+        now = _now()
+        if kind in _REPLACING_KINDS:
+            for old in list(self._changes.values()):
+                if old.section_id == section_id and old.kind == kind and old.state == "pending":
+                    self._changes[old.id] = dataclasses.replace(old, state="superseded", decided_at=now)
+        change = DocumentChange(
+            id=new_change_id(), document_id=document_id, user_id=user_id, kind=kind, section_id=section_id,
+            after_section_id=after_section_id, title=title, run_id=run_id, request=request, state="pending",
+            created_at=now,
+        )
+        self._changes[change.id] = change
+        return change
+
+    def _change(self, user_id: str, change_id: str) -> DocumentChange:
+        change = self._changes.get(change_id)
+        if change is None:
+            raise ChangeNotFound(change_id)
+        try:
+            self._document(user_id, change.document_id)
+        except DocumentNotFound:
+            raise ChangeNotFound(change_id) from None
+        return change
+
+    async def get_change(self, user_id: str, change_id: str) -> DocumentChange:
+        return self._change(user_id, change_id)
+
+    async def changes(self, user_id: str, document_id: str) -> list[DocumentChange]:
+        self._document(user_id, document_id)
+        return [c for c in self._changes.values() if c.document_id == document_id and c.state == "pending"]
+
+    def _pending(self, user_id: str, change_id: str) -> DocumentChange:
+        change = self._change(user_id, change_id)
+        if change.state != "pending":
+            raise ChangeClosed(change_id, change.state)
+        return change
+
+    async def accept_change(self, user_id: str, change_id: str) -> DocumentChange:
+        change = self._pending(user_id, change_id)
+        sections = self._in_document(change.document_id)
+        by_id = {s.id: s for s in sections}
+        section = by_id.get(change.section_id)
+        anchor = by_id.get(change.after_section_id) if change.after_section_id is not None else None
+        proposed = anchor is not None and any(
+            c.kind == "add" and c.section_id == anchor.id and c.state == "pending" for c in self._changes.values()
+        )
+        reason = _out_of_date(change, section, anchor, anchor_proposed=proposed)
+        if reason is not None:
+            raise ChangeOutOfDate(change_id, reason)
+        assert section is not None
+        now = _now()
+        if change.kind == "remove":
+            self._sections[section.id] = dataclasses.replace(section, status="excluded")
+            for other in list(self._changes.values()):
+                if other.section_id == section.id and other.state == "pending" and other.id != change_id:
+                    self._changes[other.id] = dataclasses.replace(other, state="superseded", decided_at=now)
+        elif change.kind == "move":
+            order = _moved([s.id for s in sections], section.id, change.after_section_id)
+            for position, moved_id in enumerate(order):
+                self._sections[moved_id] = dataclasses.replace(self._sections[moved_id], position=position)
+        elif change.kind == "add":
+            body = self._revision(section.current_revision).body if section.current_revision is not None else None
+            self._sections[section.id] = dataclasses.replace(section, status=_shown_status(body))
+        else:
+            self._sections[section.id] = dataclasses.replace(section, title=change.title or section.title)
+        document = self._documents[change.document_id]
+        self._documents[document.id] = dataclasses.replace(document, updated_at=now)
+        decided = dataclasses.replace(change, state="accepted", decided_at=now)
+        self._changes[change_id] = decided
+        return decided
+
+    async def reject_change(self, user_id: str, change_id: str) -> DocumentChange:
+        change = self._pending(user_id, change_id)
+        decided = dataclasses.replace(change, state="rejected", decided_at=_now())
+        self._changes[change_id] = decided
+        return decided
+
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         _check_text(run_id)
         section = self._section(user_id, section_id)
@@ -720,6 +876,25 @@ _TABLES = (
     CREATE UNIQUE INDEX IF NOT EXISTS document_reviews_one_active ON document_reviews (document_id)
     WHERE status = 'reviewing'
     """,
+    # after_section_id has no foreign key: NULL already means "first".
+    """
+    CREATE TABLE IF NOT EXISTS document_changes (
+        id TEXT PRIMARY KEY,
+        seq BIGSERIAL,
+        document_id TEXT NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('add', 'remove', 'move', 'rename')),
+        section_id TEXT NOT NULL REFERENCES document_sections (id) ON DELETE CASCADE,
+        after_section_id TEXT,
+        title TEXT,
+        run_id TEXT,
+        request TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'rejected', 'superseded')),
+        created_at TIMESTAMPTZ NOT NULL,
+        decided_at TIMESTAMPTZ
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS document_changes_by_document ON document_changes (document_id, state)",
 )
 
 
@@ -788,6 +963,19 @@ def _review_from_row(row: Sequence[Any]) -> ReviewJob:
         id=row[0], document_id=row[1], user_id=row[2], status=row[3], run_id=row[4],
         versions={str(k): int(v) for k, v in row[5].items()},
         conflicts=tuple(_conflict_from_json(c) for c in row[6]), reason=row[7], started_at=row[8], updated_at=row[9],
+    )
+
+
+_CHANGE_COLUMNS = (
+    "c.id, c.document_id, c.user_id, c.kind, c.section_id, c.after_section_id, c.title, c.run_id, c.request, "
+    "c.state, c.created_at, c.decided_at"
+)
+
+
+def _change_from_row(row: Sequence[Any]) -> DocumentChange:
+    return DocumentChange(
+        id=row[0], document_id=row[1], user_id=row[2], kind=row[3], section_id=row[4], after_section_id=row[5],
+        title=row[6], run_id=row[7], request=row[8], state=row[9], created_at=row[10], decided_at=row[11],
     )
 
 
@@ -895,10 +1083,11 @@ class PostgresDocumentStore:
 
     async def add_section(
         self, user_id: str, document_id: str, *, key: str, title: str,
-        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "",
+        min_mode: ModeKind = "exploratory", position: int | None = None, guidance: str = "", hidden: bool = False,
     ) -> Section:
         _check_section(key, title, min_mode)
         _check_text(guidance)
+        status: SectionStatus = "excluded" if hidden else "empty"
         async with self._connect() as conn:
             # The document row serialises concurrent inserts, so positions never collide.
             cur = await conn.execute(
@@ -923,15 +1112,15 @@ class PostgresDocumentStore:
             )
             section = Section(
                 id=new_section_id(), document_id=document_id, key=key, position=at,
-                title=title, status="empty", min_mode=min_mode, guidance=guidance,
+                title=title, status=status, min_mode=min_mode, guidance=guidance,
             )
             await conn.execute(
                 """
                 INSERT INTO document_sections
                     (id, document_id, key, position, title, status, min_mode, version, guidance)
-                VALUES (%s, %s, %s, %s, %s, 'empty', %s, 0, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 0, %s)
                 """,
-                (section.id, document_id, key, at, title, min_mode, guidance),
+                (section.id, document_id, key, at, title, status, min_mode, guidance),
             )
             await conn.execute("UPDATE documents SET updated_at = %s WHERE id = %s", (_now(), document_id))
         return section
@@ -1483,6 +1672,176 @@ class PostgresDocumentStore:
                 (reason, _now(), list(ACTIVE_REVIEW), before),
             )
             return cur.rowcount
+
+    async def add_change(
+        self, user_id: str, document_id: str, *, kind: ChangeKind, section_id: str,
+        after_section_id: str | None = None, title: str | None = None, run_id: str | None = None, request: str = "",
+    ) -> DocumentChange:
+        after_section_id, title, request = _change_parts(kind, section_id, after_section_id, title, run_id, request)
+        async with self._connect() as conn:
+            # The document row is locked, so a change and the one it supersedes are decided in turn.
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s FOR UPDATE", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            wanted = [s for s in (section_id, after_section_id) if s is not None]
+            cur = await conn.execute(
+                "SELECT id FROM document_sections WHERE document_id = %s AND id = ANY(%s)", (document_id, wanted),
+            )
+            found = {str(row[0]) for row in await cur.fetchall()}
+            for one in wanted:
+                if one not in found:
+                    raise SectionNotFound(one)
+            now = _now()
+            if kind in _REPLACING_KINDS:
+                await conn.execute(
+                    """
+                    UPDATE document_changes SET state = 'superseded', decided_at = %s
+                    WHERE section_id = %s AND kind = %s AND state = 'pending'
+                    """,
+                    (now, section_id, kind),
+                )
+            change = DocumentChange(
+                id=new_change_id(), document_id=document_id, user_id=user_id, kind=kind, section_id=section_id,
+                after_section_id=after_section_id, title=title, run_id=run_id, request=request, state="pending",
+                created_at=now,
+            )
+            await conn.execute(
+                """
+                INSERT INTO document_changes
+                    (id, document_id, user_id, kind, section_id, after_section_id, title, run_id, request, state,
+                     created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
+                """,
+                (change.id, document_id, user_id, kind, section_id, after_section_id, title, run_id, request, now),
+            )
+        return change
+
+    async def get_change(self, user_id: str, change_id: str) -> DocumentChange:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_CHANGE_COLUMNS} FROM document_changes c JOIN documents d ON d.id = c.document_id
+                WHERE c.id = %s AND d.user_id = %s
+                """,
+                (change_id, user_id),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise ChangeNotFound(change_id)
+        return _change_from_row(row)
+
+    async def changes(self, user_id: str, document_id: str) -> list[DocumentChange]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM documents WHERE id = %s AND user_id = %s", (document_id, user_id),
+            )
+            if await cur.fetchone() is None:
+                raise DocumentNotFound(document_id)
+            cur = await conn.execute(
+                f"""
+                SELECT {_CHANGE_COLUMNS} FROM document_changes c
+                WHERE c.document_id = %s AND c.state = 'pending' ORDER BY c.seq
+                """,
+                (document_id,),
+            )
+            rows = await cur.fetchall()
+        return [_change_from_row(row) for row in rows]
+
+    async def _pending(self, conn: Any, user_id: str, change_id: str) -> DocumentChange:
+        """The pending change, its document locked first as add_revision locks it."""
+        cur = await conn.execute(
+            """
+            SELECT d.id FROM documents d JOIN document_changes c ON c.document_id = d.id
+            WHERE c.id = %s AND d.user_id = %s
+            FOR UPDATE OF d
+            """,
+            (change_id, user_id),
+        )
+        if await cur.fetchone() is None:
+            raise ChangeNotFound(change_id)
+        cur = await conn.execute(
+            f"SELECT {_CHANGE_COLUMNS} FROM document_changes c WHERE c.id = %s FOR UPDATE", (change_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise ChangeNotFound(change_id)
+        change = _change_from_row(row)
+        if change.state != "pending":
+            raise ChangeClosed(change_id, change.state)
+        return change
+
+    async def accept_change(self, user_id: str, change_id: str) -> DocumentChange:
+        async with self._connect() as conn:
+            change = await self._pending(conn, user_id, change_id)
+            await _lock_section(conn, change.section_id)
+            cur = await conn.execute(
+                f"SELECT {_SECTION_COLUMNS} FROM document_sections s WHERE s.document_id = %s ORDER BY s.position, s.id",
+                (change.document_id,),
+            )
+            sections = [_section_from_row(row) for row in await cur.fetchall()]
+            by_id = {s.id: s for s in sections}
+            section = by_id.get(change.section_id)
+            anchor = by_id.get(change.after_section_id) if change.after_section_id is not None else None
+            proposed = False
+            if anchor is not None:
+                cur = await conn.execute(
+                    "SELECT 1 FROM document_changes WHERE section_id = %s AND kind = 'add' AND state = 'pending'",
+                    (anchor.id,),
+                )
+                proposed = await cur.fetchone() is not None
+            reason = _out_of_date(change, section, anchor, anchor_proposed=proposed)
+            if reason is not None:
+                raise ChangeOutOfDate(change_id, reason)
+            assert section is not None
+            now = _now()
+            if change.kind == "remove":
+                await conn.execute("UPDATE document_sections SET status = 'excluded' WHERE id = %s", (section.id,))
+                await conn.execute(
+                    """
+                    UPDATE document_changes SET state = 'superseded', decided_at = %s
+                    WHERE section_id = %s AND state = 'pending' AND id <> %s
+                    """,
+                    (now, section.id, change_id),
+                )
+            elif change.kind == "move":
+                order = _moved([s.id for s in sections], section.id, change.after_section_id)
+                await conn.execute(
+                    """
+                    UPDATE document_sections s SET position = v.position
+                    FROM unnest(%s::text[], %s::int[]) AS v(id, position)
+                    WHERE s.id = v.id
+                    """,
+                    (order, list(range(len(order)))),
+                )
+            elif change.kind == "add":
+                body = None
+                if section.current_revision is not None:
+                    cur = await conn.execute(
+                        "SELECT body FROM section_revisions WHERE id = %s", (section.current_revision,),
+                    )
+                    found = await cur.fetchone()
+                    body = SectionBody.model_validate(found[0]) if found is not None else None
+                await conn.execute(
+                    "UPDATE document_sections SET status = %s WHERE id = %s", (_shown_status(body), section.id),
+                )
+            else:
+                await conn.execute("UPDATE document_sections SET title = %s WHERE id = %s", (change.title, section.id))
+            await conn.execute("UPDATE documents SET updated_at = %s WHERE id = %s", (now, change.document_id))
+            await conn.execute(
+                "UPDATE document_changes SET state = 'accepted', decided_at = %s WHERE id = %s", (now, change_id),
+            )
+        return dataclasses.replace(change, state="accepted", decided_at=now)
+
+    async def reject_change(self, user_id: str, change_id: str) -> DocumentChange:
+        async with self._connect() as conn:
+            change = await self._pending(conn, user_id, change_id)
+            now = _now()
+            await conn.execute(
+                "UPDATE document_changes SET state = 'rejected', decided_at = %s WHERE id = %s", (now, change_id),
+            )
+        return dataclasses.replace(change, state="rejected", decided_at=now)
 
     async def claim_lease(self, user_id: str, section_id: str, *, run_id: str, seconds: float) -> Section:
         _check_text(run_id)

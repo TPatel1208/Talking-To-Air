@@ -14,7 +14,8 @@ Each section also carries its comments and its pending suggestions, a
 suggestion's blocks shown as the section's would be, its figures and tables
 numbered from where the section's own start; a wide table's daily values follow
 it in the suggestion's blocks. The document carries its latest consistency
-review (``review_view``).
+review (``review_view``) and its pending structural changes (``change_view``),
+a proposed new section shown as a suggestion would be.
 
 ``edit_view`` gives one section's stored text for the editor, with what each
 part a person cannot type shows: findings, section references, figures,
@@ -30,7 +31,7 @@ from __future__ import annotations
 import base64
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from typing import Any
 
 from tta_backend.documents.checks import flagged_numbers
@@ -39,6 +40,7 @@ from tta_backend.documents.model import (
     ACTIVE_REWRITE,
     Comment,
     Document,
+    DocumentChange,
     ReviewJob,
     Revision,
     RewriteJob,
@@ -175,15 +177,13 @@ class _Blocks:
     """Each section's blocks as JSON, figures and tables numbered through the document as the export numbers them."""
 
     def __init__(
-        self, resolved: Resolved, numbers: Mapping[str, int], *, figures_before: int = 0, tables_before: int = 0,
-        appendix_before: int = 0, inline_appendix: bool = False,
+        self, resolved: Resolved, numbers: Mapping[str, int], *, before: tuple[int, int, int] = (0, 0, 0),
+        inline_appendix: bool = False,
     ) -> None:
         self.resolved = resolved
         self.numbers = numbers
         # How many figures, numbered tables and appendix tables the document has before the first of these.
-        self.figures_before = figures_before
-        self.tables_before = tables_before
-        self.appendix_before = appendix_before
+        self.figures_before, self.tables_before, self.appendix_before = before
         # Daily values right after their table, as a suggestion shows them, rather than in ``appendix``.
         self.inline_appendix = inline_appendix
         self.figures = 0
@@ -381,8 +381,7 @@ async def _suggestion(
 ) -> Json:
     resolved = await resolve([suggestion.body], user_id=user_id, reader=reader)
     blocks = _Blocks(
-        resolved, numbers, figures_before=figures_before, tables_before=tables_before,
-        appendix_before=appendix_before, inline_appendix=True,
+        resolved, numbers, before=(figures_before, tables_before, appendix_before), inline_appendix=True,
     )
     return {
         "id": suggestion.id,
@@ -396,13 +395,91 @@ async def _suggestion(
     }
 
 
+def _section_json(
+    section: Section, revision: Revision | None, section_blocks: list[Json], number: int | None, *,
+    comments: list[Json], suggestions: list[Json], rewrite: Json | None,
+) -> Json:
+    flagged = flagged_numbers(revision.body) if revision is not None else 0
+    return {
+        "id": section.id,
+        "key": section.key,
+        # The version its figures are asked for at, so a figure is never drawn from a later text.
+        "version": revision.version if revision is not None else None,
+        "number": number,
+        "title": section.title,
+        "guidance": section.guidance,
+        "written": revision is not None,
+        "blocks": section_blocks,
+        "notice": (
+            NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged
+            else None if prints(revision) else LEFT_OUT_NOTE
+        ),
+        "flagged": flagged,
+        "comments": comments,
+        "suggestions": suggestions,
+        "rewrite": rewrite,
+    }
+
+
+def change_view(change: DocumentChange, sections: Sequence[Section]) -> Json:
+    """A pending structural change as the page shows it, naming its sections by key and title; ``after_key`` None
+    places a move or an add first."""
+    by_id = {s.id: s for s in sections}
+    section = by_id.get(change.section_id)
+    anchor = by_id.get(change.after_section_id) if change.after_section_id is not None else None
+    return {
+        "id": change.id,
+        "kind": change.kind,
+        "section_key": section.key if section is not None else None,
+        "section_title": section.title if section is not None else None,
+        "after_key": anchor.key if anchor is not None else None,
+        "after_title": anchor.title if anchor is not None else None,
+        "title": change.title,
+        "request": change.request,
+        "created_at": change.created_at.isoformat(),
+    }
+
+
+async def _numbered_before(
+    earlier: Sequence[SectionBody], *, user_id: str, reader: RenderReader,
+) -> tuple[int, int, int]:
+    """How many figures, numbered tables and appendix tables ``earlier`` holds, as ``_Blocks`` starts from them."""
+    # Earlier tables are read to know which are numbered: one with no rows is not.
+    before = await resolve(earlier, user_id=user_id, reader=reader) if any(table_refs(b) for b in earlier) else Resolved()
+    return (
+        sum(len(figure_refs(b)) for b in earlier),
+        sum(not is_empty(t) for t in before.tables),
+        sum(has_daily(t) and not is_empty(t) for t in before.tables),
+    )
+
+
+async def _proposed_section(
+    section: Section, sections: Sequence[Section], revisions: Mapping[str, Revision], numbers: Mapping[str, int], *,
+    user_id: str, reader: RenderReader,
+) -> Json:
+    """A hidden section a pending add would show, in a shown section's shape, unnumbered; its figures and tables
+    are numbered from where the shown sections before it end, a wide table's daily values right after it."""
+    revision = revisions.get(section.id)
+    earlier = [revisions[s.id].body for s in _shown(sections) if s.position < section.position and s.id in revisions]
+    section_blocks: list[Json] = []
+    if revision is not None:
+        resolved = await resolve([revision.body], user_id=user_id, reader=reader)
+        blocks = _Blocks(
+            resolved, numbers, before=await _numbered_before(earlier, user_id=user_id, reader=reader),
+            inline_appendix=True,
+        )
+        section_blocks = blocks.body(revision.body)
+    return _section_json(section, revision, section_blocks, None, comments=[], suggestions=[], rewrite=None)
+
+
 async def document_view(
     document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision], *,
     user_id: str, reader: RenderReader, comments: Sequence[Comment] = (), suggestions: Sequence[Revision] = (),
-    rewrites: Sequence[RewriteJob] = (), review: ReviewJob | None = None,
+    rewrites: Sequence[RewriteJob] = (), review: ReviewJob | None = None, changes: Sequence[DocumentChange] = (),
 ) -> Json:
     """The document as the page shows it; figures carry no pictures, which figure_view draws. ``review`` is the
-    document's latest consistency review, if any."""
+    document's latest consistency review, if any. ``changes`` are its pending structural changes, oldest first;
+    an add carries the hidden section it would show as ``section``."""
     shown = _shown(sections)
     numbers = section_numbers(sections, revisions)
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
@@ -412,7 +489,6 @@ async def document_view(
     out: list[Json] = []
     for section in shown:
         revision = revisions.get(section.id)
-        flagged = flagged_numbers(revision.body) if revision is not None else 0
         figures_before, tables_before, appendix_before = blocks.figures, blocks.tables, blocks.appendix_tables
         section_blocks = blocks.body(revision.body) if revision is not None else []
         pending = [
@@ -421,25 +497,21 @@ async def document_view(
             )
             for s in suggestions if s.section_id == section.id
         ]
-        out.append({
-            "id": section.id,
-            "key": section.key,
-            # The version its figures are asked for at, so a figure is never drawn from a later text.
-            "version": revision.version if revision is not None else None,
-            "number": numbers.get(section.key),
-            "title": section.title,
-            "guidance": section.guidance,
-            "written": revision is not None,
-            "blocks": section_blocks,
-            "notice": (
-                NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged
-                else None if prints(revision) else LEFT_OUT_NOTE
-            ),
-            "flagged": flagged,
-            "comments": [_comment(c) for c in comments if c.section_id == section.id],
-            "suggestions": pending,
-            "rewrite": rewrite_view(latest[section.id]) if section.id in latest else None,
-        })
+        out.append(_section_json(
+            section, revision, section_blocks, numbers.get(section.key),
+            comments=[_comment(c) for c in comments if c.section_id == section.id], suggestions=pending,
+            rewrite=rewrite_view(latest[section.id]) if section.id in latest else None,
+        ))
+    by_id = {s.id: s for s in sections}
+    proposed: list[Json] = []
+    for change in changes:
+        entry = change_view(change, sections)
+        hidden = by_id.get(change.section_id)
+        if change.kind == "add" and hidden is not None:
+            entry["section"] = await _proposed_section(
+                hidden, sections, revisions, numbers, user_id=user_id, reader=reader,
+            )
+        proposed.append(entry)
     return {
         "id": document.id,
         "title": document.title,
@@ -447,6 +519,7 @@ async def document_view(
         "sections": out,
         "appendix": {"title": APPENDIX_TITLE, "tables": blocks.appendix} if blocks.appendix else None,
         "review": review_view(review) if review is not None else None,
+        "changes": proposed,
     }
 
 
@@ -464,14 +537,7 @@ async def edit_view(
     place = next((i for i, s in enumerate(shown) if s.id == section.id), 0)
     earlier = [revisions[s.id].body for s in shown[:place] if s.id in revisions]
     resolved = await resolve([body], user_id=user_id, reader=reader)
-    # Earlier tables are read to know which are numbered: one with no rows is not.
-    before = await resolve(earlier, user_id=user_id, reader=reader) if any(table_refs(b) for b in earlier) else Resolved()
-    blocks = _Blocks(
-        resolved, numbers,
-        figures_before=sum(len(figure_refs(b)) for b in earlier),
-        tables_before=sum(not is_empty(t) for t in before.tables),
-        appendix_before=sum(has_daily(t) and not is_empty(t) for t in before.tables),
-    )
+    blocks = _Blocks(resolved, numbers, before=await _numbered_before(earlier, user_id=user_id, reader=reader))
     rendered = blocks.body(body)
     lines: list[str | None] = []
     for block in rendered:
@@ -513,14 +579,17 @@ async def _draw(payload: Mapping[str, Any], width_in: float, frame: Frame) -> by
 async def figure_view(
     sections: Sequence[Section], revisions: Mapping[str, Revision], section_id: str, index: int, *,
     user_id: str, reader: RenderReader, cache: FigureCache, version: int | None = None,
-    suggestion: Revision | None = None,
+    suggestion: Revision | None = None, proposed: Collection[str] = (),
 ) -> Json | None:
     """The ``index``-th figure of the section's current text, its panels and key drawn as PNG data URLs (``key``
     None when the panels keep their own legends); None when the
     section is not shown or has no such figure. StaleFigure when ``version`` is given and the section's current
     text is another version, since its figures may then be other figures. With ``suggestion``, a pending
-    suggestion on the section, the figure is the suggestion's and ``version`` is not compared."""
-    section = next((s for s in _shown(sections) if s.id == section_id), None)
+    suggestion on the section, the figure is the suggestion's and ``version`` is not compared. ``proposed`` are
+    hidden sections a pending add would show, whose figures are drawn as a shown section's are."""
+    section = next(
+        (s for s in sections if s.id == section_id and (s.status != "excluded" or s.id in proposed)), None,
+    )
     if suggestion is not None:
         ok = section is not None and suggestion.section_id == section_id and suggestion.state == "suggested"
         revision = suggestion if ok else None
@@ -552,5 +621,6 @@ def _data_url(png: bytes | None) -> str | None:
 
 
 __all__ = [
-    "FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "document_view", "figure_view", "review_view",
+    "FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "change_view", "document_view", "figure_view",
+    "review_view",
 ]
