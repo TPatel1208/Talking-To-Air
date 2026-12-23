@@ -92,14 +92,16 @@ jobs:
         run: python -m ruff check Backend/
 
       # Audits every package uv.lock pins, as exported with its hashes, without
-      # resolving anything (pip-audit is in the dev group). No advisory is
-      # ignored; if one ever has to be, pass --ignore-vuln with its id and record
-      # the reason and the exit plan here.
+      # resolving anything (pip-audit is in the dev group). An advisory is ignored
+      # only with --ignore-vuln, its reason and its exit plan recorded here:
+      #   * CVE-2026-137940 (pillow <= 13.0.0): a crash in ImageMath integer
+      #     division, which neither this package nor its dependencies call. No
+      #     fixed release exists; remove once pillow ships one and uv.lock has it.
       - name: Audit Python dependencies
         run: |
           uv export --locked --project Backend --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/locked-requirements.txt"
           python -m pip_audit --disable-pip --no-deps -r "$RUNNER_TEMP/locked-requirements.txt" \
-            --progress-spinner off
+            --progress-spinner off --ignore-vuln CVE-2026-137940
 
       # The whole package, strictly (Backend/mypy.ini).
       - name: Type check backend
