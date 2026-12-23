@@ -36,6 +36,7 @@ from tta_backend.harness.writing.run import (
     _ended,
     _finish,
     _guarded,
+    _printed,
     _record_flags,
     _record_refusal,
     _release,
@@ -210,11 +211,12 @@ async def suggest_rewrite(
     ``kept``. A refused draft is written again once with the failures, and that one keeps typed numbers marked
     unverified. ``title`` is the heading the writer is told, the section's own when None."""
     artifacts = await _describe(desk, chosen, f"section {brief.key}", env.run_id)
+    printed = await _printed(env.context, chosen, f"section {brief.key}", env.run_id)
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
         prompt = writer_prompt(
             brief.document_title, brief.other_titles, title or brief.title, brief.guidance, chosen, failures,
-            artifacts, revising,
+            artifacts, revising, printed,
         )
         draft = await draft_section(
             env, prompt, key=brief.key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,

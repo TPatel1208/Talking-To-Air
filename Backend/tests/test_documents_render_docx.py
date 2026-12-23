@@ -9,7 +9,6 @@ from __future__ import annotations
 import datetime
 import io
 
-from docx.enum.text import WD_COLOR_INDEX
 import os
 import tempfile
 import unittest
@@ -19,6 +18,7 @@ from unittest import mock
 from docx import Document as open_docx
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
+from docx.shared import Inches
 from PIL import Image
 
 from tta_backend.documents.model import Document, Revision, Section
@@ -48,12 +48,12 @@ from tta_backend.documents.nodes import (
 from tta_backend.documents.render_docx import (
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
-    UNVERIFIED_NOTE,
     StoresReader,
     clean_text,
     format_value,
     render_docx,
 )
+from tta_backend.documents.resolve import UNVERIFIED_NOTE
 from tta_backend.harness.handles.model import Descriptor, HandleRecord, InlineScalar, StoredPayload, new_handle_id
 from tta_backend.harness.results import Finding, Mode, Result
 from tta_backend.harness.storage import memory_stores
@@ -217,7 +217,8 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_findings_print_at_the_pollutants_reporting_precision(self):
         texts = paragraph_texts(await self.render())
-        self.assertIn("Ozone reached 0.070 ppm and PM2.5 averaged 35.4 ug/m3; see Section 2.", texts)
+        # The pollutant's decimals hold, and its unit prints with a superscript.
+        self.assertIn("Ozone reached 0.070 ppm and PM2.5 averaged 35.4 µg/m³; see Section 2.", texts)
         self.assertIn("Counted 12.35 days at 7 monitors; worst at Camden Spruce St.", texts)
 
     async def test_marks_become_bold_and_italic_runs(self):
@@ -227,13 +228,12 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(counted.runs[-1].italic)
         self.assertFalse(counted.runs[1].bold)
 
-    async def test_flagged_numbers_are_highlighted_and_their_section_carries_a_note(self):
+    async def test_typed_numbers_print_as_plain_text_with_no_note_for_reviewers(self):
         doc = open_docx(io.BytesIO(await self.render()))
         typed = next(p for p in doc.paragraphs if p.text.startswith("Typed mean"))
-        self.assertEqual([r.font.highlight_color for r in typed.runs], [None, WD_COLOR_INDEX.YELLOW, None])
-        texts = [p.text for p in doc.paragraphs]
-        self.assertEqual(texts.count(UNVERIFIED_NOTE), 1)
-        self.assertEqual(texts[texts.index(UNVERIFIED_NOTE) + 1], "2 Evidence")
+        self.assertEqual(typed.text, "Typed mean of 49.8 at Newark.")
+        self.assertEqual([r.font.highlight_color for r in typed.runs], [None, None, None])
+        self.assertNotIn(UNVERIFIED_NOTE, all_texts(await self.render()))
 
     async def test_stale_references_render_as_visible_notices(self):
         texts = all_texts(await self.render())
@@ -244,14 +244,53 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Figure not drawn: a monitor_map chart cannot be drawn for export.", texts)
         self.assertIn("Figure not available: chart-missing was not found.", texts)
 
-    async def test_a_gap_is_a_boxed_shaded_notice(self):
-        doc = open_docx(io.BytesIO(await self.render()))
-        gap = next(p for p in doc.paragraphs if p.text.startswith("Missing:"))
-        self.assertEqual(gap.text, "Missing: Satellite smoke imagery. No HMS polygons for the period.")
-        self.assertTrue(gap.runs[0].bold)
-        ppr = gap._p.pPr
-        self.assertIsNotNone(ppr.find(qn("w:pBdr")))
-        self.assertIsNotNone(ppr.find(qn("w:shd")))
+    async def test_a_gap_prints_nothing(self):
+        texts = all_texts(await self.render())
+        self.assertFalse([t for t in texts if "Missing" in t or "HMS polygons" in t], texts)
+        # The external figure's notice before it still prints, and nothing follows it in the section.
+        self.assertEqual(texts[texts.index(EXTERNAL_FIGURE_PLACEHOLDER) + 1], "3 Summary")
+
+    async def test_a_section_of_only_gaps_is_left_out_and_the_rest_renumbered(self):
+        intro = section("intro", "Introduction", 0)
+        smoke = section("smoke", "Smoke", 1)
+        empty = section("empty", "Nothing yet", 2)
+        close = section("close", "Conclusion", 3)
+        gap = GapNode(attrs=GapAttrs(missing="Smoke imagery", reason="None found"))
+        revisions = {
+            intro.id: revision(intro, SectionBody(content=(para(text("See "), SectionRef(attrs=SectionAttrs(key="close"))),))),
+            smoke.id: revision(smoke, SectionBody(content=(gap, gap))),
+            empty.id: revision(empty, SectionBody()),
+            close.id: revision(close, SectionBody(content=(para(text("Done.")),))),
+        }
+        data = await render_docx(self.document, [intro, smoke, empty, close], revisions, user_id=USER, reader=self.reader)
+        doc = open_docx(io.BytesIO(data))
+        headings = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Heading 1"]
+        self.assertEqual(headings, ["1 Introduction", "2 Conclusion"])
+        texts = all_texts(data)
+        self.assertIn("See Section 2", texts)
+        self.assertFalse([t for t in texts if "Smoke" in t or "Nothing yet" in t], texts)
+
+    async def test_a_section_of_only_headings_and_gaps_is_left_out(self):
+        smoke, close = section("smoke", "Smoke", 0), section("close", "Conclusion", 1)
+        revisions = {
+            smoke.id: revision(smoke, SectionBody(content=(
+                Heading(attrs=HeadingAttrs(level=2), content=(text("Plumes"),)),
+                GapNode(attrs=GapAttrs(missing="Smoke imagery", reason="None found")),
+            ))),
+            close.id: revision(close, SectionBody(content=(para(text("Done.")),))),
+        }
+        texts = all_texts(await render_docx(self.document, [smoke, close], revisions, user_id=USER, reader=self.reader))
+        self.assertIn("1 Conclusion", texts)
+        self.assertFalse([t for t in texts if "Smoke" in t or "Plumes" in t], texts)
+
+    async def test_with_every_section_left_out_no_page_follows_the_title(self):
+        smoke = section("smoke", "Smoke", 0)
+        gaps = revision(smoke, SectionBody(content=(GapNode(attrs=GapAttrs(missing="Imagery", reason="None found")),)))
+        doc = open_docx(io.BytesIO(
+            await render_docx(self.document, [smoke], {smoke.id: gaps}, user_id=USER, reader=self.reader),
+        ))
+        self.assertEqual([p.text for p in doc.paragraphs], ["Exceptional event demonstration"])
+        self.assertFalse(list(doc.element.body.iter(qn("w:br"))))
 
     async def test_lists_use_the_list_styles(self):
         doc = open_docx(io.BytesIO(await self.render()))
@@ -267,7 +306,8 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(doc.inline_shapes), 3)
         captions = [p for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
         self.assertEqual([p.text for p in captions], [
-            "Figure 1. Hourly ozone at Newark. Values are hourly averages.",
+            # A chart's own title is not printed; a panel figure keys its panels.
+            "Figure 1. Values are hourly averages.",
             "Figure 2. (a) Hourly ozone at Newark; (b) Daily PM2.5 at Camden.",
             "Figure 3. (a) Monitors near Newark.",
             "Table 1.",
@@ -275,14 +315,52 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         codes = [c.text for c in captions[1]._p.iter(qn("w:instrText"))]
         self.assertEqual([c.strip() for c in codes], ["SEQ Figure \\* ARABIC"])
 
-    async def test_contents_and_list_of_figures_are_toc_fields(self):
-        doc = open_docx(io.BytesIO(await self.render()))
+    async def test_contents_and_lists_are_toc_fields_filled_with_their_entries(self):
+        data = await self.render()
+        doc = open_docx(io.BytesIO(data))
         codes = [c.text.strip() for c in doc.element.body.iter(qn("w:instrText"))]
         self.assertIn('TOC \\o "1-3" \\h \\z \\u', codes)
         self.assertIn('TOC \\h \\z \\c "Figure"', codes)
         self.assertIn('TOC \\h \\z \\c "Table"', codes)
         self.assertEqual(sum(code.startswith("SEQ Figure") for code in codes), 3)
-        self.assertIsNotNone(doc.settings.element.find(qn("w:updateFields")))
+        texts = [p.text for p in doc.paragraphs]
+        start = texts.index("Contents")
+        self.assertEqual(texts[start:texts.index("1 Introduction", start + 2)], [
+            "Contents", "1 Introduction", "2 Evidence", "Monitor data", "3 Summary",
+            "List of figures",
+            "Figure 1. Values are hourly averages.",
+            "Figure 2. (a) Hourly ozone at Newark; (b) Daily PM2.5 at Camden.",
+            "Figure 3. (a) Monitors near Newark.",
+            "List of tables", "Table 1.",
+            "",
+        ])
+        styles = {p.text: p.style.name for p in doc.paragraphs[start:start + 12] if p.style is not None}
+        self.assertEqual((styles["1 Introduction"], styles["Monitor data"]), ("TOC 1", "TOC 2"))
+        self.assertEqual(styles["Figure 1. Values are hourly averages."], "Table of Figures")
+        # Each list is one field: begun in its first entry, ended in its last; Word is not asked to update on open.
+        contents = doc.paragraphs[start + 1:start + 5]
+        kinds = [[c.get(qn("w:fldCharType")) for c in p._p.iter(qn("w:fldChar"))] for p in contents]
+        self.assertEqual(kinds, [["begin", "separate"], [], [], ["end"]])
+        self.assertIsNone(doc.settings.element.find(qn("w:updateFields")))
+        self.assertFalse([c for c in doc.element.body.iter(qn("w:fldChar")) if c.get(qn("w:dirty"))])
+        self.assertFalse([t for t in all_texts(data) if "Update" in t])
+
+    async def test_an_empty_list_is_left_out(self):
+        intro = section("intro", "Introduction", 0)
+        body = SectionBody(content=(para(text("Words only.")),))
+        data = await render_docx(self.document, [intro], {intro.id: revision(intro, body)}, user_id=USER, reader=self.reader)
+        texts = paragraph_texts(data)
+        self.assertEqual(texts[:3], ["Exceptional event demonstration", "Contents", "1 Introduction"])
+        self.assertNotIn("List of figures", texts)
+        self.assertNotIn("List of tables", texts)
+
+    async def test_margins_are_an_inch_so_the_text_is_six_and_a_half_inches_wide(self):
+        doc = open_docx(io.BytesIO(await self.render()))
+        for page in doc.sections:
+            self.assertEqual(
+                {page.left_margin, page.right_margin, page.top_margin, page.bottom_margin}, {Inches(1)},
+            )
+            self.assertEqual(page.page_width - page.left_margin - page.right_margin, Inches(6.5))
 
     async def test_the_file_opens_from_disk(self):
         data = await self.render()
@@ -322,10 +400,14 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         body = SectionBody(content=(
             # Nodes refuse lone surrogates; a stored chart payload can still carry one.
             para(text("a\x0bb\x0cc\x01d\ufffeef\tg\r\nh")),
-            FigureRef(attrs=FigureAttrs(charts=("chart-odd",), caption="Hourly\x0b values\x02.")),
+            # A panel figure keys its panels by their titles.
+            FigureRef(attrs=FigureAttrs(charts=("chart-odd", "chart-plain"), caption="Hourly\x0b values\x02.")),
             GapNode(attrs=GapAttrs(missing="Smoke\x00 imagery", reason="None \uffff found")),
         ))
-        reader = StoresReader(self.stores, FakeCharts({"chart-odd": {**TIMESERIES, "title": "Ozone\x1b at\ud800 Newark"}}))
+        reader = StoresReader(self.stores, FakeCharts({
+            "chart-odd": {**TIMESERIES, "title": "Ozone\x1b at\ud800 Newark"},
+            "chart-plain": {**TIMESERIES, "title": "Daily"},
+        }))
         document = Document(id=self.document.id, user_id=USER, title="Report\x0b2026\x07",
                             created_at=NOW, updated_at=NOW)
 
@@ -335,8 +417,7 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(texts[0], "Report\n2026")
         self.assertIn("1 Introduction", texts)
         self.assertIn("a\nb\ncdef\tg\nh", texts)
-        self.assertIn("Figure 1. Ozone at Newark. Hourly\n values.", texts)
-        self.assertIn("Missing: Smoke imagery. None  found.", texts)
+        self.assertIn("Figure 1. (a) Ozone at Newark; (b) Daily. Hourly\n values.", texts)
 
     async def test_a_tall_picture_is_scaled_to_fit_the_page_keeping_its_shape(self):
         image = io.BytesIO()

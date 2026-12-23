@@ -9,13 +9,30 @@ with python-docx off the event loop.
 
 A figure of several charts is a panel figure: its panels sit two across in a
 borderless table, labelled (a), (b) and so on, under one caption; maps of one
-kind share an extent. Captions name the chart or table, then its lineage
-(``captions.lineage``), then the writer's sentence.
+kind share an extent, and their shared key spans the table's last row.
+Captions are ``resolve.figure_caption`` and
+``resolve.table_caption``: the lineage's what, where and when, the writer's
+sentence, then the source.
+
+A table with no rows is left out, caption and number too. A wide table's
+daily values print after the last section, in a landscape "Appendix A. Daily
+values", in parts that fit the page, its header row repeated on each page.
+
+Notes for reviewers stay in the document view: a gap prints nothing, a
+typed number prints as plain text, and no section carries the typed-number
+notice. A section with nothing to print (``resolve.prints``) is left out,
+heading and number too.
 
 Section, figure, table and contents numbers are computed here and never
-stored. The contents and the lists of figures and tables are Word TOC fields,
-and each caption number is a SEQ field whose cached result is the computed
-number, so the file reads correctly before Word updates its fields.
+stored. The contents and the lists of figures and tables are Word TOC fields
+whose cached result is their entries, written here, so they read correctly
+when the file opens and Word adds page numbers when its fields are updated; a
+list with no entries is left out. Each caption number is a SEQ field whose
+cached result is the computed number, an appendix table's restarting at 1
+after its letter, so Word lists it too; the caption of a continued part holds
+no field, so its table is listed once. Nothing asks Word to update fields on
+open. With python-docx's default template the margins are 1 in all round, so
+the text is TEXT_WIDTH_IN wide.
 
 A finding, section or chart that cannot be found renders as a visible notice;
 rendering never fails on stale references. Every string written passes
@@ -34,7 +51,9 @@ from typing import Any
 
 from docx import Document as open_docx
 from docx.document import Document as DocxDocument
-from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
+from docx.enum.section import WD_ORIENT, WD_SECTION
+from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK, WD_COLOR_INDEX
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls
 from docx.oxml.ns import qn
@@ -44,7 +63,6 @@ from docx.table import _Cell
 from docx.text.paragraph import Paragraph as DocxParagraph
 from docx.text.run import Run as DocxRun
 
-from tta_backend.documents.checks import flagged_numbers
 from tta_backend.documents.model import Document, Revision, Section
 from tta_backend.documents.numbers import format_value
 from tta_backend.documents.nodes import (
@@ -61,27 +79,37 @@ from tta_backend.documents.nodes import (
     TableRef,
     Text,
 )
-from tta_backend.documents.print_figures import Extent, print_png
+from tta_backend.documents.print_figures import TEXT_WIDTH_IN, Frame, print_png
 from tta_backend.documents.resolve import (
+    APPENDIX_LETTER,
+    APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
     STORED_COPY_NOTICE,
-    UNVERIFIED_NOTE,
     ChartSource,
+    Panel,
     RenderReader,
     Resolved,
     ResolvedFigure,
+    ResolvedTable,
     StoresReader,
     TableSource,
+    appendix_captions,
+    appendix_entry,
     bodies,
-    caption_tail,
+    figure_caption,
+    figure_entry,
     finding_pollutant,
+    has_daily,
+    is_empty,
     letter,
-    panel_titles,
     pollutant_named,
     resolve,
+    section_numbers,
+    table_caption,
+    table_entry,
     undrawn,
-    with_period,
+    word_sections,
 )
 from tta_backend.documents.report_tables import ReportCell, ReportTable
 
@@ -90,28 +118,28 @@ logger = logging.getLogger(__name__)
 CONTENTS_TITLE = "Contents"
 FIGURES_TITLE = "List of figures"
 TABLES_TITLE = "List of tables"
-FIELD_PLACEHOLDER = "Update this field in Word (right-click, Update Field) to fill it in."
 TOC_INSTRUCTION = 'TOC \\o "1-3" \\h \\z \\u'
 FIGURES_INSTRUCTION = 'TOC \\h \\z \\c "Figure"'
 TABLES_INSTRUCTION = 'TOC \\h \\z \\c "Table"'
 SEQ_INSTRUCTION = "SEQ Figure \\* ARABIC"
 TABLE_SEQ_INSTRUCTION = "SEQ Table \\* ARABIC"
+# The first appendix table's number, which restarts the count.
+APPENDIX_SEQ_INSTRUCTION = f"{TABLE_SEQ_INSTRUCTION} \\r 1"
 # A notice's shading and border, light enough to print.
 _NOTICE_FILL = "F2F2F2"
-_GAP_FILL = "FFF2CC"
 _BORDER_COLOR = "7F7F7F"
+# The margins set on python-docx's default template, whose own are 1.25 in at the sides.
+_MARGIN = Inches(1)
+# The styles of the contents' entries by heading level, and of the lists of figures and tables, as Word names them.
+_TOC_STYLES = {1: "TOC 1", 2: "TOC 2", 3: "TOC 3"}
+_FIGURES_STYLE = "Table of Figures"
+_TOC_INDENT = Inches(0.2)
 # A report table's header shading, and an exceedance cell's.
 _HEADER_FILL = "D9D9D9"
 _EXCEEDANCE_FILL = "F4B183"
 _TABLE_FONT = Pt(8)
 
 # The elements the schema puts after each one inserted, so it goes in its place.
-_AFTER_UPDATE_FIELDS = (
-    "w:hdrShapeDefaults", "w:footnotePr", "w:endnotePr", "w:compat", "w:docVars", "w:rsids", "m:mathPr",
-    "w:attachedSchema", "w:themeFontLang", "w:clrSchemeMapping", "w:doNotIncludeSubdocsInStats",
-    "w:doNotAutoCompressPictures", "w:forceUpgrade", "w:captions", "w:readModeInkLockDown", "w:smartTagType",
-    "sl:schemaLibrary", "w:shapeDefaults", "w:doNotEmbedSmartTags", "w:decimalSymbol", "w:listSeparator",
-)
 _AFTER_SHD = (
     "w:tabs", "w:suppressAutoHyphens", "w:kinsoku", "w:wordWrap", "w:overflowPunct", "w:topLinePunct",
     "w:autoSpaceDE", "w:autoSpaceDN", "w:bidi", "w:adjustRightInd", "w:snapToGrid", "w:spacing", "w:ind",
@@ -148,11 +176,15 @@ def _element(tag: str, **attrs: str) -> Any:
     return element
 
 
-def _field_char(paragraph: DocxParagraph, kind: str, *, dirty: bool = False) -> None:
-    attrs = {"fldCharType": kind}
-    if dirty:
-        attrs["dirty"] = "true"
-    paragraph.add_run()._r.append(_element("w:fldChar", **attrs))
+def _field_char(paragraph: DocxParagraph, kind: str) -> None:
+    paragraph.add_run()._r.append(_element("w:fldChar", fldCharType=kind))
+
+
+def _field_code(paragraph: DocxParagraph, instruction: str) -> None:
+    code = _element("w:instrText")
+    code.set(qn("xml:space"), "preserve")
+    code.text = clean_text(f" {instruction} ")
+    paragraph.add_run()._r.append(code)
 
 
 def clean_text(text: str) -> str:
@@ -173,24 +205,38 @@ def _paragraph(doc: DocxDocument, text: str = "", style: str | None = None) -> D
     return paragraph
 
 
-def add_field(paragraph: DocxParagraph, instruction: str, result: str, *, dirty: bool = False) -> DocxRun:
+def add_field(paragraph: DocxParagraph, instruction: str, result: str) -> DocxRun:
     """A complex field: its code, then ``result`` as the value shown until Word updates it."""
-    _field_char(paragraph, "begin", dirty=dirty)
-    code = _element("w:instrText")
-    code.set(qn("xml:space"), "preserve")
-    code.text = clean_text(f" {instruction} ")
-    paragraph.add_run()._r.append(code)
+    _field_char(paragraph, "begin")
+    _field_code(paragraph, instruction)
     _field_char(paragraph, "separate")
     shown = _run(paragraph, result)
     _field_char(paragraph, "end")
     return shown
 
 
-def _update_fields_on_open(doc: DocxDocument) -> None:
-    settings: Any = doc.settings.element
-    if settings.find(qn("w:updateFields")) is not None:
-        return
-    settings.insert_element_before(_element("w:updateFields", val="true"), *_AFTER_UPDATE_FIELDS)
+def _listing(anchor: DocxParagraph, instruction: str, entries: Sequence[tuple[str, str | None]]) -> None:
+    """A field whose cached result is ``entries``, (text, style) each a paragraph, written before ``anchor``: it
+    begins in the first entry's paragraph and ends in the last's, as Word writes a table of contents."""
+    paragraphs = [anchor.insert_paragraph_before(style=style) for _, style in entries]
+    _field_char(paragraphs[0], "begin")
+    _field_code(paragraphs[0], instruction)
+    _field_char(paragraphs[0], "separate")
+    for paragraph, (text, _) in zip(paragraphs, entries, strict=True):
+        _run(paragraph, text)
+    _field_char(paragraphs[-1], "end")
+
+
+def _list_style(doc: DocxDocument, name: str, indent: int = 0) -> str:
+    """``name``, added as a paragraph style on Normal when the template lacks it; Word takes it for its own."""
+    if _style(doc, name) is None:
+        style: Any = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+        normal = _style(doc, "Normal")
+        if normal is not None:
+            style.base_style = doc.styles[normal]
+        style.paragraph_format.left_indent = Emu(indent)
+        style.paragraph_format.space_after = Pt(2)
+    return name
 
 
 def _box(paragraph: DocxParagraph, fill: str) -> None:
@@ -241,7 +287,15 @@ class _Builder:
         self.resolved = resolved
         self.numbers = numbers
         self.figures = 0
+        # Tables numbered so far, and tables of the bodies met so far, numbered or not.
         self.tables = 0
+        self.table_refs = 0
+        # The numbered tables whose daily values print in the appendix, by their number.
+        self.appendix: list[tuple[int, ResolvedTable]] = []
+        # Entries for the contents, by heading level, and for the lists of figures and tables, in order.
+        self.contents: list[tuple[int, str]] = []
+        self.figure_entries: list[str] = []
+        self.table_entries: list[str] = []
         self.width = _text_width(doc)
         self.height = int(_text_height(doc) * _PICTURE_HEIGHT_SHARE)
         self.normal = _style(doc, "Normal")
@@ -253,8 +307,6 @@ class _Builder:
                 marks = {m.type for m in node.marks}
                 run.bold = True if "bold" in marks else None
                 run.italic = True if "italic" in marks else None
-                if "unverified" in marks:
-                    run.font.highlight_color = WD_COLOR_INDEX.YELLOW
             elif isinstance(node, FindingRef):
                 key = (node.attrs.run_id, node.attrs.name)
                 shown = self.resolved.findings.get(key)
@@ -274,7 +326,10 @@ class _Builder:
     def body(self, body: SectionBody) -> None:
         for block in body.content:
             if isinstance(block, Heading):
-                self.inlines(self.doc.add_paragraph(style=_style(self.doc, f"Heading {block.attrs.level}")), block.content)
+                heading = self.doc.add_paragraph(style=_style(self.doc, f"Heading {block.attrs.level}"))
+                self.inlines(heading, block.content)
+                if block.attrs.level in _TOC_STYLES:
+                    self.contents.append((block.attrs.level, heading.text))
             elif isinstance(block, Paragraph):
                 self.inlines(self.doc.add_paragraph(style=self.normal), block.content)
             elif isinstance(block, BulletList):
@@ -288,7 +343,8 @@ class _Builder:
             elif isinstance(block, ExternalFigure):
                 _notice(self.doc, EXTERNAL_FIGURE_PLACEHOLDER)
             elif isinstance(block, GapNode):
-                self.gap(block)
+                # A note for reviewers, shown in the document view only.
+                continue
 
     def items(self, block: BulletList | OrderedList, style_name: str, *, restart: bool) -> None:
         style = _style(self.doc, style_name)
@@ -320,7 +376,6 @@ class _Builder:
     def figure(self, block: FigureRef) -> None:
         figure = self.resolved.figures[self.figures]
         self.figures += 1
-        titles = panel_titles(figure.panels)
         if len(figure.panels) > 1:
             self.panels(figure)
         else:
@@ -333,7 +388,8 @@ class _Builder:
         caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
         _run(caption, "Figure ")
         add_field(caption, SEQ_INSTRUCTION, str(self.figures))
-        _run(caption, caption_tail(["; ".join(titles)] if titles else [], figure.lineage, block.attrs.caption))
+        _run(caption, figure_caption(figure, block.attrs.caption))
+        self.figure_entries.append(f"Figure {self.figures}{figure_entry(figure, block.attrs.caption)}")
 
     def panels(self, figure: ResolvedFigure) -> None:
         """The panels two across in a borderless table, each labelled (a), (b), ... above its picture."""
@@ -366,48 +422,114 @@ class _Builder:
                 _run(picture, f"Figure not drawn: the image of {panel.artifact_id} could not be read.").italic = True
                 continue
             _fit_height(shape, self.height)
+        if figure.key is not None:
+            self.key(table, figure.key)
         # The caption stays on the page of the panels' last row.
         for cell in table.rows[-1].cells:
             for paragraph in cell.paragraphs:
                 paragraph.paragraph_format.keep_with_next = True
 
+    def key(self, table: Any, key: Panel) -> None:
+        """The panels' shared key in a last row spanning the table, at its drawn width."""
+        row = table.add_row()
+        _row_property(row, "w:cantSplit")
+        cells = row.cells
+        cell = cells[0].merge(cells[-1])
+        paragraph = cell.paragraphs[0]
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        if key.png is None:
+            _run(paragraph, "Key not drawn.").italic = True
+            return
+        try:
+            paragraph.add_run().add_picture(io.BytesIO(key.png), width=Emu(min(self.width, int(Inches(TEXT_WIDTH_IN)))))
+        except Exception as exc:
+            logger.warning("document_picture_failed", extra={"_error": type(exc).__name__})
+            _run(paragraph, "Key not drawn.").italic = True
+
     def table(self, block: TableRef) -> None:
-        shown = self.resolved.tables[self.tables]
+        shown = self.resolved.tables[self.table_refs]
+        self.table_refs += 1
+        if is_empty(shown):
+            return
         self.tables += 1
+        appendix_number: int | None = None
+        if has_daily(shown):
+            self.appendix.append((self.tables, shown))
+            appendix_number = len(self.appendix)
         caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
         caption.paragraph_format.keep_with_next = True
         _run(caption, "Table ")
         add_field(caption, TABLE_SEQ_INSTRUCTION, str(self.tables))
-        titles = [shown.title] if shown.title else []
-        _run(caption, caption_tail(titles, shown.lineage, block.attrs.caption))
+        _run(caption, table_caption(shown, block.attrs.caption, appendix_number))
+        self.table_entries.append(f"Table {self.tables}{table_entry(shown, block.attrs.caption)}")
         if shown.report is None:
             _notice(self.doc, f"Table not available: table {shown.table_id} was not found.")
             return
-        if not shown.report.rows:
-            _notice(self.doc, "The table has no rows.")
-        else:
-            self.report(shown.report)
+        self.report(shown.report)
         if shown.notice:
             _notice(self.doc, shown.notice)
 
     def report(self, report: ReportTable) -> None:
-        """A report table: header and units rows repeated on each page, exceedances bold and shaded."""
+        """A report table: its header row repeated on each page, exceedances bold and shaded."""
         table = self.doc.add_table(rows=0, cols=len(report.headers))
         grid = _style(self.doc, "Table Grid")
         if grid is not None:
             table.style = grid
-        heads = [tuple(report.headers)] + ([tuple(report.units)] if report.units is not None else [])
-        for depth, texts in enumerate(heads):
-            row = table.add_row()
-            _row_property(row, "w:cantSplit")
-            _row_property(row, "w:tblHeader")
-            for cell, text in zip(_cells(row, table), texts, strict=True):
-                _shade(cell, _HEADER_FILL)
-                run = _run(cell.paragraphs[0], text)
-                run.font.size = _TABLE_FONT
-                run.bold = True if depth == 0 else None
-                run.italic = True if depth > 0 else None
+        row = table.add_row()
+        _row_property(row, "w:cantSplit")
+        _row_property(row, "w:tblHeader")
+        for cell, text in zip(_cells(row, table), report.headers, strict=True):
+            _shade(cell, _HEADER_FILL)
+            run = _run(cell.paragraphs[0], text)
+            run.font.size = _TABLE_FONT
+            run.bold = True
         _append_rows(table, report.rows)
+
+    def appendix_entries(self) -> list[str]:
+        """The appendix tables' entries in the list of tables, which follow the body's."""
+        return [appendix_entry(shown, number, index) for index, (number, shown) in enumerate(self.appendix, start=1)]
+
+    def front_matter(self, anchor: DocxParagraph) -> None:
+        """The contents and the lists of figures and tables, before ``anchor``, each left out when empty."""
+        heading = _style(self.doc, "TOC Heading") or _style(self.doc, "Heading 1")
+        contents = [(text, _list_style(self.doc, _TOC_STYLES[level], int(_TOC_INDENT) * (level - 1))) for level, text in self.contents]
+        if self.appendix:
+            contents.append((APPENDIX_TITLE, _list_style(self.doc, _TOC_STYLES[1])))
+        tables = [*self.table_entries, *self.appendix_entries()]
+        for title, instruction, entries in (
+            (CONTENTS_TITLE, TOC_INSTRUCTION, contents),
+            (FIGURES_TITLE, FIGURES_INSTRUCTION, [(e, _list_style(self.doc, _FIGURES_STYLE)) for e in self.figure_entries]),
+            (TABLES_TITLE, TABLES_INSTRUCTION, [(e, _list_style(self.doc, _FIGURES_STYLE)) for e in tables]),
+        ):
+            if entries:
+                anchor.insert_paragraph_before(clean_text(title), style=heading)
+                _listing(anchor, instruction, entries)
+
+    def appendix_section(self) -> None:
+        """The daily values of wide tables, after the last section on landscape pages: per table, its parts
+        each under a caption."""
+        if not self.appendix:
+            return
+        section = self.doc.add_section(WD_SECTION.NEW_PAGE)
+        section.orientation = WD_ORIENT.LANDSCAPE
+        width, height = section.page_width, section.page_height
+        if width is not None and height is not None and width < height:
+            section.page_width, section.page_height = height, width
+        _paragraph(self.doc, APPENDIX_TITLE, _style(self.doc, "Heading 1"))
+        for appendix_number, (number, shown) in enumerate(self.appendix, start=1):
+            assert shown.report is not None and shown.report.daily is not None
+            texts = appendix_captions(shown, number, appendix_number)
+            for index, (text, part) in enumerate(zip(texts, shown.report.daily.parts, strict=True)):
+                caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
+                caption.paragraph_format.keep_with_next = True
+                if index == 0:
+                    lead = f"Table {APPENDIX_LETTER}"
+                    _run(caption, lead)
+                    instruction = APPENDIX_SEQ_INSTRUCTION if appendix_number == 1 else TABLE_SEQ_INSTRUCTION
+                    add_field(caption, instruction, str(appendix_number))
+                    text = text.removeprefix(f"{lead}{appendix_number}")
+                _run(caption, text)
+                self.report(part)
 
     def picture(self, png: bytes) -> bool:
         """``png`` at the text width, or shorter to fit the page's height, keeping its shape; False when unreadable."""
@@ -421,15 +543,6 @@ class _Builder:
             return False
         _fit_height(shape, self.height)
         return True
-
-    def gap(self, block: GapNode) -> None:
-        paragraph = self.doc.add_paragraph()
-        label = _run(paragraph, "Missing: ")
-        label.bold = True
-        _run(paragraph, with_period(block.attrs.missing) + " ")
-        reason = _run(paragraph, with_period(block.attrs.reason))
-        reason.italic = True
-        _box(paragraph, _GAP_FILL)
 
 
 def _cell_text_xml(text: str) -> str:
@@ -504,9 +617,13 @@ def _borderless(table: DocxTable) -> None:
 
 
 def _open(template_path: str | Path | None) -> DocxDocument:
-    """The template with its body emptied, keeping its styles and page setup; python-docx's default without one."""
+    """The template with its body emptied, keeping its styles and page setup; python-docx's default without one,
+    with 1 in margins."""
     if template_path is None:
-        return open_docx()
+        doc = open_docx()
+        for section in doc.sections:
+            section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = _MARGIN
+        return doc
     doc = open_docx(str(template_path))
     body: Any = doc.element.body
     for child in list(body):
@@ -515,43 +632,37 @@ def _open(template_path: str | Path | None) -> DocxDocument:
     return doc
 
 
-def _front_matter(doc: DocxDocument, title: str) -> None:
-    _paragraph(doc, title, _style(doc, "Title"))
-    heading = _style(doc, "TOC Heading") or _style(doc, "Heading 1")
-    _paragraph(doc, CONTENTS_TITLE, heading)
-    add_field(doc.add_paragraph(), TOC_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
-    _paragraph(doc, FIGURES_TITLE, heading)
-    add_field(doc.add_paragraph(), FIGURES_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
-    _paragraph(doc, TABLES_TITLE, heading)
-    add_field(doc.add_paragraph(), TABLES_INSTRUCTION, FIELD_PLACEHOLDER, dirty=True)
-    doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-    _update_fields_on_open(doc)
-
-
 def _build(
     document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision],
     numbers: Mapping[str, int], resolved: Resolved, template_path: str | Path | None,
 ) -> bytes:
     doc = _open(template_path)
-    _front_matter(doc, document.title)
+    _paragraph(doc, document.title, _style(doc, "Title"))
     builder = _Builder(doc, resolved, numbers)
+    # The front matter goes before this page break once the body has given its entries; with no section printed
+    # nothing follows the title, so there is neither.
+    anchor = doc.add_paragraph() if sections else None
+    if anchor is not None:
+        anchor.add_run().add_break(WD_BREAK.PAGE)
     heading = _style(doc, "Heading 1")
     for section in sections:
-        _paragraph(doc, f"{numbers[section.key]} {section.title}", heading)
+        title = _paragraph(doc, f"{numbers[section.key]} {section.title}", heading)
+        builder.contents.append((1, title.text))
         revision = revisions.get(section.id)
         if revision is None:
             _notice(doc, NOT_WRITTEN)
         else:
             builder.body(revision.body)
-            if flagged_numbers(revision.body):
-                _notice(doc, UNVERIFIED_NOTE)
+    if anchor is not None:
+        builder.front_matter(anchor)
+    builder.appendix_section()
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()
 
 
-async def _draw(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> bytes | None:
-    return await print_png(payload, width_in=width_in, extent=extent)
+async def _draw(payload: Mapping[str, Any], width_in: float, frame: Frame) -> bytes | None:
+    return await print_png(payload, width_in=width_in, extent=frame.extent, legend=frame.legend)
 
 
 async def render_docx(
@@ -561,13 +672,13 @@ async def render_docx(
     """The document as .docx bytes.
 
     ``sections`` are the document's sections in order and ``revisions`` each
-    one's current revision by section id. Excluded sections are left out; the
-    rest are numbered 1, 2, 3 by their place among those rendered. Styles are
-    looked up by name in ``template_path``, a .docx, or in python-docx's
-    default document.
+    one's current revision by section id. Excluded sections, and sections with
+    nothing to print, are left out; the rest are numbered 1, 2, 3 by their place
+    among those rendered. Styles are looked up by name in ``template_path``, a
+    .docx, or in python-docx's default document.
     """
-    rendered = [s for s in sections if s.status != "excluded"]
-    numbers = {s.key: index for index, s in enumerate(rendered, start=1)}
+    rendered = word_sections(sections, revisions)
+    numbers = section_numbers(sections, revisions)
     resolved = await resolve(bodies(rendered, revisions), user_id=user_id, reader=reader, draw=_draw)
     return await asyncio.to_thread(_build, document, rendered, revisions, numbers, resolved, template_path)
 

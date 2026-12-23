@@ -11,10 +11,14 @@ result holds no finding, chart or gap (a turn's lookups).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from tta_backend.datasets.printing import printed_finding
+from tta_backend.harness.handles.errors import HandleError
+from tta_backend.harness.handles.model import HandleRecord
+from tta_backend.harness.handles.pollutant import finding_pollutant
 from tta_backend.harness.results import Result
 from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.trace import RunNotFound, TraceEntry
@@ -113,6 +117,30 @@ def _reading(finding: Any) -> dict[str, Any]:
     return read
 
 
+# A finding's printed text by its run id and its place in the run's findings.
+Printed = Mapping[tuple[str, int], str]
+
+
+async def printed_findings(context: RunContext, runs: Sequence[Evidence]) -> dict[tuple[str, int], str]:
+    """Each finding a writer is shown, as the document will print it: at its pollutant's reporting decimals
+    when the handles behind it name one. A handle that cannot be read counts as naming none."""
+    user_id = context.identity.user_id
+    cache: MutableMapping[str, HandleRecord | None] = {}
+
+    async def lookup(handle_id: str) -> HandleRecord | None:
+        try:
+            return await context.storage.handles.get(user_id, handle_id)
+        except HandleError:
+            return None
+
+    printed: dict[tuple[str, int], str] = {}
+    for run in runs:
+        for index, finding in enumerate(run.result.findings[:_MAX_FINDINGS]):
+            pollutant = await finding_pollutant(finding, lookup, cache)
+            printed[(run.run_id, index)] = printed_finding(finding.value, finding.unit, pollutant)
+    return printed
+
+
 def _common(evidence: Evidence, interpretation_chars: int) -> dict[str, Any]:
     result = evidence.result
     view: dict[str, Any] = {"run_id": evidence.run_id, "mode": evidence.mode_label, "status": evidence.status}
@@ -148,14 +176,27 @@ def outline_view(evidence: Evidence, artifacts: Mapping[str, DeskArtifact] | Non
     return view
 
 
-def writer_view(evidence: Evidence, artifacts: Mapping[str, DeskArtifact]) -> dict[str, Any]:
-    """A run as the section writer reads it: each finding with what to cite it by and what it says, and
-    its figures and tables in the result's order. A chart or table the desk did not describe is left out."""
+def writer_view(
+    evidence: Evidence, artifacts: Mapping[str, DeskArtifact], printed: Printed | None = None,
+) -> dict[str, Any]:
+    """A run as the section writer reads it: each finding with what to cite it by, what it says and the text
+    it prints as, and its figures and tables in the result's order. A chart or table the desk did not describe
+    is left out.
+
+    ``printed`` holds findings' texts as ``printed_findings`` gives them. A finding it lacks prints here
+    without a pollutant's reporting decimals, so the writer sees its shape but not always its final decimals.
+    """
     view = _common(evidence, _WRITER_INTERPRETATION_CHARS)
     findings = evidence.result.findings[:_MAX_FINDINGS]
     if findings:
+        shown = printed or {}
         view["findings"] = [
-            {"cite": {"run_id": evidence.run_id, "name": f.name}, **_reading(f)} for f in findings
+            {
+                "cite": {"run_id": evidence.run_id, "name": f.name},
+                **_reading(f),
+                "prints": shown.get((evidence.run_id, index)) or printed_finding(f.value, f.unit),
+            }
+            for index, f in enumerate(findings)
         ]
     described = [artifacts[i] for i in dict.fromkeys(evidence.result.charts) if i in artifacts]
     figures = [

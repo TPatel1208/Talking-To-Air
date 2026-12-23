@@ -14,6 +14,7 @@ from docx import Document as open_docx
 from tests.test_harness_sources_airnow import KEY as AIRNOW_KEY
 from tests.test_harness_sources_airnow import NOW as AIRNOW_NOW
 from tests.test_harness_workflow_packs_run import EDL_SECRET, PackRun, use_airnow_fakes
+from tta_backend.datasets.printing import printed_unit
 from tta_backend.datasets.standards import load_standards, truncate_to_reporting_precision
 from tta_backend.documents.checks import StoreReferenceReader
 from tta_backend.documents.model import Document, DocumentStore, Section
@@ -218,10 +219,12 @@ def corrupted_body(runs: RecordedRuns) -> SectionBody:
 
 
 def printed(result: Result, name: str, pollutant: str) -> str:
-    """A finding as the export prints it: truncated to the pollutant's reporting decimals, with its unit."""
+    """A finding as the export prints it: truncated to the pollutant's reporting decimals, with its unit as printed
+    ("µg/m³" for "ug/m3")."""
     [found] = [f for f in result.findings if f.name == name]
+    assert found.unit is not None
     decimals = load_standards()[pollutant].decimals
-    return f"{truncate_to_reporting_precision(pollutant, float(found.value)):.{decimals}f} {found.unit}"
+    return f"{truncate_to_reporting_precision(pollutant, float(found.value)):.{decimals}f} {printed_unit(found.unit)}"
 
 
 async def check_refusals(test: unittest.TestCase, service: DocumentService, store: DocumentStore, runs: RecordedRuns, report: Report) -> None:
@@ -260,7 +263,8 @@ async def check_export(
         doc = open_docx(str(path))
     texts = [p.text for p in doc.paragraphs]
     headings = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Heading 1"]
-    test.assertEqual(headings[-3:], ["1 Introduction", f"2 {MONITORING_TITLE}", f"3 {GAP_TITLE}"])
+    # The gap section holds only a note for reviewers, so the Word file leaves it out.
+    test.assertEqual(headings, ["1 Introduction", f"2 {MONITORING_TITLE}"])
 
     ozone_decimals, pm_decimals = load_standards()["o3"].decimals, load_standards()["pm25"].decimals
     test.assertEqual((ozone_decimals, pm_decimals), (3, 1))
@@ -276,14 +280,14 @@ async def check_export(
 
     test.assertEqual(len(doc.inline_shapes), 2)
     captions = [p.text for p in doc.paragraphs if p.style is not None and p.style.name == "Caption"]
-    # Each caption: the chart's title, its lineage, then the writer's sentence.
+    # Each caption: its lineage's what, where and when, the writer's sentence, then the source; no chart title.
     test.assertEqual(captions, [
-        "Figure 1. Ozone concentration over New Jersey. Ozone concentration at 5 monitors, New Jersey, "
-        "November 25, 2026. Source: AirNow (preliminary). One line per monitor.",
-        "Figure 2. PM2.5 concentration over New Jersey. PM2.5 concentration at 9 monitors, New Jersey, "
-        "November 25, 2026. Source: AirNow (preliminary).",
+        "Figure 1. Ozone concentration at 5 monitors, New Jersey, November 25, 2026. One line per monitor. "
+        "Source: AirNow (preliminary).",
+        "Figure 2. PM2.5 concentration at 9 monitors, New Jersey, November 25, 2026. Source: AirNow (preliminary).",
     ])
     test.assertIn("described further in Section 1.", text)
-    test.assertIn(f"Missing: {GAP_MISSING}. {GAP_REASON}", texts)
+    test.assertNotIn(GAP_TITLE, text)
+    test.assertNotIn(GAP_REASON, text)
     test.assertIn("PM2.5", text)
     test.assertIn("25 November 2026", text)

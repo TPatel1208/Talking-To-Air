@@ -8,7 +8,7 @@ draws as maps; any other table is refused in a figure. Model-written text may no
 than dates, years, times of day, the names in ``ALLOWED_NUMERIC_NAMES`` and a
 NAAQS's own numbers (its level with its unit, said of a standard, and the
 percentile and years of its form), nor write counts from two up as words, nor repeat a finding's unit just
-after its reference, which prints the unit itself, nor leave a top-level
+after its reference when the reference prints it (``datasets.printing.shown_unit``), nor leave a top-level
 paragraph without a sentence's last mark.
 A model may mark a paragraph ``edited`` only by carrying a person's paragraph
 through unchanged from the section's current revision.
@@ -23,6 +23,7 @@ from functools import lru_cache
 from itertools import pairwise
 from typing import Any, Literal, Protocol
 
+from tta_backend.datasets.printing import shown_unit
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import ArtifactInfo, describe, is_map_table
 from tta_backend.documents.model import AuthorKind, Section
@@ -285,8 +286,8 @@ _UNIT_WINDOW = 3
 
 
 def _unit_key(word: str) -> str:
-    """A unit or word compared loosely: case, micro signs, superscript 3 and a plural s ignored."""
-    key = word.lower().replace("µ", "u").replace("μ", "u").replace("³", "3").strip("()[]{}\"'“”‘’.,;:!?")
+    """A unit or word compared loosely: case, micro signs, superscripts 2 and 3 and a plural s ignored."""
+    key = word.lower().replace("µ", "u").replace("μ", "u").replace("³", "3").replace("²", "2").strip("()[]{}\"'“”‘’.,;:!?")
     return key[:-1] if len(key) > 1 and key.endswith("s") else key
 
 
@@ -328,8 +329,8 @@ async def drop_repeated_units(
             key = (run_id, finding.name)
             if key in seen:
                 units.pop(key, None)
-            elif finding.unit:
-                units[key] = finding.unit
+            elif shown := shown_unit(finding.value, finding.unit):
+                units[key] = shown
             seen.add(key)
     if not units:
         return body
@@ -742,14 +743,14 @@ def _check_unit_after(
 ) -> list[CheckFailure]:
     result = results.get(node.attrs.run_id)
     found = [f for f in result.findings if f.name == node.attrs.name] if result is not None else []
-    if len(found) != 1 or not found[0].unit:
+    unit = shown_unit(found[0].value, found[0].unit) if len(found) == 1 else ""
+    if not unit:
         return []
     following: list[str] = []
     for later in container.content[n + 1:]:
         if not isinstance(later, Text):
             break
         following.append(later.text)
-    unit = found[0].unit
     if not repeats_unit(unit, "".join(following)):
         return []
     after = "".join(following)

@@ -92,8 +92,10 @@ class ReviewTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(heading, PrintedBlock(text="Monitors"))
         self.assertEqual(paragraph.text, "We found 12 monitors, see Section 2 and Section 3.")
         self.assertEqual(figure.text, shown_first["blocks"][2]["caption"])
-        self.assertTrue(figure.text.startswith("Figure 1. "))
-        self.assertTrue(figure.text.endswith("Colours are AQI categories."))
+        self.assertEqual(figure.text, (
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Colours are AQI categories. "
+            "Source: EPA AQS (preliminary)."
+        ))
         self.assertEqual(table.text, shown_first["blocks"][4]["caption"])
         self.assertTrue(table.text.startswith("Table 1. "))
         self.assertEqual(gap.text, "Missing: Satellite NO2. No granules covered the area.")

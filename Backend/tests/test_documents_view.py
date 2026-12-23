@@ -20,12 +20,15 @@ from tests.test_documents_render_print import (
     Tables,
     all_texts,
     captions,
+    empty_table,
     exceedance_frame,
+    line_table,
     map_table,
     section,
     small_png,
 )
 from tta_backend.documents import view
+from tta_backend.documents.resolve import LEFT_OUT_NOTE
 from tta_backend.documents.model import (
     Comment,
     Document,
@@ -44,6 +47,8 @@ from tta_backend.documents.nodes import (
     FindingRef,
     GapAttrs,
     GapNode,
+    Heading,
+    HeadingAttrs,
     MarkNode,
     Paragraph,
     SectionAttrs,
@@ -222,12 +227,66 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
                                              "title": "Ozone 8-hour by AQI category, New Jersey", "problem": None}])
         self.assertEqual([p["label"] for p in panels["panels"]], ["(a)", "(b)"])
         self.assertNotIn("image", single["panels"][0])
-        self.assertTrue(panels["caption"].startswith("Figure 2. Ozone 8-hour by AQI category, New Jersey: (a) July 15; (b) July 16."))
+        # Lineage, the writer's sentence, then the source; no chart or table title, and dates in prose.
+        self.assertEqual(single["caption"], (
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Colours are AQI categories. "
+            "Source: EPA AQS (preliminary)."
+        ))
+        self.assertEqual(table["caption"], (
+            "Table 1. Ozone MDA8, New Jersey, July 15–17, 2026. Standard: 0.070 ppm (8-hour). Source: EPA AQS (preliminary)."
+        ))
+        self.assertEqual(panels["caption"], (
+            "Figure 2. Ozone MDA8 at 3 monitors, New Jersey, July 15–16, 2026. (a) July 15; (b) July 16. "
+            "Source: EPA AQS (preliminary)."
+        ))
         self.assertEqual(table["number"], 1)
         self.assertEqual(len(table["rows"]), 250)
         self.assertIsNone(table["problem"])
         self.assertTrue(any(cell["emphasis"] for row in table["rows"] for cell in row))
         self.assertEqual(table["headers"][0], "Date")
+        self.assertNotIn("units", table)
+
+    async def test_a_writer_sentence_repeating_a_title_or_the_lineage_is_left_out_in_word_and_view(self):
+        blocks = (
+            TableRef(attrs=TableAttrs(table="tbl_000000000003", caption="Days above the ozone NAAQS!")),
+            FigureRef(attrs=FigureAttrs(
+                charts=("tbl_000000000001",), caption="ozone MDA8 at 3 monitors, New Jersey, July 15-17, 2026",
+            )),
+        )
+        table, figure = (await self.view_of(*blocks))["sections"][0]["blocks"]
+        sections, revisions = self.revision(*blocks)
+        with mock.patch("tta_backend.documents.render_docx.print_png", self._png):
+            exported = captions(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        self.assertEqual([table["caption"], figure["caption"]], exported)
+        self.assertEqual(exported, [
+            "Table 1. Ozone MDA8, New Jersey, July 15–17, 2026. Standard: 0.070 ppm (8-hour). Source: EPA AQS (preliminary).",
+            "Figure 1. Ozone MDA8 at 3 monitors, New Jersey, July 15–17, 2026. Source: EPA AQS (preliminary).",
+        ])
+
+    async def test_findings_print_the_same_legible_text_in_word_and_view(self):
+        run_id = new_run_id()
+        await self.stores.results.put(USER, Result(
+            status="done", mode=Mode.exploratory(), trace_id=run_id,
+            findings=(
+                Finding(name="days", value="2024-06-03, 2024-06-04, 2024-06-20, 2024-06-21, 2024-06-26", unit="date",
+                        source_handle=self.summary.id),
+                Finding(name="exceedances", value=11, unit="count", source_handle=self.summary.id),
+                Finding(name="area", value=138940.5, unit="km2", source_handle=self.summary.id),
+            ),
+        ))
+        blocks = (Paragraph(content=(
+            Text(text="Exceedances on "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="days")),
+            Text(text=" numbered "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="exceedances")),
+            Text(text=" over "), FindingRef(attrs=FindingAttrs(run_id=run_id, name="area")), Text(text="."),
+        )),)
+        [paragraph] = (await self.view_of(*blocks))["sections"][0]["blocks"]
+        sections, revisions = self.revision(*blocks)
+        exported = all_texts(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        printed = "".join(part["text"] for part in paragraph["content"])
+        self.assertEqual(printed, "Exceedances on June 3, 4, 20, 21 and 26, 2024 numbered 11 over 138,941 km².")
+        self.assertIn(printed, exported)
 
     async def test_a_missing_table_or_chart_is_a_visible_problem(self):
         shown = await self.view_of(
@@ -267,6 +326,50 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["label"] for p in found["panels"]], ["(a)", "(b)", "(c)"])
         self.assertEqual([p["image"] is not None for p in found["panels"]], [True, True, False])
         self.assertEqual(found["panels"][2]["problem"], "Figure not available: chart_gone was not found.")
+        # The maps' shared key comes with them, as the Word file draws it below the panels.
+        self.assertTrue(found["key"]["image"].startswith("data:image/png;base64,"))
+
+    async def test_maps_are_framed_to_their_area_and_share_one_key(self):
+        drawn: list[tuple[str | None, dict[str, Any]]] = []
+
+        async def record(payload: Any, **kwargs: Any) -> bytes:
+            drawn.append((payload.get("type"), kwargs))
+            return small_png()
+
+        with mock.patch("tta_backend.documents.view.print_png", record):
+            single = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",))))
+            panels = await self.figure(FigureRef(attrs=FigureAttrs(charts=("tbl_000000000004", "tbl_000000000005"))))
+        assert single is not None and panels is not None
+        self.assertIsNone(single["key"])
+        (_, alone), (_, first), (_, second), (kind, key) = drawn
+        # Every map covers New Jersey as its lineage records it; a lone map keeps its legend, panels leave theirs
+        # to the key.
+        for how in (alone, first, second):
+            west, east, south, north = how["extent"]
+            self.assertTrue(west < -75.6 and east > -73.9 and south < 38.9 and north > 41.4)
+        self.assertEqual((alone["legend"], first["legend"], second["legend"]), (True, False, False))
+        self.assertEqual((kind, key["dpi"]), ("map_key", view.VIEW_DPI))
+
+    async def test_a_section_of_only_gaps_has_no_number_and_says_it_is_left_out_of_word(self):
+        sec, later = section(), other_section()
+        gaps = Revision(id="rev_" + "1" * 32, section_id=sec.id, version=1, base_version=0,
+                        body=SectionBody(content=(GapNode(attrs=GapAttrs(missing="NO2", reason="No granules")),)),
+                        state="committed", author_kind="writer", run_ids=(), user_id=USER, created_at=NOW)
+        shown = await view.document_view(DOCUMENT, [sec, later], {sec.id: gaps}, user_id=USER, reader=self.reader())
+        first, second = shown["sections"]
+        self.assertEqual((first["number"], first["notice"]), (None, LEFT_OUT_NOTE))
+        self.assertEqual(first["blocks"], [{"type": "gap", "missing": "NO2.", "reason": "No granules."}])
+        self.assertEqual(second["number"], 1)
+
+    async def test_a_section_of_only_headings_and_gaps_has_no_number_in_the_view_as_in_word(self):
+        sections, revisions = self.revision(
+            Heading(attrs=HeadingAttrs(level=2), content=(Text(text="Plumes"),)),
+            GapNode(attrs=GapAttrs(missing="NO2", reason="No granules")),
+        )
+        shown = await view.document_view(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+        first, second = shown["sections"]
+        self.assertEqual((first["number"], first["notice"], second["number"]), (None, LEFT_OUT_NOTE, 1))
+        self.assertEqual([b["type"] for b in first["blocks"]], ["heading", "gap"])
 
     async def test_a_figure_that_failed_to_draw_says_so_and_is_tried_again_next_time(self):
         async def failing(payload: Any, **kwargs: Any) -> bytes | None:
@@ -383,6 +486,89 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
                     suggestion=other,
                 ))
 
+    def two_sections(self, first: Any, second: Any) -> tuple[list[Section], dict[str, Revision]]:
+        sections, revisions = self.revision(first)
+        later = sections[1]
+        revisions[later.id] = Revision(
+            id="rev_" + "2" * 32, section_id=later.id, version=1, base_version=0, body=SectionBody(content=(second,)),
+            state="committed", author_kind="writer", run_ids=(self.run_id,), user_id=USER, created_at=NOW,
+        )
+        return sections, revisions
+
+    async def test_a_wide_table_shows_its_summary_and_its_daily_values_in_the_appendix_as_word_prints_them(self):
+        self.tables["tbl_00000000000a"] = await line_table(self.resolver, self.run_id, 12)
+        blocks = (TableRef(attrs=TableAttrs(table="tbl_00000000000a")),)
+        shown = await self.view_of(*blocks)
+        sections, revisions = self.revision(*blocks)
+        exported = captions(await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader()))
+
+        [summary] = shown["sections"][0]["blocks"]
+        self.assertEqual(summary["headers"], [
+            "Site ID", "Min (ppm)", "Mean (ppm)", "Max (ppm)", "Days with data", "Days above standard",
+        ])
+        self.assertEqual(len(summary["rows"]), 12)
+        self.assertTrue(summary["caption"].endswith("Daily values are in Appendix A, Table A1."))
+        appendix = shown["appendix"]
+        self.assertEqual(appendix["title"], "Appendix A. Daily values")
+        first, second = appendix["tables"]
+        self.assertEqual([summary["caption"], first["caption"], second["caption"]], exported)
+        self.assertEqual((first["label"], second["label"], first["number"]), ("Table A1", "Table A1", None))
+        self.assertEqual(first["headers"], ["Date", *(f"34-021-{i:04d}" for i in range(6))])
+        self.assertEqual(len(first["rows"]), 30)
+        self.assertEqual(first["rows"][0][1], {"text": "0.080", "emphasis": True, "numeric": True})
+
+    async def test_a_document_without_wide_tables_has_no_appendix(self):
+        shown = await self.view_of(TableRef(attrs=TableAttrs(table="tbl_000000000003")))
+        self.assertIsNone(shown["appendix"])
+
+    async def test_an_empty_table_is_a_muted_note_and_takes_no_number(self):
+        self.tables["tbl_00000000000e"] = await empty_table(self.resolver, self.run_id)
+        blocks = (TableRef(attrs=TableAttrs(table="tbl_00000000000e")), TableRef(attrs=TableAttrs(table="tbl_000000000003")))
+        note, table = (await self.view_of(*blocks))["sections"][0]["blocks"]
+        self.assertEqual(note, {
+            "type": "note",
+            "text": "Table left out of the Word file: it has no rows. Ozone concentration, New Jersey, July 15–17, 2026.",
+        })
+        self.assertEqual(table["number"], 1)
+        self.assertTrue(table["caption"].startswith("Table 1. "))
+
+    async def test_tables_after_an_empty_one_are_numbered_alike_in_the_editor_and_suggestions(self):
+        self.tables["tbl_00000000000e"] = await empty_table(self.resolver, self.run_id)
+        self.tables["tbl_00000000000a"] = await line_table(self.resolver, self.run_id, 12)
+        self.tables["tbl_00000000000b"] = await line_table(self.resolver, self.run_id, 3)
+        sections, revisions = self.two_sections(
+            TableRef(attrs=TableAttrs(table="tbl_00000000000a")), TableRef(attrs=TableAttrs(table="tbl_00000000000e")),
+        )
+        later = sections[1]
+        edited = await view.edit_view(sections, revisions, later, user_id=USER, reader=self.reader())
+        self.assertEqual(edited["blocks"], [
+            "Table left out of the Word file: it has no rows. Ozone concentration, New Jersey, July 15–17, 2026.",
+        ])
+
+        pending = self.suggestion(
+            later.id, TableRef(attrs=TableAttrs(table="tbl_00000000000e")), TableRef(attrs=TableAttrs(table="tbl_00000000000b")),
+            base_version=1,
+        )
+        shown = await view.document_view(
+            DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(), suggestions=[pending],
+        )
+        note, table, daily = shown["sections"][1]["suggestions"][0]["blocks"]
+        self.assertEqual(note["type"], "note")
+        # The first section's table is Table 1 with daily values A1, so the suggestion's are Table 2 and A2,
+        # its daily values right after it.
+        self.assertEqual(table["number"], 2)
+        self.assertTrue(table["caption"].endswith("Daily values are in Appendix A, Table A2."))
+        self.assertTrue(daily["caption"].startswith("Table A2. Daily values for Table 2, in ppm."))
+        self.assertEqual([t["label"] for t in shown["appendix"]["tables"]], ["Table A1", "Table A1"])
+
+        edited = await view.edit_view(
+            sections, {**revisions, later.id: dataclasses.replace(pending, version=2, state="committed")}, later,
+            user_id=USER, reader=self.reader(),
+        )
+        self.assertEqual(edited["blocks"][0].split(".")[0], "Table left out of the Word file: it has no rows")
+        self.assertTrue(edited["blocks"][1].startswith("Table 2. "))
+        self.assertTrue(edited["blocks"][1].endswith("Daily values are in Appendix A, Table A2."))
+
     def proposed(self) -> tuple[list[Section], dict[str, Revision], Section]:
         """The first section with a figure, then a hidden proposed section with a finding and a figure, then a
         shown one."""
@@ -445,6 +631,26 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         # The shown section before it has figure 1, so its figure is numbered 2, first in the section.
         self.assertEqual((figure["number"], figure["index"]), (2, 0))
         self.assertEqual(figure["panels"][0]["artifact_id"], "tbl_000000000004")
+
+    async def test_a_proposed_section_numbers_its_tables_as_the_export_would(self):
+        self.tables["tbl_00000000000e"] = await empty_table(self.resolver, self.run_id)
+        self.tables["tbl_00000000000a"] = await line_table(self.resolver, self.run_id, 12)
+        sections, revisions, hidden = self.proposed()
+        first = sections[0]
+        wide = TableRef(attrs=TableAttrs(table="tbl_00000000000a"))
+        revisions[first.id] = dataclasses.replace(revisions[first.id], body=SectionBody(content=(
+            TableRef(attrs=TableAttrs(table="tbl_00000000000e")), wide,
+        )))
+        revisions[hidden.id] = dataclasses.replace(revisions[hidden.id], body=SectionBody(content=(wide,)))
+        shown = await view.document_view(
+            DOCUMENT, sections, revisions, user_id=USER, reader=self.reader(),
+            changes=[self.change("add", hidden.id, after_section_id=first.id)],
+        )
+        table, *daily = shown["changes"][0]["section"]["blocks"]
+        self.assertEqual(table["number"], 2)
+        self.assertTrue(table["caption"].endswith("Daily values are in Appendix A, Table A2."))
+        self.assertEqual([d["label"] for d in daily], ["Table A2", "Table A2"])
+        self.assertEqual([t["label"] for t in shown["appendix"]["tables"]], ["Table A1", "Table A1"])
 
     async def test_a_document_with_no_pending_changes_lists_none(self):
         shown = await self.view_of(Paragraph(content=(Text(text="Written."),)))

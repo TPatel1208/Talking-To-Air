@@ -75,7 +75,6 @@ function normalizeBlock(block) {
         problem: typeof block.problem === 'string' ? block.problem : null,
         notice: typeof block.notice === 'string' ? block.notice : null,
         headers: list(block.headers).map(String),
-        units: Array.isArray(block.units) ? block.units.map(String) : null,
         rows: list(block.rows).map(row => list(row).map(cell => ({
           text: text(cell?.text), emphasis: cell?.emphasis === true, numeric: cell?.numeric === true,
         }))),
@@ -84,6 +83,9 @@ function normalizeBlock(block) {
       return { type: 'gap', missing: text(block.missing), reason: text(block.reason) }
     case 'notice':
       return { type: 'notice', text: text(block.text) }
+    // A line for the reader of the page only, such as a table the Word file leaves out.
+    case 'note':
+      return { type: 'note', text: text(block.text) }
     default:
       return null
   }
@@ -123,7 +125,8 @@ function normalizeSection(section) {
   return {
     id: section.id,
     key: text(section.key),
-    number: Number(section.number) || 0,
+    // Null for a section the Word file leaves out, or one not in the document yet.
+    number: Number.isInteger(section.number) && section.number > 0 ? section.number : null,
     title: text(section.title),
     version: Number.isInteger(section.version) ? section.version : null,
     written: section.written === true,
@@ -255,6 +258,12 @@ export function reviewSummary(review) {
   return `Review found ${count === 1 ? '1 disagreement' : `${count} disagreements`}; the reviewer's comments are on the sections below.`
 }
 
+// The daily values of wide tables, shown after the sections as the Word file prints them; null when none.
+function normalizeAppendix(appendix) {
+  const tables = list(appendix?.tables).map(normalizeBlock).filter(block => block?.type === 'table')
+  return tables.length ? { title: text(appendix.title), tables } : null
+}
+
 // The /view response as the viewer renders it; anything malformed is dropped.
 export function normalizeDocumentView(raw) {
   return {
@@ -266,21 +275,30 @@ export function normalizeDocumentView(raw) {
       .filter(c => c && withId(c) && CHANGE_KINDS.includes(c.kind))
       .map(normalizeChange)
       .filter(c => c.kind !== 'add' || c.section),
+    appendix: normalizeAppendix(raw?.appendix),
     review: normalizeReview(raw?.review),
   }
 }
 
-// One figure's panels: each with its picture as a data URL, or the reason it has none.
+function pngUrl(value) {
+  return typeof value === 'string' && value.startsWith('data:image/png;base64,') ? value : null
+}
+
+// One figure's panels, each with its picture as a data URL or the reason it has none, and the key its maps
+// share, null when each panel keeps its own legend.
 export function normalizeFigure(raw) {
+  const key = raw?.key && typeof raw.key === 'object' ? raw.key : null
+  const keyImage = pngUrl(key?.image)
   return {
     panels: list(raw?.panels).map(panel => {
-      const image = typeof panel?.image === 'string' && panel.image.startsWith('data:image/png;base64,') ? panel.image : null
+      const image = pngUrl(panel?.image)
       return {
         ...normalizePanel(panel),
         image,
         problem: image ? null : (typeof panel?.problem === 'string' ? panel.problem : 'Figure not drawn.'),
       }
     }),
+    key: key ? { image: keyImage, problem: keyImage ? null : (typeof key.problem === 'string' ? key.problem : 'Key not drawn.') } : null,
   }
 }
 

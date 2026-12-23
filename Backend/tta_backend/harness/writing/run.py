@@ -49,8 +49,10 @@ from tta_backend.harness.writing.evidence import (
     DOCUMENT_STEP,
     WRITABLE_STATUSES,
     Evidence,
+    Printed,
     eligible_runs,
     is_document_entries,
+    printed_findings,
 )
 from tta_backend.harness.writing.outline import OUTLINE_STEP, Outline, OutlineSection, propose_outline
 from tta_backend.harness.writing.port import DeskArtifact, DeskSection, DocumentDesk, SectionBusy
@@ -410,9 +412,12 @@ async def fill_section(
         return await gap(RESULTS_MISSING, NOT_FINISHED_REASON.format(reasons=_not_finished(run_ids, runs)))
     listed = ", ".join(run_ids)
     artifacts = await _describe(desk, chosen, f"section {key}", env.run_id)
+    printed = await _printed(env.context, chosen, f"section {key}", env.run_id)
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
-        prompt = writer_prompt(document_title, others, title, guidance, chosen, failures, artifacts)
+        prompt = writer_prompt(
+            document_title, others, title, guidance, chosen, failures, artifacts, printed=printed,
+        )
         draft = await draft_section(
             env, prompt, key=key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,
         )
@@ -441,6 +446,16 @@ async def _describe(desk: DocumentDesk, chosen: Sequence[Evidence], what: str, r
     except Exception as exc:
         # The type name only: an exception's text can carry values or secrets.
         logger.warning("the figures for %s of run %s could not be described: %s", what, run_id, type(exc).__name__)
+        return {}
+
+
+async def _printed(context: RunContext, chosen: Sequence[Evidence], what: str, run_id: str) -> Printed:
+    """The chosen runs' findings as they will print, for ``what``; empty when the handles cannot be read."""
+    try:
+        return await printed_findings(context, chosen)
+    except Exception as exc:
+        # The type name only: an exception's text can carry values or secrets.
+        logger.warning("the findings for %s of run %s could not be printed: %s", what, run_id, type(exc).__name__)
         return {}
 
 

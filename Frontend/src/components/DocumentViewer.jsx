@@ -51,6 +51,9 @@ const noticeStyle = {
   padding: '8px 12px', margin: '10px 0', fontSize: '13px', color: '#404040',
 }
 
+// A line for the page's reader only, quieter than a notice.
+const noteStyle = { fontSize: '12.5px', color: '#7f7f7f', fontStyle: 'italic', margin: '8px 0' }
+
 const captionStyle = { fontSize: '12.5px', color: '#404040', margin: '6px 0 18px', lineHeight: 1.5 }
 
 // Typed numbers and findings, in the Word file's yellow and as a dotted underline.
@@ -78,7 +81,12 @@ function Inlines({ nodes }) {
   })
 }
 
-function FigurePanels({ figure, panels }) {
+// A section's number and title; a section the Word file leaves out has no number.
+function sectionHeading(section) {
+  return section.number ? `${section.number} ${section.title}` : section.title
+}
+
+function FigurePanels({ figure, panels, keyed }) {
   const many = figure.panels.length > 1
   return (
     <div style={{ display: 'grid', gridTemplateColumns: many ? '1fr 1fr' : '1fr', gap: '10px 14px' }}>
@@ -97,6 +105,13 @@ function FigurePanels({ figure, panels }) {
           </div>
         )
       })}
+      {keyed && (
+        <div style={{ gridColumn: '1 / -1' }}>
+          {keyed.image
+            ? <img src={keyed.image} alt={`Key to figure ${figure.number}`} style={{ width: '100%', display: 'block' }} />
+            : <div style={{ ...noticeStyle, margin: 0, fontStyle: 'italic' }}>{keyed.problem}</div>}
+        </div>
+      )}
     </div>
   )
 }
@@ -105,7 +120,7 @@ function FigurePanels({ figure, panels }) {
 function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrollRoot }) {
   const ref = useRef(null)
   const [attempt, setAttempt] = useState(0)
-  const [state, setState] = useState({ attempt: -1, panels: null, error: null })
+  const [state, setState] = useState({ attempt: -1, panels: null, key: null, error: null })
   const drawable = figure.index >= 0 && figure.panels.some(p => !p.problem)
 
   useEffect(() => {
@@ -116,8 +131,8 @@ function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrol
       if (!entries.some(entry => entry.isIntersecting)) return
       observer.disconnect()
       fetchDocumentFigure({ apiBase: API_BASE, documentId, sectionId, index: figure.index, version, suggestion, fetcher: apiFetch })
-        .then(found => { if (alive) setState({ attempt, panels: found.panels, error: null }) })
-        .catch(error => { if (alive) setState({ attempt, panels: null, error: error.message || 'Drawing the figure failed' }) })
+        .then(found => { if (alive) setState({ attempt, panels: found.panels, key: found.key, error: null }) })
+        .catch(error => { if (alive) setState({ attempt, panels: null, key: null, error: error.message || 'Drawing the figure failed' }) })
     }, { root: scrollRoot?.current || null, rootMargin: FIGURE_LOAD_MARGIN })
     observer.observe(element)
     return () => { alive = false; observer.disconnect() }
@@ -137,7 +152,7 @@ function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrol
         )
         : (
           <div style={placeholder ? { minHeight: '240px' } : undefined}>
-            <FigurePanels figure={figure} panels={state.panels} />
+            <FigurePanels figure={figure} panels={state.panels} keyed={state.key} />
           </div>
         )}
       <figcaption style={captionStyle}>{figure.caption}</figcaption>
@@ -147,7 +162,8 @@ function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrol
 
 function TableBlock({ table }) {
   const cell = { border: '1px solid #7f7f7f', padding: '3px 6px', fontSize: '11.5px', whiteSpace: 'nowrap' }
-  const head = { ...cell, background: '#D9D9D9', position: 'sticky', top: 0 }
+  // A header may hold a site's name over its id, on two lines.
+  const head = { ...cell, background: '#D9D9D9', position: 'sticky', top: 0, whiteSpace: 'pre' }
   return (
     <div style={{ margin: '18px 0' }}>
       <div style={{ ...captionStyle, margin: '0 0 6px' }}>{table.caption}</div>
@@ -156,9 +172,6 @@ function TableBlock({ table }) {
           <table style={{ borderCollapse: 'collapse', width: '100%' }}>
             <thead>
               <tr>{table.headers.map((h, i) => <th key={i} style={{ ...head, fontWeight: 700 }}>{h}</th>)}</tr>
-              {table.units && (
-                <tr>{table.units.map((u, i) => <th key={i} style={{ ...head, top: '22px', fontWeight: 400, fontStyle: 'italic' }}>{u}</th>)}</tr>
-              )}
             </thead>
             <tbody>
               {table.rows.map((row, r) => (
@@ -210,6 +223,8 @@ function Block({ block, documentId, sectionId, version, suggestion = null, scrol
       )
     case 'notice':
       return <div style={noticeStyle}>{block.text}</div>
+    case 'note':
+      return <div style={noteStyle}>{block.text}</div>
     default:
       return null
   }
@@ -566,7 +581,7 @@ function DocumentSection({ documentId, section, changes, scrollRoot, note, onCha
   return (
     <section id={sectionAnchor(section.id)} style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
-        <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
+        <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{sectionHeading(section)}</h2>
         {changes.map(change => <ChangePanel key={change.id} documentId={documentId} change={change} scrollRoot={scrollRoot} onChanged={onChanged} />)}
         {editing
           ? (
@@ -628,6 +643,12 @@ function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
         </Fragment>
       ))}
       {ghosts(added.end)}
+      {view.appendix && (
+        <section>
+          <h2 style={{ fontSize: '18px', margin: '28px 0 10px' }}>{view.appendix.title}</h2>
+          {view.appendix.tables.map((table, i) => <TableBlock key={i} table={table} />)}
+        </section>
+      )}
     </article>
   )
 }
@@ -642,7 +663,7 @@ function SectionLink({ section }) {
     <button
       type="button" onClick={() => document.getElementById(sectionAnchor(section.id))?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
       style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', fontWeight: 700, color: '#0f766e', cursor: 'pointer' }}
-    >{section.number} {section.title}</button>
+    >{sectionHeading(section)}</button>
   )
 }
 

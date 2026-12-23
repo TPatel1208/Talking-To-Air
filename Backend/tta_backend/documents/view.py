@@ -1,24 +1,30 @@
 """A document as the app shows it: its sections' blocks as JSON, each figure drawn when the page asks for it.
 
 ``document_view`` gives every section in order, numbered as the Word export
-numbers them, with its blocks: headings, paragraphs and lists whose findings
+numbers them (a section the Word file leaves out has no number and says so),
+with its blocks: headings, paragraphs and lists whose findings
 are their printed values (each naming the run and finding it came from),
 figures with their captions and panels but no pictures, report tables in full,
-gaps and notices. Wordings and captions are the Word export's (``resolve``).
+gaps and notices. Wordings and captions are the Word export's (``resolve``). A
+table with no rows, which the Word file leaves out, is a muted line here and is
+not numbered. A wide table's daily values are under ``appendix``, after the
+sections, in the parts the Word file prints.
 
 Each section also carries its comments and its pending suggestions, a
 suggestion's blocks shown as the section's would be, its figures and tables
-numbered from where the section's own start. The document carries its latest
-consistency review (``review_view``) and its pending structural changes
-(``change_view``), a proposed new section shown as a section would be.
+numbered from where the section's own start; a wide table's daily values follow
+it in the suggestion's blocks. The document carries its latest consistency
+review (``review_view``) and its pending structural changes (``change_view``),
+a proposed new section shown as a suggestion would be.
 
 ``edit_view`` gives one section's stored text for the editor, with what each
 part a person cannot type shows: findings, section references, figures,
 tables and gaps.
 
-``figure_view`` draws one figure's panels at VIEW_DPI, as the page reaches it,
-through a FigureCache so a figure seen again is not drawn again; a figure of a
-suggestion is asked for by the suggestion's id.
+``figure_view`` draws one figure's panels, and the key its maps share, at
+VIEW_DPI, as the page reaches it, through a FigureCache so a figure seen again
+is not drawn again; a figure of a suggestion is asked for by the suggestion's
+id.
 """
 from __future__ import annotations
 
@@ -57,23 +63,34 @@ from tta_backend.documents.nodes import (
     inline_nodes,
     table_refs,
 )
-from tta_backend.documents.print_figures import Extent, print_png
+from tta_backend.documents.print_figures import Frame, print_png
 from tta_backend.documents.report_tables import ReportTable
 from tta_backend.documents.resolve import (
+    APPENDIX_LETTER,
+    APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
+    LEFT_OUT_NOTE,
     NOT_WRITTEN,
     UNVERIFIED_NOTE,
+    Lineage,
     Panel,
     RenderReader,
     Resolved,
+    ResolvedTable,
+    appendix_captions,
     bodies,
-    caption_tail,
-    draw_panels,
+    draw_figure_plan,
+    empty_note,
+    figure_caption,
     figure_sources,
+    has_daily,
+    is_empty,
     letter,
-    panel_titles,
     plan_figure,
+    prints,
     resolve,
+    section_numbers,
+    table_caption,
     unavailable,
     undrawn,
     with_period,
@@ -116,7 +133,7 @@ class FigureCache:
                 _, dropped = self._entries.popitem(last=False)
                 self._bytes -= len(dropped) if dropped is not None else 0
 
-    def for_user(self, user_id: str) -> MutableMapping[tuple[str, float, Any], bytes | None]:
+    def for_user(self, user_id: str) -> MutableMapping[tuple[str, float, Frame], bytes | None]:
         """The cache as draw_panels reads and fills it, for one user's figures."""
         return _UserCache(self, user_id)
 
@@ -125,7 +142,7 @@ class StaleFigure(Exception):
     """The figure was asked for from a version of the section that is no longer its current one."""
 
 
-class _UserCache(MutableMapping[tuple[str, float, Any], bytes | None]):
+class _UserCache(MutableMapping[tuple[str, float, Frame], bytes | None]):
     def __init__(self, cache: FigureCache, user_id: str) -> None:
         self._cache = cache
         self._user_id = user_id
@@ -133,19 +150,19 @@ class _UserCache(MutableMapping[tuple[str, float, Any], bytes | None]):
     def __contains__(self, key: object) -> bool:
         return isinstance(key, tuple) and self._cache.get((self._user_id, VIEW_DPI, *key))[0]
 
-    def __getitem__(self, key: tuple[str, float, Any]) -> bytes | None:
+    def __getitem__(self, key: tuple[str, float, Frame]) -> bytes | None:
         found, png = self._cache.get((self._user_id, VIEW_DPI, *key))
         if not found:
             raise KeyError(key)
         return png
 
-    def __setitem__(self, key: tuple[str, float, Any], png: bytes | None) -> None:
+    def __setitem__(self, key: tuple[str, float, Frame], png: bytes | None) -> None:
         self._cache.put((self._user_id, VIEW_DPI, *key), png)
 
-    def __delitem__(self, key: tuple[str, float, Any]) -> None:
+    def __delitem__(self, key: tuple[str, float, Frame]) -> None:
         raise NotImplementedError
 
-    def __iter__(self) -> Iterator[tuple[str, float, Any]]:
+    def __iter__(self) -> Iterator[tuple[str, float, Frame]]:
         return iter(())
 
     def __len__(self) -> int:
@@ -160,15 +177,22 @@ class _Blocks:
     """Each section's blocks as JSON, figures and tables numbered through the document as the export numbers them."""
 
     def __init__(
-        self, resolved: Resolved, numbers: Mapping[str, int], *, figures_before: int = 0, tables_before: int = 0,
+        self, resolved: Resolved, numbers: Mapping[str, int], *, before: tuple[int, int, int] = (0, 0, 0),
+        inline_appendix: bool = False,
     ) -> None:
         self.resolved = resolved
         self.numbers = numbers
-        # How many figures and tables the document has before the first of these.
-        self.figures_before = figures_before
-        self.tables_before = tables_before
+        # How many figures, numbered tables and appendix tables the document has before the first of these.
+        self.figures_before, self.tables_before, self.appendix_before = before
+        # Daily values right after their table, as a suggestion shows them, rather than in ``appendix``.
+        self.inline_appendix = inline_appendix
         self.figures = 0
+        # Tables numbered so far, and tables of the bodies met so far, numbered or not.
         self.tables = 0
+        self.table_refs = 0
+        # Each part of the daily values of the tables met so far, as table blocks.
+        self.appendix: list[Json] = []
+        self.appendix_tables = 0
 
     def inlines(self, nodes: Iterable[Text | FindingRef | SectionRef]) -> list[Json]:
         out: list[Json] = []
@@ -214,7 +238,7 @@ class _Blocks:
                 blocks.append(self.figure(block, in_section))
                 in_section += 1
             elif isinstance(block, TableRef):
-                blocks.append(self.table(block))
+                blocks.extend(self.table(block))
             elif isinstance(block, ExternalFigure):
                 blocks.append({"type": "notice", "text": EXTERNAL_FIGURE_PLACEHOLDER})
             elif isinstance(block, GapNode):
@@ -232,28 +256,52 @@ class _Blocks:
             "type": "figure",
             "number": number,
             "index": index,
-            "caption": f"Figure {number}{caption_tail(panel_titles(figure.panels), figure.lineage, block.attrs.caption)}",
+            "caption": f"Figure {number}{figure_caption(figure, block.attrs.caption)}",
             "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
         }
 
-    def table(self, block: TableRef) -> Json:
-        shown = self.resolved.tables[self.tables]
+    def table(self, block: TableRef) -> list[Json]:
+        """The table's block, a muted note when it has no rows; with ``inline_appendix``, its daily values after it."""
+        shown = self.resolved.tables[self.table_refs]
+        self.table_refs += 1
+        if is_empty(shown):
+            return [{"type": "note", "text": empty_note(shown)}]
         self.tables += 1
         number = self.tables_before + self.tables
-        titles = [shown.title] if shown.title else []
+        daily: list[Json] = []
+        appendix_number: int | None = None
+        if has_daily(shown):
+            self.appendix_tables += 1
+            appendix_number = self.appendix_before + self.appendix_tables
+            daily = _daily_blocks(shown, number, appendix_number)
         found: Json = {
             "type": "table",
             "number": number,
-            "caption": f"Table {number}{caption_tail(titles, shown.lineage, block.attrs.caption)}",
-            "problem": None, "notice": shown.notice, "headers": [], "units": None, "rows": [],
+            "label": f"Table {number}",
+            "caption": f"Table {number}{table_caption(shown, block.attrs.caption, appendix_number)}",
+            "problem": None, "notice": shown.notice, "headers": [], "rows": [],
         }
         if shown.report is None:
             found["problem"] = f"Table not available: table {shown.table_id} was not found."
-        elif not shown.report.rows:
-            found["problem"] = "The table has no rows."
         else:
             found.update(_report(shown.report))
-        return found
+        if self.inline_appendix:
+            return [found, *daily]
+        self.appendix.extend(daily)
+        return [found]
+
+
+def _daily_blocks(shown: ResolvedTable, number: int, appendix_number: int) -> list[Json]:
+    """The parts of a table's daily values as table blocks, captioned as the Word file captions them."""
+    assert shown.report is not None and shown.report.daily is not None
+    captions = appendix_captions(shown, number, appendix_number)
+    return [
+        {
+            "type": "table", "number": None, "label": f"Table {APPENDIX_LETTER}{appendix_number}", "caption": caption,
+            "problem": None, "notice": None, **_report(part),
+        }
+        for caption, part in zip(captions, shown.report.daily.parts, strict=True)
+    ]
 
 
 def _panel(panel: Panel, index: int, many: bool) -> Json:
@@ -269,7 +317,6 @@ def _panel(panel: Panel, index: int, many: bool) -> Json:
 def _report(report: ReportTable) -> Json:
     return {
         "headers": list(report.headers),
-        "units": list(report.units) if report.units is not None else None,
         "rows": [[{"text": c.text, "emphasis": c.emphasis, "numeric": c.numeric} for c in row] for row in report.rows],
     }
 
@@ -330,10 +377,12 @@ def review_view(job: ReviewJob) -> Json:
 
 async def _suggestion(
     suggestion: Revision, section: Section, numbers: Mapping[str, int], figures_before: int, tables_before: int,
-    *, user_id: str, reader: RenderReader,
+    appendix_before: int, *, user_id: str, reader: RenderReader,
 ) -> Json:
     resolved = await resolve([suggestion.body], user_id=user_id, reader=reader)
-    blocks = _Blocks(resolved, numbers, figures_before=figures_before, tables_before=tables_before)
+    blocks = _Blocks(
+        resolved, numbers, before=(figures_before, tables_before, appendix_before), inline_appendix=True,
+    )
     return {
         "id": suggestion.id,
         "comment_id": suggestion.comment_id,
@@ -361,7 +410,10 @@ def _section_json(
         "guidance": section.guidance,
         "written": revision is not None,
         "blocks": section_blocks,
-        "notice": NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged else None,
+        "notice": (
+            NOT_WRITTEN if revision is None else UNVERIFIED_NOTE if flagged
+            else None if prints(revision) else LEFT_OUT_NOTE
+        ),
         "flagged": flagged,
         "comments": comments,
         "suggestions": suggestions,
@@ -388,20 +440,33 @@ def change_view(change: DocumentChange, sections: Sequence[Section]) -> Json:
     }
 
 
+async def _numbered_before(
+    earlier: Sequence[SectionBody], *, user_id: str, reader: RenderReader,
+) -> tuple[int, int, int]:
+    """How many figures, numbered tables and appendix tables ``earlier`` holds, as ``_Blocks`` starts from them."""
+    # Earlier tables are read to know which are numbered: one with no rows is not.
+    before = await resolve(earlier, user_id=user_id, reader=reader) if any(table_refs(b) for b in earlier) else Resolved()
+    return (
+        sum(len(figure_refs(b)) for b in earlier),
+        sum(not is_empty(t) for t in before.tables),
+        sum(has_daily(t) and not is_empty(t) for t in before.tables),
+    )
+
+
 async def _proposed_section(
     section: Section, sections: Sequence[Section], revisions: Mapping[str, Revision], numbers: Mapping[str, int], *,
     user_id: str, reader: RenderReader,
 ) -> Json:
     """A hidden section a pending add would show, in a shown section's shape, unnumbered; its figures and tables
-    are numbered from where the shown sections before it end."""
+    are numbered from where the shown sections before it end, a wide table's daily values right after it."""
     revision = revisions.get(section.id)
     earlier = [revisions[s.id].body for s in _shown(sections) if s.position < section.position and s.id in revisions]
     section_blocks: list[Json] = []
     if revision is not None:
         resolved = await resolve([revision.body], user_id=user_id, reader=reader)
         blocks = _Blocks(
-            resolved, numbers, figures_before=sum(len(figure_refs(b)) for b in earlier),
-            tables_before=sum(len(table_refs(b)) for b in earlier),
+            resolved, numbers, before=await _numbered_before(earlier, user_id=user_id, reader=reader),
+            inline_appendix=True,
         )
         section_blocks = blocks.body(revision.body)
     return _section_json(section, revision, section_blocks, None, comments=[], suggestions=[], rewrite=None)
@@ -416,7 +481,7 @@ async def document_view(
     document's latest consistency review, if any. ``changes`` are its pending structural changes, oldest first;
     an add carries the hidden section it would show as ``section``."""
     shown = _shown(sections)
-    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    numbers = section_numbers(sections, revisions)
     resolved = await resolve(bodies(shown, revisions), user_id=user_id, reader=reader)
     blocks = _Blocks(resolved, numbers)
     # Each section's latest rewrite; rewrites come oldest first.
@@ -424,16 +489,16 @@ async def document_view(
     out: list[Json] = []
     for section in shown:
         revision = revisions.get(section.id)
-        figures_before, tables_before = blocks.figures, blocks.tables
+        figures_before, tables_before, appendix_before = blocks.figures, blocks.tables, blocks.appendix_tables
         section_blocks = blocks.body(revision.body) if revision is not None else []
         pending = [
             await _suggestion(
-                s, section, numbers, figures_before, tables_before, user_id=user_id, reader=reader,
+                s, section, numbers, figures_before, tables_before, appendix_before, user_id=user_id, reader=reader,
             )
             for s in suggestions if s.section_id == section.id
         ]
         out.append(_section_json(
-            section, revision, section_blocks, numbers[section.key],
+            section, revision, section_blocks, numbers.get(section.key),
             comments=[_comment(c) for c in comments if c.section_id == section.id], suggestions=pending,
             rewrite=rewrite_view(latest[section.id]) if section.id in latest else None,
         ))
@@ -452,6 +517,7 @@ async def document_view(
         "title": document.title,
         "updated_at": document.updated_at.isoformat(),
         "sections": out,
+        "appendix": {"title": APPENDIX_TITLE, "tables": blocks.appendix} if blocks.appendix else None,
         "review": review_view(review) if review is not None else None,
         "changes": proposed,
     }
@@ -464,17 +530,14 @@ async def edit_view(
     """``section``'s stored text and version for the editor, with each finding's printed value, each section
     reference's wording, and a line for each figure, table, gap and uploaded figure, by its place in the body."""
     shown = _shown(sections)
-    numbers = {s.key: index for index, s in enumerate(shown, start=1)}
+    numbers = section_numbers(sections, revisions)
     revision = revisions.get(section.id)
     body = revision.body if revision is not None else SectionBody()
     # Matched by id: ``section`` may have been read before ``sections``.
     place = next((i for i, s in enumerate(shown) if s.id == section.id), 0)
     earlier = [revisions[s.id].body for s in shown[:place] if s.id in revisions]
     resolved = await resolve([body], user_id=user_id, reader=reader)
-    blocks = _Blocks(
-        resolved, numbers,
-        figures_before=sum(len(figure_refs(b)) for b in earlier), tables_before=sum(len(table_refs(b)) for b in earlier),
-    )
+    blocks = _Blocks(resolved, numbers, before=await _numbered_before(earlier, user_id=user_id, reader=reader))
     rendered = blocks.body(body)
     lines: list[str | None] = []
     for block in rendered:
@@ -482,7 +545,7 @@ async def edit_view(
             lines.append(block["caption"])
         elif block["type"] == "gap":
             lines.append(f"Missing: {block['missing']} {block['reason']}")
-        elif block["type"] == "notice":
+        elif block["type"] in ("notice", "note"):
             lines.append(block["text"])
         else:
             lines.append(None)
@@ -509,8 +572,8 @@ async def edit_view(
     }
 
 
-async def _draw(payload: Mapping[str, Any], width_in: float, extent: Extent | None) -> bytes | None:
-    return await print_png(payload, width_in=width_in, extent=extent, dpi=VIEW_DPI)
+async def _draw(payload: Mapping[str, Any], width_in: float, frame: Frame) -> bytes | None:
+    return await print_png(payload, width_in=width_in, extent=frame.extent, legend=frame.legend, dpi=VIEW_DPI)
 
 
 async def figure_view(
@@ -518,7 +581,8 @@ async def figure_view(
     user_id: str, reader: RenderReader, cache: FigureCache, version: int | None = None,
     suggestion: Revision | None = None, proposed: Collection[str] = (),
 ) -> Json | None:
-    """The ``index``-th figure of the section's current text, its panels drawn as PNG data URLs; None when the
+    """The ``index``-th figure of the section's current text, its panels and key drawn as PNG data URLs (``key``
+    None when the panels keep their own legends); None when the
     section is not shown or has no such figure. StaleFigure when ``version`` is given and the section's current
     text is another version, since its figures may then be other figures. With ``suggestion``, a pending
     suggestion on the section, the figure is the suggestion's and ``version`` is not compared. ``proposed`` are
@@ -539,19 +603,21 @@ async def figure_view(
     chart_ids, table_ids = figure_sources([refs[index]])
     charts = await reader.charts(user_id, chart_ids)
     tables = await reader.tables(user_id, table_ids) if table_ids else {}
-    panels, width, extent = plan_figure(refs[index], charts, tables)
-    drawn = await draw_panels(panels, width, extent, _draw, cache.for_user(user_id))
+    area = await Lineage(reader, user_id).figure_area(refs[index], charts, tables)
+    plan = plan_figure(refs[index], charts, tables, area)
+    drawn, key = await draw_figure_plan(plan, _draw, cache.for_user(user_id))
     many = len(drawn) > 1
     return {
         "panels": [
-            {
-                **_panel(panel, position, many),
-                "problem": undrawn(panel),
-                "image": f"data:image/png;base64,{base64.b64encode(panel.png).decode('ascii')}" if panel.png else None,
-            }
+            {**_panel(panel, position, many), "problem": undrawn(panel), "image": _data_url(panel.png)}
             for position, panel in enumerate(drawn)
         ],
+        "key": None if key is None else {"image": _data_url(key.png), "problem": None if key.png else "Key not drawn."},
     }
+
+
+def _data_url(png: bytes | None) -> str | None:
+    return f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}" if png else None
 
 
 __all__ = [
