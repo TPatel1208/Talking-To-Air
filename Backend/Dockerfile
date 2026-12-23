@@ -49,6 +49,13 @@ RUN uv sync --locked --no-dev
 # this stage; nothing else should.
 FROM builder AS devtools
 
+# As the runtime stage installs them, for the tests that lay out a Word file.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN uv sync --locked
 
 
@@ -85,6 +92,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libproj-dev \
     libgeos-dev \
     curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Lays out Word exports to number their contents, with fonts of the same widths
+# as Word's Calibri and Cambria so its pages break where Word's do.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv

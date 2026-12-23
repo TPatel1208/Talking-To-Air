@@ -10,6 +10,7 @@ from typing import Any
 from unittest import mock
 
 import pandas as pd
+from docx import Document as open_docx
 from PIL import Image
 
 from tests.test_documents_render_print import (
@@ -516,6 +517,23 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["headers"], ["Date", *(f"34-021-{i:04d}" for i in range(6))])
         self.assertEqual(len(first["rows"]), 30)
         self.assertEqual(first["rows"][0][1], {"text": "0.080", "emphasis": True, "numeric": True})
+
+    async def test_figures_and_tables_carry_their_lines_in_the_word_files_lists(self):
+        self.tables["tbl_00000000000a"] = await line_table(self.resolver, self.run_id, 12)
+        blocks = (
+            FigureRef(attrs=FigureAttrs(charts=("tbl_000000000001",), caption="Colours are AQI categories.")),
+            TableRef(attrs=TableAttrs(table="tbl_00000000000a")),
+            TableRef(attrs=TableAttrs(table="tbl_000000000003")),
+        )
+        shown = await self.view_of(*blocks)
+        sections, revisions = self.revision(*blocks)
+        with mock.patch("tta_backend.documents.render_docx.print_png", self._png):
+            data = await render_docx(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+        listed = [p.text for p in open_docx(io.BytesIO(data)).paragraphs if p.style and p.style.name == "Table of Figures"]
+
+        entries = [b["entry"] for b in (*shown["sections"][0]["blocks"], *shown["appendix"]["tables"])]
+        self.assertEqual([e for e in entries if e], listed)
+        self.assertEqual(len(listed), 4)
 
     async def test_a_document_without_wide_tables_has_no_appendix(self):
         shown = await self.view_of(TableRef(attrs=TableAttrs(table="tbl_000000000003")))

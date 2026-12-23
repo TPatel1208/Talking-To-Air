@@ -4,18 +4,26 @@ import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
 import { fetchDocumentDocx } from '../utils/documentDownload.js'
 import {
+  APPENDIX_ANCHOR,
   COMMENT_CATEGORIES,
   FIGURE_LOAD_MARGIN,
+  METHODS_ANCHOR,
+  REFERENCES_ANCHOR,
   REVIEW_POLL_MS,
   REWRITE_POLL_MS,
   addComment,
   answerRewrite,
+  blockAnchor,
   cancelReview,
   cancelRewrite,
   categoryLabel,
   decideChange,
   decideSuggestion,
+  documentContents,
+  documentTextKey,
   fetchDocumentFigure,
+  fetchDocumentMethods,
+  fetchDocumentPages,
   fetchDocumentView,
   findingSource,
   resolveComment,
@@ -24,6 +32,7 @@ import {
   rewriteFromComment,
   rewriteRunning,
   rewriteStatusText,
+  sectionAnchor,
   startReview,
   updatedLabel,
 } from '../utils/documentView.js'
@@ -38,10 +47,14 @@ const primaryButtonStyle = {
   background: 'var(--teal)', borderColor: 'var(--teal)', color: '#fff', fontWeight: 700,
 }
 
+// The Word file's heading colour and typeface, or a font of the same widths.
+const ACCENT = '#1F3864'
+const sectionHeadingStyle = { fontSize: '21px', lineHeight: 1.3, color: ACCENT }
+
 const paperStyle = {
-  maxWidth: '780px', margin: '0 auto', background: '#fff', color: '#1f2328',
-  border: '1px solid var(--border)', borderRadius: '10px', boxShadow: 'var(--shadow-sm)',
-  padding: '36px 44px 48px', fontSize: '14px', lineHeight: 1.6,
+  maxWidth: '816px', margin: '0 auto', background: '#fff', color: '#1f2328', fontFamily: 'Calibri, Carlito, "Segoe UI", sans-serif',
+  border: '1px solid var(--border)', borderRadius: '3px', boxShadow: 'var(--shadow-md)',
+  padding: 'clamp(24px, 8%, 72px)', fontSize: '15.5px', lineHeight: 1.5,
   // The app font turns "(c)" into a copyright sign; panel labels must stay as written.
   fontVariantLigatures: 'none', fontFeatureSettings: '"calt" 0, "liga" 0',
 }
@@ -54,7 +67,7 @@ const noticeStyle = {
 // A line for the page's reader only, quieter than a notice.
 const noteStyle = { fontSize: '12.5px', color: '#7f7f7f', fontStyle: 'italic', margin: '8px 0' }
 
-const captionStyle = { fontSize: '12.5px', color: '#404040', margin: '6px 0 18px', lineHeight: 1.5 }
+const captionStyle = { fontSize: '13px', color: '#595959', margin: '6px 0 18px', lineHeight: 1.5 }
 
 // Typed numbers and findings, in the Word file's yellow and as a dotted underline.
 const unverifiedStyle = { background: '#FFF59D', color: 'inherit', padding: '0 1px' }
@@ -117,7 +130,7 @@ function FigurePanels({ figure, panels, keyed }) {
 }
 
 // A figure's pictures are fetched once, when it comes within about a screen of the visible pane; Retry asks again.
-function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrollRoot }) {
+function FigureBlock({ id, documentId, sectionId, version, suggestion, figure, scrollRoot }) {
   const ref = useRef(null)
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState({ attempt: -1, panels: null, key: null, error: null })
@@ -142,7 +155,7 @@ function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrol
   const error = settled ? state.error : null
   const placeholder = !state.panels && drawable && !error
   return (
-    <figure ref={ref} style={{ margin: '18px 0 0' }}>
+    <figure ref={ref} id={id} style={{ margin: '18px 0 0' }}>
       {error
         ? (
           <div style={{ ...noticeStyle, display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -160,12 +173,12 @@ function FigureBlock({ documentId, sectionId, version, suggestion, figure, scrol
   )
 }
 
-function TableBlock({ table }) {
-  const cell = { border: '1px solid #7f7f7f', padding: '3px 6px', fontSize: '11.5px', whiteSpace: 'nowrap' }
+function TableBlock({ id, table }) {
+  const cell = { border: '1px solid #A6A6A6', padding: '3px 7px', fontSize: '12.5px', whiteSpace: 'nowrap' }
   // A header may hold a site's name over its id, on two lines.
-  const head = { ...cell, background: '#D9D9D9', position: 'sticky', top: 0, whiteSpace: 'pre' }
+  const head = { ...cell, background: '#DCE3EE', position: 'sticky', top: 0, whiteSpace: 'pre' }
   return (
-    <div style={{ margin: '18px 0' }}>
+    <div id={id} style={{ margin: '18px 0' }}>
       <div style={{ ...captionStyle, margin: '0 0 6px' }}>{table.caption}</div>
       {table.problem ? <div style={noticeStyle}>{table.problem}</div> : (
         <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)' }}>
@@ -193,11 +206,12 @@ function TableBlock({ table }) {
   )
 }
 
-function Block({ block, documentId, sectionId, version, suggestion = null, scrollRoot }) {
+// `id` is where the contents lead; a suggestion's blocks have none.
+function Block({ block, id, documentId, sectionId, version, suggestion = null, scrollRoot }) {
   switch (block.type) {
     case 'heading': {
       const Tag = `h${Math.min(block.level + 2, 6)}`
-      return <Tag style={{ margin: '18px 0 6px', fontSize: block.level <= 1 ? '16px' : '14.5px' }}><Inlines nodes={block.content} /></Tag>
+      return <Tag id={id} style={{ margin: '18px 0 6px', fontSize: block.level <= 1 ? '18px' : '16.5px', lineHeight: 1.3, color: ACCENT }}><Inlines nodes={block.content} /></Tag>
     }
     case 'paragraph':
       return <p style={{ margin: '0 0 10px' }}><Inlines nodes={block.content} /></p>
@@ -212,9 +226,9 @@ function Block({ block, documentId, sectionId, version, suggestion = null, scrol
       )
     }
     case 'figure':
-      return <FigureBlock documentId={documentId} sectionId={sectionId} version={version} suggestion={suggestion} figure={block} scrollRoot={scrollRoot} />
+      return <FigureBlock id={id} documentId={documentId} sectionId={sectionId} version={version} suggestion={suggestion} figure={block} scrollRoot={scrollRoot} />
     case 'table':
-      return <TableBlock table={block} />
+      return <TableBlock id={id} table={block} />
     case 'gap':
       return (
         <div style={{ ...noticeStyle, background: '#FFF2CC', borderColor: '#E0C46C' }}>
@@ -581,7 +595,7 @@ function DocumentSection({ documentId, section, changes, scrollRoot, note, onCha
   return (
     <section id={sectionAnchor(section.id)} style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
-        <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{sectionHeading(section)}</h2>
+        <h2 style={{ ...sectionHeadingStyle, margin: '28px 0 12px' }}>{sectionHeading(section)}</h2>
         {changes.map(change => <ChangePanel key={change.id} documentId={documentId} change={change} scrollRoot={scrollRoot} onChanged={onChanged} />)}
         {editing
           ? (
@@ -596,7 +610,7 @@ function DocumentSection({ documentId, section, changes, scrollRoot, note, onCha
             ? <div style={noticeStyle}>Loading the saved text…</div>
             : section.blocks.map((block, i) => (
             // Keyed by version too, so a rewritten section's figures start afresh.
-            <Block key={`${section.version}:${i}`} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
+            <Block key={`${section.version}:${i}`} id={blockAnchor(sectionAnchor(section.id), i)} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
           ))}
         {!editing && !reloading && section.notice && <div style={noticeStyle}>{section.notice}</div>}
       </div>
@@ -624,14 +638,79 @@ function placeChanges(view) {
   return { onSection, added }
 }
 
-function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
+// At once: a smooth scroll passes figures that load and change height on the way, and so misses its target.
+// A section being edited has no blocks on the page, so an entry within it goes to the section.
+function scrollToAnchor(anchor) {
+  const target = document.getElementById(anchor) || document.getElementById(anchor.replace(/-block-\d+$/, ''))
+  target?.scrollIntoView({ block: 'start' })
+}
+
+// An entry's text, a dotted leader and its page in the Word file, as Word sets a contents page.
+function Listing({ title, entries, contents = false }) {
+  if (!entries.length) return null
+  return (
+    <nav aria-label={title} style={{ marginBottom: '26px' }}>
+      <h2 style={{ fontSize: '19px', margin: '0 0 10px', color: ACCENT }}>{title}</h2>
+      <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+        {entries.map(entry => {
+          const main = contents && entry.level === 1
+          return (
+            <li key={entry.anchor} style={{ paddingLeft: `${(entry.level - 1) * 22}px`, marginTop: main ? '7px' : '2px' }}>
+              <button
+                type="button" className="document-contents-entry" onClick={() => scrollToAnchor(entry.anchor)}
+                style={{ fontSize: main ? '15px' : '14px', fontWeight: main ? 700 : 400 }}
+              >
+                <span className="document-contents-text">{entry.text}</span>
+                <span className="document-contents-leader" aria-hidden="true" />
+                <span className="document-contents-page" title={entry.page ? `Page ${entry.page} of the Word file` : undefined}>{entry.page}</span>
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </nav>
+  )
+}
+
+// The contents and the lists of figures and tables the Word file opens with, each left out when empty.
+function FrontMatter({ view, methods, pages }) {
+  const { contents, figures, tables } = documentContents(view, methods, pages)
+  if (!contents.length) return null
+  return (
+    <div style={{ borderBottom: '1px solid #D0D7DE', marginBottom: '30px', paddingBottom: '6px' }}>
+      <Listing title="Contents" entries={contents} contents />
+      <Listing title="List of figures" entries={figures} />
+      <Listing title="List of tables" entries={tables} />
+    </div>
+  )
+}
+
+const partHeadingStyle = { ...sectionHeadingStyle, margin: '34px 0 12px' }
+
+function References({ references }) {
+  return (
+    <section id={REFERENCES_ANCHOR}>
+      <h2 style={partHeadingStyle}>{references.title}</h2>
+      {references.items.map(reference => (
+        <div key={reference.number} style={{ display: 'flex', margin: '0 0 8px' }}>
+          <span style={{ flex: '0 0 34px' }}>[{reference.number}]</span>
+          <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{reference.text}</span>
+        </div>
+      ))}
+      {references.notice && <div style={noticeStyle}>{references.notice}</div>}
+    </section>
+  )
+}
+
+function DocumentBody({ view, methods, pages, scrollRoot, notes, onChanged, loading }) {
   const { onSection, added } = placeChanges(view)
   const ghosts = list => (list || []).map(change => (
     <ChangePanel key={change.id} documentId={view.id} change={change} scrollRoot={scrollRoot} onChanged={onChanged} />
   ))
   return (
     <article style={paperStyle}>
-      <h1 style={{ fontSize: '24px', margin: '0 0 22px', lineHeight: 1.25 }}>{view.title}</h1>
+      <h1 style={{ fontSize: '32px', margin: '0 0 26px', padding: '0 0 10px', lineHeight: 1.2, color: ACCENT, borderBottom: `1px solid ${ACCENT}` }}>{view.title}</h1>
+      <FrontMatter view={view} methods={methods.found} pages={pages} />
       {ghosts(added.top)}
       {view.sections.map(section => (
         <Fragment key={section.id}>
@@ -643,25 +722,36 @@ function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
         </Fragment>
       ))}
       {ghosts(added.end)}
+      {methods.found?.references && <References references={methods.found.references} />}
       {view.appendix && (
-        <section>
-          <h2 style={{ fontSize: '18px', margin: '28px 0 10px' }}>{view.appendix.title}</h2>
-          {view.appendix.tables.map((table, i) => <TableBlock key={i} table={table} />)}
+        <section id={APPENDIX_ANCHOR}>
+          <h2 style={partHeadingStyle}>{view.appendix.title}</h2>
+          {view.appendix.tables.map((table, i) => <TableBlock key={i} id={blockAnchor(APPENDIX_ANCHOR, i)} table={table} />)}
         </section>
       )}
+      {methods.found?.appendix && (
+        <section id={METHODS_ANCHOR}>
+          <h2 style={partHeadingStyle}>{methods.found.appendix.title}</h2>
+          {methods.found.appendix.blocks.map((block, i) => <Block key={i} id={blockAnchor(METHODS_ANCHOR, i)} block={block} />)}
+        </section>
+      )}
+      {methods.error
+        ? (
+          <div role="alert" style={{ ...noticeStyle, display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span style={{ flex: 1 }}>{methods.error}</span>
+            <button type="button" onClick={methods.retry} style={smallButtonStyle}>Retry</button>
+          </div>
+        )
+        : !methods.found && <div style={noteStyle}>Loading the references and methods…</div>}
     </article>
   )
-}
-
-function sectionAnchor(sectionId) {
-  return `document-section-${sectionId}`
 }
 
 function SectionLink({ section }) {
   if (!section) return <span>a removed section</span>
   return (
     <button
-      type="button" onClick={() => document.getElementById(sectionAnchor(section.id))?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+      type="button" onClick={() => scrollToAnchor(sectionAnchor(section.id))}
       style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', fontWeight: 700, color: '#0f766e', cursor: 'pointer' }}
     >{sectionHeading(section)}</button>
   )
@@ -766,6 +856,46 @@ function DownloadButton({ documentId, title }) {
   )
 }
 
+// The references and methods of the text shown. They come after the page, since citations are looked up in NASA's
+// catalogue, and are read again when the text changes or `asked` does; the last ones stay until then, and after a failed read of the
+// same text.
+function useDocumentMethods(documentId, view, asked) {
+  const [state, setState] = useState({ documentId: null, textKey: null, found: null, error: null })
+  const [attempt, setAttempt] = useState(0)
+  const textKey = documentTextKey(view)
+  useEffect(() => {
+    if (!textKey) return undefined
+    let alive = true
+    fetchDocumentMethods({ apiBase: API_BASE, documentId, fetcher: apiFetch })
+      .then(found => { if (alive) setState({ documentId, textKey, found, error: null }) })
+      .catch(error => {
+        if (!alive) return
+        const message = error.message || 'Loading the references and methods failed'
+        setState(prev => ({ documentId, textKey, found: prev.textKey === textKey ? prev.found : null, error: message }))
+      })
+    return () => { alive = false }
+  }, [documentId, textKey, asked, attempt])
+  const mine = state.documentId === documentId
+  return { found: mine ? state.found : null, error: mine ? state.error : null, retry: () => setAttempt(n => n + 1) }
+}
+
+// The page each contents entry is on in the Word file, or null. The server lays that file out to find them, so they
+// come last, once the references and methods are shown; without them the contents have no numbers.
+function useDocumentPages(documentId, view, asked, ready) {
+  const [state, setState] = useState({ key: null, pages: null })
+  const textKey = documentTextKey(view)
+  useEffect(() => {
+    if (!textKey || !ready) return undefined
+    let alive = true
+    fetchDocumentPages({ apiBase: API_BASE, documentId, fetcher: apiFetch })
+      .then(pages => { if (alive) setState({ key: textKey, pages }) })
+      .catch(() => { if (alive) setState({ key: textKey, pages: null }) })
+    return () => { alive = false }
+  }, [documentId, textKey, asked, ready])
+  // Numbers of an earlier text are not shown: its pages may have moved.
+  return state.key === textKey ? state.pages : null
+}
+
 /* A document in the centre pane: a bar with Refresh, Review and Download Word over the scrolling page. Review checks
    the sections for statements that disagree, leaving reviewer comments and drafting fixes; each section
    takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
@@ -779,7 +909,8 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
     setNotes(prev => ({ ...prev, [sectionId]: note }))
     setNonce(n => n + 1)
   }, [])
-  const [loaded, setLoaded] = useState({ key: null, view: null, error: null })
+  const [loaded, setLoaded] = useState({ key: null, view: null, error: null, refreshes: 0 })
+  const [refreshes, setRefreshes] = useState(0)
   // A chat reply naming this document, such as a revision, changes `mentions` and so reloads it.
   const key = `${documentId}:${nonce}:${mentions}`
   const loading = loaded.key !== key
@@ -787,12 +918,15 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
   useEffect(() => {
     let alive = true
     fetchDocumentView({ apiBase: API_BASE, documentId, fetcher: apiFetch })
-      .then(view => { if (alive) setLoaded({ key, view, error: null }) })
-      .catch(error => { if (alive) setLoaded(prev => ({ key, view: prev.view, error: error.message || 'Loading the document failed' })) })
+      .then(view => { if (alive) setLoaded({ key, view, error: null, refreshes }) })
+      .catch(error => { if (alive) setLoaded(prev => ({ ...prev, key, error: error.message || 'Loading the document failed' })) })
     return () => { alive = false }
-  }, [documentId, key])
+  }, [documentId, key, refreshes])
 
   const view = loaded.view?.id === documentId ? loaded.view : null
+  // The refresh the page shown came from, so a refresh reads the rest once, for the text it brought.
+  const methods = useDocumentMethods(documentId, view, loaded.refreshes)
+  const pages = useDocumentPages(documentId, view, loaded.refreshes, !!methods.found)
   const reviewing = !loading && !!view?.review?.active
   const running = !loading && rewriteRunning(view)
   // The review whose banner the person hid; a newer review shows again.
@@ -815,7 +949,7 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
         <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', flex: 1, minWidth: 0 }}>
           {loading ? 'Loading…' : updatedLabel(view?.updatedAt)}
         </span>
-        <button type="button" onClick={() => setNonce(n => n + 1)} disabled={loading} style={smallButtonStyle}>Refresh</button>
+        <button type="button" onClick={() => { setNonce(n => n + 1); setRefreshes(n => n + 1) }} disabled={loading} style={smallButtonStyle}>Refresh</button>
         <ReviewButton documentId={documentId} review={view?.review} disabled={!view} onStarted={() => setNonce(n => n + 1)} />
         <DownloadButton documentId={documentId} title={view?.title || title} />
       </div>
@@ -824,7 +958,7 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
         {view && review && (
           <ReviewBanner key={review.id} view={view} onChanged={() => setNonce(n => n + 1)} onDismiss={() => setHiddenReview(review.id)} />
         )}
-        {view && <DocumentBody view={view} scrollRoot={scrollRoot} notes={notes} onChanged={changed} loading={loading} />}
+        {view && <DocumentBody view={view} methods={methods} pages={pages} scrollRoot={scrollRoot} notes={notes} onChanged={changed} loading={loading} />}
       </div>
     </div>
   )

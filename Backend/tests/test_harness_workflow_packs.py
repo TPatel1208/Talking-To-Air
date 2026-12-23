@@ -47,6 +47,7 @@ CONNECTORS: dict[str, frozenset[str]] = {
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
     ("monitor-readings", 4): frozenset({"epa_aqs", "airnow"}),
     ("monitor-readings", 5): frozenset({"epa_aqs", "airnow"}),
+    ("monitor-readings", 6): frozenset({"epa_aqs", "airnow"}),
 }
 
 # What each capability a spec reads sets, read from the capability code. A name under
@@ -160,7 +161,7 @@ RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 
 # Latest version of each workflow. Version 2 of the three below adds the optional cadence input.
 LATEST: dict[str, int] = {name: 1 for name in ORDERS} | {
-    "map": 3, "timeseries": 2, "period-comparison": 2, "monitor-readings": 5,
+    "map": 3, "timeseries": 2, "period-comparison": 2, "monitor-readings": 6,
 }
 # Step orders that differ in a later version, by (name, version).
 VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
@@ -196,6 +197,8 @@ VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
         "airnow_no_view", "airnow_no_exceedances",
     ),
 }
+# Version 6 adds only a finding.
+VERSION_ORDERS[("monitor-readings", 6)] = VERSION_ORDERS[("monitor-readings", 5)]
 CADENCE_STEPS = {
     "map": ("data",),
     "timeseries": ("data", "point"),

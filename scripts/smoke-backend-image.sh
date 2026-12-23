@@ -12,6 +12,9 @@
 # The earthdata MCP is deliberately absent: the backend boots without it (T17)
 # and /health reports it as connecting. Every credential is a placeholder; no
 # outbound call is needed to reach "ok".
+#
+# First it lays out a small Word file with the image's LibreOffice. An export
+# goes out without page numbers when that fails, so nothing else would show it.
 set -euo pipefail
 
 image="${1:?usage: $0 <image>}"
@@ -24,6 +27,9 @@ cleanup() {
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+docker run --rm -i --init --network none --entrypoint python "$image" - \
+  < "$(dirname "$0")/check-image-layout.py"
 
 docker network create "$net" >/dev/null
 docker run -d --name "$tag-db" --network "$net" --network-alias db \

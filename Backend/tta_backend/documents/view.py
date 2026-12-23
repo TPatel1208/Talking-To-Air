@@ -17,6 +17,12 @@ it in the suggestion's blocks. The document carries its latest consistency
 review (``review_view``) and its pending structural changes (``change_view``),
 a proposed new section shown as a suggestion would be.
 
+``methods_view`` gives the references and the methods appendix. A figure's or
+table's ``entry`` is its line in the lists of figures and tables.
+
+``contents_view`` gives the contents with the pages of the Word file, which it
+builds and lays out to find them.
+
 ``edit_view`` gives one section's stored text for the editor, with what each
 part a person cannot type shows: findings, section references, figures,
 tables and gaps.
@@ -35,6 +41,8 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapp
 from typing import Any
 
 from tta_backend.documents.checks import flagged_numbers
+from tta_backend.documents.methods import MethodsReader, document_methods, printed_uses
+from tta_backend.documents.methods_text import REFERENCES_TITLE, Part, methods_appendix
 from tta_backend.documents.model import (
     ACTIVE_REVIEW,
     ACTIVE_REWRITE,
@@ -63,7 +71,9 @@ from tta_backend.documents.nodes import (
     inline_nodes,
     table_refs,
 )
+from tta_backend.documents.page_numbers import PageNumbers
 from tta_backend.documents.print_figures import Frame, print_png
+from tta_backend.documents.render_docx import Entry, document_front
 from tta_backend.documents.report_tables import ReportTable
 from tta_backend.documents.resolve import (
     APPENDIX_LETTER,
@@ -78,10 +88,12 @@ from tta_backend.documents.resolve import (
     Resolved,
     ResolvedTable,
     appendix_captions,
+    appendix_entry,
     bodies,
     draw_figure_plan,
     empty_note,
     figure_caption,
+    figure_entry,
     figure_sources,
     has_daily,
     is_empty,
@@ -91,15 +103,22 @@ from tta_backend.documents.resolve import (
     resolve,
     section_numbers,
     table_caption,
+    table_entry,
     unavailable,
     undrawn,
     with_period,
+    word_sections,
 )
 
 # Screen resolution: half the print's, so a full-width figure is about 975 pixels wide.
 VIEW_DPI = 150
 # How many bytes of drawn figures the cache keeps, least recently used dropped first.
 FIGURE_CACHE_BYTES = 64 * 1024 * 1024
+
+WITHOUT_DOI = (
+    "NASA's catalogue could not be read just now, so these references have no DOI: {names}. "
+    "Refresh the document to add them."
+)
 
 Json = dict[str, Any]
 
@@ -257,6 +276,7 @@ class _Blocks:
             "number": number,
             "index": index,
             "caption": f"Figure {number}{figure_caption(figure, block.attrs.caption)}",
+            "entry": f"Figure {number}{figure_entry(figure, block.attrs.caption)}",
             "panels": [_panel(panel, position, many) for position, panel in enumerate(figure.panels)],
         }
 
@@ -279,6 +299,7 @@ class _Blocks:
             "number": number,
             "label": f"Table {number}",
             "caption": f"Table {number}{table_caption(shown, block.attrs.caption, appendix_number)}",
+            "entry": f"Table {number}{table_entry(shown, block.attrs.caption)}",
             "problem": None, "notice": shown.notice, "headers": [], "rows": [],
         }
         if shown.report is None:
@@ -298,9 +319,11 @@ def _daily_blocks(shown: ResolvedTable, number: int, appendix_number: int) -> li
     return [
         {
             "type": "table", "number": None, "label": f"Table {APPENDIX_LETTER}{appendix_number}", "caption": caption,
+            # The table is listed once, at its first part.
+            "entry": appendix_entry(shown, number, appendix_number) if index == 0 else None,
             "problem": None, "notice": None, **_report(part),
         }
-        for caption, part in zip(captions, shown.report.daily.parts, strict=True)
+        for index, (caption, part) in enumerate(zip(captions, shown.report.daily.parts, strict=True))
     ]
 
 
@@ -523,6 +546,57 @@ async def document_view(
     }
 
 
+def _part_block(part: Part) -> Json:
+    def plain(text: str) -> list[Json]:
+        return [{"type": "text", "text": text, "bold": False, "italic": False, "unverified": False}]
+
+    if part.kind == "heading":
+        return {"type": "heading", "level": 2, "content": plain(part.text)}
+    if part.kind in ("bullets", "steps"):
+        return {"type": "list", "ordered": part.kind == "steps", "items": [[plain(item)] for item in part.items]}
+    return {"type": "paragraph", "content": plain(part.text)}
+
+
+async def methods_view(
+    sections: Sequence[Section], revisions: Mapping[str, Revision], *,
+    user_id: str, reader: RenderReader, methods: MethodsReader,
+) -> Json:
+    """The references and the methods appendix the Word file ends with, each None when it has none. Read apart
+    from ``document_view``, since citations come from the data service."""
+    printed = word_sections(sections, revisions)
+    resolved = await resolve(bodies(printed, revisions), user_id=user_id, reader=reader)
+    uses = printed_uses(printed, revisions, section_numbers(sections, revisions), resolved)
+    found = await document_methods(uses, user_id=user_id, reader=methods)
+    appendix = methods_appendix(found, after_daily=any(has_daily(t) and not is_empty(t) for t in resolved.tables))
+    return {
+        "references": {
+            "title": REFERENCES_TITLE,
+            "items": [{"number": number, "text": text} for number, text in enumerate(found.references, start=1)],
+            "notice": WITHOUT_DOI.format(names="; ".join(found.without_doi)) if found.without_doi else None,
+        } if found.references else None,
+        "methods": {
+            "title": appendix.title, "blocks": [_part_block(part) for part in appendix.parts],
+        } if appendix is not None else None,
+    }
+
+
+async def contents_view(
+    document: Document, sections: Sequence[Section], revisions: Mapping[str, Revision], *,
+    user_id: str, reader: RenderReader, methods: MethodsReader, pages: PageNumbers, cache: FigureCache,
+) -> Json:
+    """The Word file's contents and lists of figures and tables, each entry with its page there, None when the
+    file could not be laid out."""
+    front, numbered = await document_front(
+        document, sections, revisions, user_id=user_id, reader=reader, methods=methods, pages=pages,
+        draw=_draw, drawn=cache.for_user(user_id),
+    )
+
+    def lines(entries: Sequence[Entry]) -> list[Json]:
+        return [{"text": e.text, "level": e.level, "page": numbered.get(e.bookmark)} for e in entries]
+
+    return {"contents": lines(front.contents), "figures": lines(front.figures), "tables": lines(front.tables)}
+
+
 async def edit_view(
     sections: Sequence[Section], revisions: Mapping[str, Revision], section: Section, *,
     user_id: str, reader: RenderReader,
@@ -621,6 +695,7 @@ def _data_url(png: bytes | None) -> str | None:
 
 
 __all__ = [
-    "FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "change_view", "document_view", "figure_view",
-    "review_view",
+    "FIGURE_CACHE_BYTES", "VIEW_DPI", "FigureCache", "StaleFigure", "change_view", "contents_view",
+    "document_view", "figure_view",
+    "methods_view", "review_view",
 ]

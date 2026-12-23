@@ -253,8 +253,11 @@ async def handle_lineage(
     return merged, citations, not service.failed
 
 
-async def load_result(stores: Stores, user_id: str, run_id: str, earthdata: EarthdataSession | None) -> ResultRecord:
-    """The record of the user's run ``run_id``; ResultNotFound when there is no result of theirs."""
+async def load_result(
+    stores: Stores, user_id: str, run_id: str, earthdata: EarthdataSession | None, *, choices: bool = True,
+) -> ResultRecord:
+    """The record of the user's run ``run_id``; ResultNotFound when there is no result of theirs. Without
+    ``choices`` its products are left out, whose rules may take reading every run of the conversation."""
     if not RUN_ID_PATTERN.fullmatch(run_id):
         raise ResultNotFound(run_id)
     try:
@@ -270,7 +273,7 @@ async def load_result(stores: Stores, user_id: str, run_id: str, earthdata: Eart
     figures = list(result.charts)
     for entry in entries:
         figures.extend(_entry_figures(entry))
-    products = await product_choices(stores, user_id, run, records, entries)
+    products = await product_choices(stores, user_id, run, records, entries) if choices else ()
     merged, citations, answered = await handle_lineage(stores, user_id, list(records), earthdata)
     answers = tuple(
         {"step": e.step, "answer": e.result} for e in entries if e.kind == "ask" and e.status == "done" and e.result is not None
