@@ -8,17 +8,24 @@ The rules, the same for every layout:
 - A column's unit is in its header, as "Value (ppm)"; there is no units row.
 - A number in the pollutant's standards unit prints at the pollutant's reporting decimals, truncated as EPA
   truncates. Any other column of numbers prints every value with the decimals its most precise value needs
-  as ``plain_number`` gives it, at most 3, so 0.080 and 0.08 never share a column; a column of whole numbers
-  prints them whole. Thousands are grouped, except in a column of whole numbers all under 10,000 (years, counts).
+  as ``plain_number`` gives it, so 0.080 and 0.08 never share a column and 0.0709 keeps its last digit. When
+  that is more than 3 decimals and the largest value is over MAX_SPREAD times the smallest, or a value needs
+  scientific form, each value prints as ``plain_number`` gives it instead. A column of whole numbers prints
+  them whole. In a generic table only ``value`` is known to be in the table's unit, so only it is truncated.
+- Thousands are grouped, except in a column of whole numbers all under 10,000 and in a column named as an
+  identifier (``_is_identifier``), such as a ZIP code.
 - A cell holding a date prints "Jun 3, 2024", and a date and minute "Jun 3, 2024 14:00".
-- A standard-like column (``THRESHOLD_COLUMNS``) with one printed value in every row is left out and stated
-  once in ``notes`` as "Standard: 0.070 ppm (8-hour).", which the caption carries after its what, where and when.
+- A column holding a standard or a threshold with one printed value in every row is left out and stated once
+  in ``notes``, which the caption carries after its what, where and when: a standard as "Standard: 0.070 ppm
+  (8-hour).", a ``threshold``, which a person may have chosen, as "Threshold: 35.". ``level`` is the standard
+  in the exceedance-day layout; in a generic table it may be anything, so there it stays a column.
 - In a table of at least two rows, a column missing ("—") in every row is left out, unless every column is; a
   day of a line summary stays, so a day with no values still shows. In a table of one row the dash is kept, as
   the only sign its value is missing.
-- A column that restates another (``measured`` restates ``value``) is left out when they print the same in
-  every row. In a generic table, a column that prints the same as an earlier one in every row is left out too,
-  when there are at least two rows, its values are not all one, and it is not a statistic.
+- ``measured`` in the exceedance-day layout restates ``value``, so it is left out when they print the same in
+  every row. No other column is left out for matching another: equal values are data.
+- A line summary's days are compared with a standard, emphasised and counted only when the caller says which
+  averaging period its daily values belong to (``daily_period``).
 - A line summary whose columns would number more than MAX_PORTRAIT_COLUMNS prints one row per line with its
   statistics; its day columns go to ``daily``, turned so each day is a row and each line a column, in parts
   of at most MAX_APPENDIX_VALUE_COLUMNS lines, for an appendix. A line's column is headed by its site's name
@@ -28,6 +35,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -46,13 +54,19 @@ MISSING = "—"
 MAX_PORTRAIT_COLUMNS = 9
 # 9 in of landscape text over a date column and 10 values leaves 0.82 in a column.
 MAX_APPENDIX_VALUE_COLUMNS = 10
-# Columns that hold a standard or threshold, not a measurement.
-THRESHOLD_COLUMNS = frozenset({"level", "standard_level", "naaqs_level", "standard", "threshold"})
-# Columns that hold a statistic, which may equal another without restating it.
-STATISTIC_COLUMNS = frozenset({"min", "mean", "max", "median", "std", "count", "peak_value"})
+# What a note calls the one value of a column that holds a standard or a threshold, not a measurement.
+_STANDARD = "Standard"
+_NOTE_LABELS = {"standard_level": _STANDARD, "naaqs_level": _STANDARD, "standard": _STANDARD, "threshold": "Threshold"}
 # Whole numbers from here up have their thousands grouped.
 _GROUP_WHOLE_FROM = 10_000
-# Day columns more than this far apart are not days of a daily series.
+# Column names, lower case with words joined by "_", whose numbers are identifiers, and endings that say the same.
+_IDENTIFIERS = frozenset({"id", "code", "zip", "fips", "year"})
+_IDENTIFIER_ENDINGS = ("_id", "_code", "_zip", "_fips")
+# Past this many decimals, a column whose largest value is over MAX_SPREAD times its smallest prints each value
+# with its own decimals.
+_SHARED_DECIMALS = 3
+MAX_SPREAD = 100
+# Date columns are the days of a daily series when some two are at most this far apart.
 _MAX_DAY_GAP = datetime.timedelta(days=6)
 
 EXCEEDANCE_DAYS = "exceedance_days"
@@ -121,20 +135,24 @@ def report_table(
     pollutant: str | None = None,
     unit: str | None = None,
     site_names: Mapping[str, str] | None = None,
+    daily_period: str | None = None,
 ) -> ReportTable:
     """The table laid out for print.
 
     ``pollutant`` is a standards key (``o3``, ``pm25``, ...); with it, a value
     in the pollutant's standards unit is truncated to its reporting decimals.
     ``unit`` is the value unit of the table, used where rows carry no unit.
-    ``site_names`` names a line summary's lines by site id.
+    ``site_names`` names a line summary's lines by site id. ``daily_period``
+    is the averaging period ("8-hour") of the standard whose daily statistic
+    a line summary's daily values are; None when they are not known to be one,
+    and then they are compared with no standard.
     """
     known = pollutant if pollutant in load_standards() else None
     total = len(rows)
     kept = rows[:MAX_REPORT_ROWS]
     layout = table_layout(columns)
     if layout == LINE_SUMMARY:
-        made = _line_summary(list(columns), kept, known, unit, site_names or {})
+        made = _line_summary(list(columns), kept, known, unit, site_names or {}, daily_period)
     else:
         build = {
             EXCEEDANCE_DAYS: _exceedance_days,
@@ -143,7 +161,7 @@ def report_table(
             GENERIC: _generic,
         }[layout]
         made = _Layout(build(list(columns), kept, known, unit))
-    headers, cells, notes = _finish(made.columns, known, len(kept), general=layout == GENERIC)
+    headers, cells, notes = _finish(made.columns, known, len(kept))
     return ReportTable(
         layout=layout,
         headers=tuple(headers),
@@ -188,12 +206,23 @@ def _reported(number: float, pollutant: str) -> str:
 
 
 def _decimals(numbers: Sequence[float]) -> int | None:
-    """The decimals a column of numbers prints with: as many as its most precise value needs, at most 3.
-    None when a value is below 0.001, so each prints as ``plain_number`` gives it."""
-    if any(0 < abs(n) < 1e-3 for n in numbers):
+    """The decimals a column of numbers prints with: as many as its most precise value needs. None when each
+    value prints as ``plain_number`` gives it: one is in scientific form, or more than _SHARED_DECIMALS are
+    needed and the largest is over MAX_SPREAD times the smallest, zeros aside."""
+    texts = [plain_number(n) for n in numbers]
+    if any("e" in text for text in texts):
         return None
-    places = [len(text.split(".")[1]) for text in (plain_number(n) for n in numbers) if "." in text]
-    return min(max(places, default=0), 3)
+    places = max((len(text.split(".")[1]) for text in texts if "." in text), default=0)
+    sizes = [abs(n) for n in numbers if n]
+    if places > _SHARED_DECIMALS and max(sizes) > MAX_SPREAD * min(sizes):
+        return None
+    return places
+
+
+def _is_identifier(name: str) -> bool:
+    """Whether a column's name says its numbers identify something, as "zip" and "Site ID" do."""
+    key = re.sub(r"[\s-]+", "_", name.strip().lower())
+    return key in _IDENTIFIERS or key.endswith(_IDENTIFIER_ENDINGS)
 
 
 def _unit_text(value: Any) -> str:
@@ -223,6 +252,8 @@ class _Column:
     emphasis: list[bool] = field(default_factory=list)
     # The key of a column this one restates.
     restates: str | None = None
+    # What a note calls its value when every row prints the same one; None keeps it a column.
+    note: str | None = None
     # Kept when missing in every row.
     keep_empty: bool = False
 
@@ -246,7 +277,7 @@ def _cells(column: _Column, pollutant: str | None) -> list[ReportCell]:
     plain = [n for v, r in zip(column.values, reported, strict=True) if not r and (n := _number(v)) is not None]
     whole = all(n.is_integer() for n in plain)
     decimals = 0 if whole else _decimals(plain)
-    group = not whole or any(abs(n) >= _GROUP_WHOLE_FROM for n in plain)
+    group = not _is_identifier(column.key) and (not whole or any(abs(n) >= _GROUP_WHOLE_FROM for n in plain))
     return [
         _cell(value, pollutant if is_reported else None, decimals, group, emphasised)
         for value, is_reported, emphasised in zip(column.values, reported, emphasis, strict=True)
@@ -290,13 +321,13 @@ def _naaqs_period(pollutant: str | None, level: float | None, unit: str) -> str 
 
 
 def _standard_text(shown: str, unit: str, period: str | None) -> str:
-    """A standard as a note states it: "0.070 ppm (8-hour)"."""
+    """A standard or threshold as a note states it: "0.070 ppm (8-hour)"."""
     text = f"{shown} {unit}" if unit else shown
     return f"{text} ({period})" if period else text
 
 
 def _finish(
-    columns: Sequence[_Column], pollutant: str | None, count: int, *, general: bool,
+    columns: Sequence[_Column], pollutant: str | None, count: int,
 ) -> tuple[list[str], list[list[ReportCell]], list[str]]:
     """Headers, rows and notes, with the columns that say nothing left out (see the module's rules)."""
     cells = [_cells(column, pollutant) for column in columns]
@@ -311,18 +342,13 @@ def _finish(
             continue
         shown = texts[index]
         distinct = set(shown)
-        if column.key in THRESHOLD_COLUMNS and count and len(distinct) == 1 and MISSING not in distinct:
+        if column.note is not None and count and len(distinct) == 1 and MISSING not in distinct:
             level = next((n for n in (_number(v) for v in column.values) if n is not None), None)
-            period = _naaqs_period(pollutant, level, column.unit)
-            notes.append(f"Standard: {_standard_text(shown[0], column.unit, period)}.")
+            period = _naaqs_period(pollutant, level, column.unit) if column.note == _STANDARD else None
+            notes.append(f"{column.note}: {_standard_text(shown[0], column.unit, period)}.")
             continue
         if column.restates is not None and any(
             columns[k].key == column.restates and texts[k] == shown for k in keep
-        ):
-            continue
-        if (
-            general and count >= 2 and len(distinct) > 1 and column.key not in STATISTIC_COLUMNS
-            and any(texts[k] == shown for k in keep)
         ):
             continue
         keep.append(index)
@@ -357,7 +383,10 @@ def _exceedance_days(columns: list[str], rows: Sequence[Mapping[str, Any]], poll
         if key not in _EXCEEDANCE_UNITED:
             out.append(_Column(key, label, values))
             continue
-        column = _Column(key, label, values, _first(units), reported, restates="value" if key == "measured" else None)
+        column = _Column(
+            key, label, values, _first(units), reported, restates="value" if key == "measured" else None,
+            note=_STANDARD if key == "level" else None,
+        )
         if key == "value":
             column.emphasis = [_exceeds(row) for row in rows]
         out.append(column)
@@ -418,7 +447,7 @@ def _monitor_map(columns: list[str], rows: Sequence[Mapping[str, Any]], pollutan
         if key == "value":
             out.append(_Column(key, label, values, _first(units), reported, [_above(row) for row in rows]))
         elif key == "standard_level":
-            out.append(_Column(key, label, values, _first(units), reported))
+            out.append(_Column(key, label, values, _first(units), reported, note=_STANDARD))
         else:
             out.append(_Column(key, label, values))
     return out
@@ -442,21 +471,23 @@ def _date_columns(columns: Sequence[str]) -> list[str]:
 
 
 def _are_days(columns: Sequence[str]) -> bool:
-    """Whether date columns are the days of a daily series: none more than _MAX_DAY_GAP from the next."""
+    """Whether date columns are the days of a daily series: some two at most _MAX_DAY_GAP apart, so a gap in the
+    series does not matter, and weekly and monthly values are not days."""
     dates = sorted(datetime.date.fromisoformat(c) for c in columns)
-    return bool(dates) and all(later - earlier <= _MAX_DAY_GAP for earlier, later in zip(dates, dates[1:], strict=False))
+    return any(later - earlier <= _MAX_DAY_GAP for earlier, later in zip(dates, dates[1:], strict=False))
 
 
-def _daily_standard(pollutant: str | None, unit: str | None) -> _Standard | None:
-    """The short-term NAAQS a daily value of the pollutant is compared with, as the exceedance days are; None
-    when the pollutant has none or the table's unit is not the standard's."""
+def _daily_standard(pollutant: str | None, unit: str | None, period: str | None) -> _Standard | None:
+    """The pollutant's NAAQS for ``period``, whose daily statistic the daily values are; None without a period,
+    for an annual standard, which no single day is compared with, when the pollutant has no such standard, and
+    when the table's unit is not the standard's."""
     found = POLLUTANTS.get(pollutant or "")
-    if found is None or not unit:
+    if found is None or not unit or period is None or period == "annual":
         return None
-    period = found.standard().averaging_period
-    if period == "annual":
+    try:
+        naaqs = found.naaqs(period)
+    except KeyError:
         return None
-    naaqs = found.naaqs(period)
     if unit_key(naaqs.unit) != unit_key(unit):
         return None
     shown = _reported(naaqs.level, found.key) if _truncates(found.key, naaqs.unit) else plain_number(naaqs.level)
@@ -465,17 +496,18 @@ def _daily_standard(pollutant: str | None, unit: str | None) -> _Standard | None
 
 def _line_summary(
     columns: list[str], rows: Sequence[Mapping[str, Any]], pollutant: str | None, unit: str | None,
-    names: Mapping[str, str],
+    names: Mapping[str, str], period: str | None,
 ) -> _Layout:
     """Site, its name when known, each day's value, min, mean and max in the table's unit, how many values, and
-    how many days were above the standard; past MAX_PORTRAIT_COLUMNS, the days move to ``daily``. Date columns
-    that are not the days of a daily series are laid out alike, with no standard and their count as values."""
+    how many days were above the standard; past MAX_PORTRAIT_COLUMNS, the days move to ``daily``. ``period`` is
+    the averaging period the daily values belong to; without one there is no standard. Date columns that are not
+    the days of a daily series are laid out alike, their count as values."""
     days = _date_columns(columns)
-    daily = _are_days(days)
+    daily = bool(days) and (period is not None or _are_days(days))
     shown_unit = printed_unit(unit or "")
     truncating = unit is not None and _truncates(pollutant, unit)
     reported = [truncating] * len(rows)
-    standard = _daily_standard(pollutant, unit) if daily else None
+    standard = _daily_standard(pollutant, unit, period) if daily else None
 
     def above(value: Any) -> bool:
         number = _number(value)
@@ -493,7 +525,10 @@ def _line_summary(
     tail = [_Column("count", "Days with data" if daily else "Values", [row.get("count") for row in rows])]
     if standard is not None:
         tail.append(_Column("days_above", "Days above standard", [sum(above(row.get(d)) for d in days) for row in rows]))
-    others = [_Column(c, c, [row.get(c) for row in rows]) for c in columns if c not in _LINE_OWN and c not in days]
+    others = [
+        _Column(c, c, [row.get(c) for row in rows], note=_NOTE_LABELS.get(c))
+        for c in columns if c not in _LINE_OWN and c not in days
+    ]
     notes = [f"Standard: {standard.text}."] if standard is not None else []
     day_columns = [
         _Column(
@@ -566,7 +601,7 @@ def _generic(columns: list[str], rows: Sequence[Mapping[str, Any]], pollutant: s
             continue
         values = [row.get(key) for row in rows]
         if key != "value":
-            out.append(_Column(key, key, values))
+            out.append(_Column(key, key, values, note=_NOTE_LABELS.get(key)))
         elif mixed:
             own = [row.get("unit") for row in rows]
             out.append(_Column(
@@ -585,8 +620,8 @@ __all__ = [
     "MAX_APPENDIX_VALUE_COLUMNS",
     "MAX_PORTRAIT_COLUMNS",
     "MAX_REPORT_ROWS",
+    "MAX_SPREAD",
     "MISSING",
-    "THRESHOLD_COLUMNS",
     "DailyValues",
     "ReportCell",
     "ReportTable",

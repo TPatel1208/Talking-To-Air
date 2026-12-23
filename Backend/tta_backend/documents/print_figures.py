@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import io
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -649,10 +649,11 @@ def _smoke_handles(densities: Sequence[str]) -> list[Any]:
     ]
 
 
-def _keyed_densities(payload: Mapping[str, Any]) -> list[str]:
-    """The densities a smoke map's key lists: those it shows, when one of them is given; else none."""
-    drawn = [d for d, _ in _smoke_layers(_features(payload.get("polygons")))]
-    return drawn if any(d != "unknown" for d in drawn) else []
+def _keyed_densities(drawn: Iterable[str]) -> list[str]:
+    """The densities a key lists for smoke drawn at ``drawn``, lightest first: all of them when one is given,
+    none when every one is unknown."""
+    shown = set(drawn)
+    return [d for d in SMOKE_COLORS if d in shown] if shown - {"unknown"} else []
 
 
 def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
@@ -660,8 +661,7 @@ def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Exten
     if extent is None:
         return None
     layers = _smoke_layers(_features(payload.get("polygons")))
-    drawn = [d for d, _ in layers]
-    keyed = drawn if legend and any(d != "unknown" for d in drawn) else []
+    keyed = _keyed_densities(d for d, _ in layers) if legend else []
     below = _key_height(len(keyed), 4, width_in, titled=False) if keyed else 0.0
     fig, ax = _map_axes(width_in, extent, below)
     _draw_polygons(ax, layers)
@@ -676,7 +676,7 @@ def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Exten
 
 def map_key(payloads: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     """One legend for a panel figure's maps, as a payload ``print_png`` draws: the AQI categories any of its monitor
-    maps shows, or the smoke densities any of its smoke maps shows. None for other figures, for monitor maps of
+    maps shows, or the smoke densities its smoke maps show together. None for other figures, for monitor maps of
     different pollutants or averaging periods, and when there is nothing to list."""
     kinds = {figure_kind(p) for p in payloads}
     if kinds == {"monitor_map"}:
@@ -692,8 +692,7 @@ def map_key(payloads: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
             "entries": [{"label": label, "color": color, "hollow": hollow, "mark": "site"} for label, color, hollow in entries],
         }
     if kinds == {"polygon_map"}:
-        shown = {d for p in payloads for d in _keyed_densities(p)}
-        densities = [d for d in SMOKE_COLORS if d in shown]
+        densities = _keyed_densities(d for p in payloads for d, _ in _smoke_layers(_features(p.get("polygons"))))
         if not densities:
             return None
         return {

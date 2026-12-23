@@ -270,6 +270,28 @@ class RenderDocxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("See Section 2", texts)
         self.assertFalse([t for t in texts if "Smoke" in t or "Nothing yet" in t], texts)
 
+    async def test_a_section_of_only_headings_and_gaps_is_left_out(self):
+        smoke, close = section("smoke", "Smoke", 0), section("close", "Conclusion", 1)
+        revisions = {
+            smoke.id: revision(smoke, SectionBody(content=(
+                Heading(attrs=HeadingAttrs(level=2), content=(text("Plumes"),)),
+                GapNode(attrs=GapAttrs(missing="Smoke imagery", reason="None found")),
+            ))),
+            close.id: revision(close, SectionBody(content=(para(text("Done.")),))),
+        }
+        texts = all_texts(await render_docx(self.document, [smoke, close], revisions, user_id=USER, reader=self.reader))
+        self.assertIn("1 Conclusion", texts)
+        self.assertFalse([t for t in texts if "Smoke" in t or "Plumes" in t], texts)
+
+    async def test_with_every_section_left_out_no_page_follows_the_title(self):
+        smoke = section("smoke", "Smoke", 0)
+        gaps = revision(smoke, SectionBody(content=(GapNode(attrs=GapAttrs(missing="Imagery", reason="None found")),)))
+        doc = open_docx(io.BytesIO(
+            await render_docx(self.document, [smoke], {smoke.id: gaps}, user_id=USER, reader=self.reader),
+        ))
+        self.assertEqual([p.text for p in doc.paragraphs], ["Exceptional event demonstration"])
+        self.assertFalse(list(doc.element.body.iter(qn("w:br"))))
+
     async def test_lists_use_the_list_styles(self):
         doc = open_docx(io.BytesIO(await self.render()))
         styles = {p.text: p.style.name for p in doc.paragraphs if p.style is not None}

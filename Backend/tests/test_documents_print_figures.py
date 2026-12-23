@@ -346,6 +346,14 @@ class MapKeyTests(_EmptyBasemap, unittest.IsolatedAsyncioTestCase):
         assert key is not None
         self.assertEqual([e["label"] for e in key["entries"]], ["Light smoke", "Heavy smoke"])
 
+    def test_a_smoke_key_lists_smoke_of_no_given_density_in_a_panel_of_its_own(self):
+        unknown = _polygon_map([_polygon(-80, 40, -76, 42, "unknown")], [-80, 40, -76, 42])
+        heavy = _polygon_map([_polygon(-80, 40, -76, 42, "heavy")], [-80, 40, -76, 42])
+        key = print_figures.map_key([unknown, heavy])
+        assert key is not None
+        self.assertEqual({e["density"] for e in key["entries"]}, {"unknown", "heavy"})
+        self.assertIsNone(print_figures.map_key([unknown, unknown]))
+
     async def test_a_key_is_drawn_as_a_legend_alone_at_the_text_width(self):
         key = print_figures.map_key([_monitor_map(2, [0.04]), _monitor_map(2, [0.09])])
         assert key is not None

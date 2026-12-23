@@ -17,9 +17,13 @@ own title is not printed in it.
 A table with no rows is not printed or numbered in the Word file; the document
 view shows a line in its place.
 
+A table of daily values is compared with a standard only when its lineage
+records that they are that standard's daily statistic
+(``Lineage.daily_period``).
+
 Sections are numbered as the Word file prints them (``section_numbers``): an
-excluded section, and one whose text holds nothing but gaps, which are notes
-for reviewers, are left out and take no number.
+excluded section, and one whose text holds nothing but headings and gaps,
+which are notes for reviewers, are left out and take no number.
 
 Maps of one kind in a figure share an extent covering the figure's area, read
 from the nearest records of their lineage that hold an area's bounds, and all
@@ -54,6 +58,7 @@ from tta_backend.documents.nodes import (
     FigureRef,
     FindingRef,
     GapNode,
+    Heading,
     SectionBody,
     TableRef,
     figure_refs,
@@ -72,6 +77,8 @@ from tta_backend.documents.print_figures import (
     shared_extent,
 )
 from tta_backend.documents.report_tables import LINE_SUMMARY, MAX_REPORT_ROWS, ReportTable, report_table, table_layout
+from tta_backend.domain.monitors.airnow_files import DAILY_STATISTICS
+from tta_backend.domain.monitors.pollutants import POLLUTANTS
 from tta_backend.harness.capabilities.common import area_label
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
@@ -106,6 +113,10 @@ STORED_COPY_NOTICE = "The source data is no longer stored, so the table shows th
 _MAX_LINEAGE = 64
 # Figure kinds drawn as maps, which share an extent when they are panels of one figure.
 _MAP_KINDS = frozenset({"heatmap", "polygon_map", "monitor_map"})
+# The operation that makes a line summary, and the sources whose series can hold a standard's daily statistic.
+_LINE_SUMMARY_OPERATION = "operations.line_summary"
+_AQS_READINGS = "sources.monitors.readings"
+_AIRNOW_DAILY = "sources.airnow.daily"
 # Disclosure wordings that mark a run's data as preliminary.
 _PRELIMINARY_MARKERS = ("preliminary", "not yet certified")
 
@@ -269,8 +280,8 @@ def bodies(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> li
 
 def prints(revision: Revision | None) -> bool:
     """Whether a section not excluded prints in the Word file: unwritten, so its notice prints, or holding a block
-    other than a gap."""
-    return revision is None or any(not isinstance(block, GapNode) for block in revision.body.content)
+    other than a heading or a gap."""
+    return revision is None or any(not isinstance(block, GapNode | Heading) for block in revision.body.content)
 
 
 def word_sections(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> list[Section]:
@@ -281,6 +292,25 @@ def word_sections(sections: Sequence[Section], revisions: Mapping[str, Revision]
 def section_numbers(sections: Sequence[Section], revisions: Mapping[str, Revision]) -> dict[str, int]:
     """Each printed section's number by key, 1, 2, 3 in order; sections left out of the Word file have none."""
     return {s.key: index for index, s in enumerate(word_sections(sections, revisions), start=1)}
+
+
+def _statistic_period(source: HandleRecord) -> str | None:
+    """The averaging period of the standard whose daily statistic a source's series holds. AQS daily readings are
+    the statistic of the pollutant's first standard, or of the ``averaging`` recorded; AirNow daily values that
+    of its first standard. None for hourly readings, any other source, and a record that does not say."""
+    parameters = source.parameters
+    pollutant = POLLUTANTS.get(str(parameters.get("pollutant")))
+    if pollutant is None:
+        return None
+    if source.operation == _AIRNOW_DAILY:
+        return pollutant.standard().averaging_period if pollutant.key in DAILY_STATISTICS else None
+    if source.operation != _AQS_READINGS or parameters.get("frequency") != "daily":
+        return None
+    averaging = parameters.get("averaging")
+    try:
+        return pollutant.standard(None if averaging is None else str(averaging)).averaging_period
+    except KeyError:
+        return None
 
 
 class Lineage:
@@ -350,6 +380,14 @@ class Lineage:
             generation = [p for r in records for p in r.parents if p not in seen]
             seen.update(generation)
         return {}
+
+    async def daily_period(self, record: HandleRecord) -> str | None:
+        """The averaging period ("8-hour") of the standard whose daily statistic a line summary's values are, from
+        the record of the series it was made of; None when that does not say they are one."""
+        if record.operation != _LINE_SUMMARY_OPERATION or len(record.parents) != 1:
+            return None
+        source = await self.record(record.parents[0])
+        return _statistic_period(source) if source is not None else None
 
     async def area_bounds(self, handle_ids: Sequence[str]) -> Extent | None:
         """The bounds of the areas the nearest generation of the handles' lineage that records any holds, all of
@@ -550,8 +588,11 @@ async def resolve_table(ref: TableRef, tables: Mapping[str, Mapping[str, Any]], 
         total = stored_total if isinstance(stored_total, int) and stored_total > len(rows) else len(rows)
         if total > len(rows) and len(rows) < MAX_REPORT_ROWS:
             notice = STORED_COPY_NOTICE.format(shown=len(rows), total=total)
-    names = await known.site_names(record) if record is not None and table_layout(columns) == LINE_SUMMARY else {}
-    report = report_table(columns, rows, pollutant=pollutant, unit=unit, site_names=names)
+    names: dict[str, str] = {}
+    period: str | None = None
+    if record is not None and table_layout(columns) == LINE_SUMMARY:
+        names, period = await known.site_names(record), await known.daily_period(record)
+    report = report_table(columns, rows, pollutant=pollutant, unit=unit, site_names=names, daily_period=period)
     if total > report.total_rows:
         report = dataclasses.replace(report, total_rows=total, truncated=True)
     title = payload.get("title")

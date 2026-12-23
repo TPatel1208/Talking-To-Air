@@ -28,7 +28,9 @@ stored. The contents and the lists of figures and tables are Word TOC fields
 whose cached result is their entries, written here, so they read correctly
 when the file opens and Word adds page numbers when its fields are updated; a
 list with no entries is left out. Each caption number is a SEQ field whose
-cached result is the computed number. Nothing asks Word to update fields on
+cached result is the computed number, an appendix table's restarting at 1
+after its letter, so Word lists it too; the caption of a continued part holds
+no field, so its table is listed once. Nothing asks Word to update fields on
 open. With python-docx's default template the margins are 1 in all round, so
 the text is TEXT_WIDTH_IN wide.
 
@@ -79,6 +81,7 @@ from tta_backend.documents.nodes import (
 )
 from tta_backend.documents.print_figures import TEXT_WIDTH_IN, Frame, print_png
 from tta_backend.documents.resolve import (
+    APPENDIX_LETTER,
     APPENDIX_TITLE,
     EXTERNAL_FIGURE_PLACEHOLDER,
     NOT_WRITTEN,
@@ -120,6 +123,8 @@ FIGURES_INSTRUCTION = 'TOC \\h \\z \\c "Figure"'
 TABLES_INSTRUCTION = 'TOC \\h \\z \\c "Table"'
 SEQ_INSTRUCTION = "SEQ Figure \\* ARABIC"
 TABLE_SEQ_INSTRUCTION = "SEQ Table \\* ARABIC"
+# The first appendix table's number, which restarts the count.
+APPENDIX_SEQ_INSTRUCTION = f"{TABLE_SEQ_INSTRUCTION} \\r 1"
 # A notice's shading and border, light enough to print.
 _NOTICE_FILL = "F2F2F2"
 _BORDER_COLOR = "7F7F7F"
@@ -514,9 +519,15 @@ class _Builder:
         for appendix_number, (number, shown) in enumerate(self.appendix, start=1):
             assert shown.report is not None and shown.report.daily is not None
             texts = appendix_captions(shown, number, appendix_number)
-            for text, part in zip(texts, shown.report.daily.parts, strict=True):
+            for index, (text, part) in enumerate(zip(texts, shown.report.daily.parts, strict=True)):
                 caption = self.doc.add_paragraph(style=_style(self.doc, "Caption"))
                 caption.paragraph_format.keep_with_next = True
+                if index == 0:
+                    lead = f"Table {APPENDIX_LETTER}"
+                    _run(caption, lead)
+                    instruction = APPENDIX_SEQ_INSTRUCTION if appendix_number == 1 else TABLE_SEQ_INSTRUCTION
+                    add_field(caption, instruction, str(appendix_number))
+                    text = text.removeprefix(f"{lead}{appendix_number}")
                 _run(caption, text)
                 self.report(part)
 
@@ -627,10 +638,12 @@ def _build(
 ) -> bytes:
     doc = _open(template_path)
     _paragraph(doc, document.title, _style(doc, "Title"))
-    # The front matter goes before this page break once the body has given its entries.
-    anchor = doc.add_paragraph()
-    anchor.add_run().add_break(WD_BREAK.PAGE)
     builder = _Builder(doc, resolved, numbers)
+    # The front matter goes before this page break once the body has given its entries; with no section printed
+    # nothing follows the title, so there is neither.
+    anchor = doc.add_paragraph() if sections else None
+    if anchor is not None:
+        anchor.add_run().add_break(WD_BREAK.PAGE)
     heading = _style(doc, "Heading 1")
     for section in sections:
         title = _paragraph(doc, f"{numbers[section.key]} {section.title}", heading)
@@ -640,7 +653,8 @@ def _build(
             _notice(doc, NOT_WRITTEN)
         else:
             builder.body(revision.body)
-    builder.front_matter(anchor)
+    if anchor is not None:
+        builder.front_matter(anchor)
     builder.appendix_section()
     output = io.BytesIO()
     doc.save(output)

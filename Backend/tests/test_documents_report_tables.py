@@ -67,6 +67,13 @@ def line_rows(sites: int, dates: list[str]) -> list[dict]:
     return rows
 
 
+def ozone_table(rows: list[dict], dates: list[str], period: str | None = "8-hour"):
+    """The rows as a line summary of ozone in ppm, its daily values those of the ``period`` standard."""
+    return report_table(
+        ["series", *dates, "min", "mean", "max", "count"], rows, pollutant="o3", unit="ppm", daily_period=period,
+    )
+
+
 def texts(table):
     return [[c.text for c in row] for row in table.rows]
 
@@ -88,7 +95,7 @@ class LineSummaryTests(unittest.TestCase):
     def test_a_narrow_table_keeps_its_days_with_units_in_the_headers(self):
         row = {"series": "34-001-0001", "2023-06-06": 40.27, "2023-06-07": None, "min": 40.27, "mean": 40.27,
                "max": 40.27, "count": 1}
-        table = report_table(self.COLUMNS, [row], pollutant="pm25", unit="ug/m3")
+        table = report_table(self.COLUMNS, [row], pollutant="pm25", unit="ug/m3", daily_period="24-hour")
 
         self.assertEqual(table.layout, "line_summary")
         self.assertEqual(table.headers, (
@@ -103,7 +110,7 @@ class LineSummaryTests(unittest.TestCase):
     def test_a_wide_table_prints_a_summary_and_moves_its_days_to_daily(self):
         dates = days(30)
         rows = line_rows(12, dates)
-        table = report_table(["series", *dates, "min", "mean", "max", "count"], rows, pollutant="o3", unit="ppm")
+        table = ozone_table(rows, dates)
 
         self.assertEqual(table.headers, (
             "Site ID", "Min (ppm)", "Mean (ppm)", "Max (ppm)", "Days with data", "Days above standard",
@@ -117,7 +124,7 @@ class LineSummaryTests(unittest.TestCase):
     def test_daily_values_are_turned_and_split_evenly_into_parts(self):
         dates = days(30)
         rows = line_rows(12, dates)
-        table = report_table(["series", *dates, "min", "mean", "max", "count"], rows, pollutant="o3", unit="ppm")
+        table = ozone_table(rows, dates)
         assert table.daily is not None
         first, second = table.daily.parts
 
@@ -135,11 +142,11 @@ class LineSummaryTests(unittest.TestCase):
     def test_exactly_the_portrait_limit_stays_whole(self):
         # Site ID, the days, min, mean, max, days with data and days above: 9 columns with 3 days.
         dates = days(3)
-        table = report_table(["series", *dates, "min", "mean", "max", "count"], line_rows(2, dates), pollutant="o3", unit="ppm")
+        table = ozone_table(line_rows(2, dates), dates)
         self.assertEqual(len(table.headers), MAX_PORTRAIT_COLUMNS)
         self.assertIsNone(table.daily)
         dates = days(4)
-        table = report_table(["series", *dates, "min", "mean", "max", "count"], line_rows(2, dates), pollutant="o3", unit="ppm")
+        table = ozone_table(line_rows(2, dates), dates)
         self.assertIsNotNone(table.daily)
 
     def test_site_names_are_printed_when_known(self):
@@ -164,12 +171,47 @@ class LineSummaryTests(unittest.TestCase):
     def test_no_standard_without_days_or_in_another_unit(self):
         hourly = report_table(["series", "min", "mean", "max", "count"], [
             {"series": "a", "min": 1.0, "mean": 2.0, "max": 3.0, "count": 24},
-        ], pollutant="o3", unit="ppm")
+        ], pollutant="o3", unit="ppm", daily_period="8-hour")
         self.assertEqual(hourly.headers, ("Site ID", "Min (ppm)", "Mean (ppm)", "Max (ppm)", "Values"))
         self.assertEqual(hourly.notes, ())
         dates = days(2)
-        other = report_table(["series", *dates, "min", "mean", "max", "count"], line_rows(1, dates), pollutant="o3", unit="ppb")
+        other = report_table(["series", *dates, "min", "mean", "max", "count"], line_rows(1, dates), pollutant="o3", unit="ppb",
+                             daily_period="8-hour")
         self.assertNotIn("Days above standard", other.headers)
+
+    def test_days_not_known_to_be_a_standards_statistic_are_compared_with_none(self):
+        for period in (None, "annual", "1-hour"):
+            with self.subTest(period=period):
+                narrow = ozone_table(line_rows(2, days(3)), days(3), period)
+                self.assertEqual(narrow.headers[-1], "Days with data")
+                self.assertEqual(narrow.notes, ())
+                self.assertFalse(any(c.emphasis for row in narrow.rows for c in row))
+                wide = ozone_table(line_rows(2, days(30)), days(30), period)
+                assert wide.daily is not None
+                self.assertIsNone(wide.daily.standard)
+                self.assertFalse(any(c.emphasis for part in wide.daily.parts for row in part.rows for c in row))
+
+    def test_the_standard_is_the_one_for_the_period_given(self):
+        rows = [{"series": "a", "2024-06-01": 10.0, "min": 10.0, "mean": 10.0, "max": 10.0, "count": 1}]
+        columns = ["series", "2024-06-01", "min", "mean", "max", "count"]
+        for period, note, above in (("8-hour", "Standard: 9.0 ppm (8-hour).", "1"), ("1-hour", "Standard: 35.0 ppm (1-hour).", "0")):
+            table = report_table(columns, rows, pollutant="co", unit="ppm", daily_period=period)
+            self.assertEqual((table.notes, texts(table)[0][-1]), ((note,), above))
+
+    def test_a_gap_in_a_daily_series_does_not_stop_it_being_daily(self):
+        dates = ["2024-06-01", "2024-06-02", "2024-06-20"]
+        self.assertEqual(ozone_table(line_rows(1, dates), dates, None).headers[-1], "Days with data")
+        self.assertEqual(ozone_table(line_rows(1, dates), dates).notes, ("Standard: 0.070 ppm (8-hour).",))
+
+    def test_known_daily_readings_are_daily_however_far_apart(self):
+        dates = ["2024-06-01", "2024-06-13", "2024-06-25"]
+        table = ozone_table(line_rows(1, dates), dates)
+        self.assertEqual(table.headers[-2:], ("Days with data", "Days above standard"))
+        self.assertEqual(texts(table)[0][-2:], ["2", "1"])
+
+    def test_weekly_columns_are_not_days(self):
+        weeks = ["2024-06-03", "2024-06-10", "2024-06-17"]
+        self.assertEqual(ozone_table(line_rows(1, weeks), weeks, None).headers[-1], "Values")
 
     def test_monthly_columns_are_not_days(self):
         months = ["2024-01-01", "2024-02-01", "2024-03-01"]
@@ -311,9 +353,9 @@ class MonitorSummaryTests(unittest.TestCase):
         table = report_table(SUMMARY_COLUMNS, [summary_row(name=None)], pollutant="o3")
         self.assertEqual(table.rows[0][1].text, "Leonia")
 
-    def test_unknown_pollutant_prints_plain_at_three_decimals_at_most(self):
+    def test_unknown_pollutant_prints_every_decimal_needed(self):
         table = report_table(SUMMARY_COLUMNS, [summary_row()])
-        self.assertEqual(table.rows[0][3].text, "0.076")
+        self.assertEqual(table.rows[0][3].text, "0.0759")
 
 
 class MonitorMapTests(unittest.TestCase):
@@ -353,38 +395,79 @@ class GenericTests(unittest.TestCase):
         rows = [{"lat": 40.87}, {"lat": 40.5}, {"lat": 41.0}]
         self.assertEqual([r[0] for r in texts(report_table(["lat"], rows))], ["40.87", "40.50", "41.00"])
 
-    def test_decimals_stop_at_three(self):
-        rows = [{"x": 0.04567}, {"x": 0.5}]
-        self.assertEqual([r[0] for r in texts(report_table(["x"], rows))], ["0.046", "0.500"])
+    def column(self, *values: float) -> list[str]:
+        return [r[0] for r in texts(report_table(["x"], [{"x": v} for v in values]))]
+
+    def test_a_column_prints_the_decimals_its_most_precise_value_needs(self):
+        self.assertEqual(self.column(0.0709, 0.0704), ["0.0709", "0.0704"])
+        self.assertEqual(self.column(0.0457, 0.5), ["0.0457", "0.5000"])
+        self.assertEqual(self.column(0.0004, 0.00052, 0.0), ["0.00040", "0.00052", "0.00000"])
+
+    def test_values_far_apart_print_with_their_own_decimals(self):
+        self.assertEqual(self.column(0.0709, 1234.5), ["0.0709", "1234.5"])
+        self.assertEqual(self.column(0.0709, 7.05), ["0.0709", "7.0500"])
+        self.assertEqual(self.column(0.0709, 7.1), ["0.0709", "7.1"])
+        # Three decimals or fewer read well however far apart the values are.
+        self.assertEqual(self.column(0.071, 1234.5), ["0.071", "1,234.500"])
+
+    def test_a_value_in_scientific_form_keeps_it(self):
+        self.assertEqual(self.column(0.0000123, 0.0000456), ["1.23e-05", "4.56e-05"])
+
+    def test_only_the_value_column_is_truncated(self):
+        rows = [{"value": 0.0709, "limit": 0.0709, "unit": "ppm"}, {"value": 0.0704, "limit": 0.0704, "unit": "ppm"}]
+        table = report_table(["value", "limit", "unit"], rows, pollutant="o3", unit="ppm")
+        self.assertEqual(texts(table), [["0.070", "0.0709"], ["0.070", "0.0704"]])
 
     def test_thousands_are_grouped_but_not_in_years(self):
         rows = [{"year": 2024, "people": 12345, "area": 1234.5}, {"year": 2025, "people": 9, "area": 2.0}]
         table = report_table(["year", "people", "area"], rows)
         self.assertEqual(texts(table), [["2024", "12,345", "1,234.5"], ["2025", "9", "2.0"]])
 
+    def test_identifiers_are_not_grouped(self):
+        names = ["zip", "site_code", "County FIPS", "id", "people", "observation_count"]
+        table = report_table(names, [dict.fromkeys(names, 10001), dict.fromkeys(names, 1234567.0)])
+        self.assertEqual(table.headers, tuple(names))
+        self.assertEqual(texts(table), [["10001"] * 4 + ["10,001"] * 2, ["1234567"] * 4 + ["1,234,567"] * 2])
+
     def test_dates_print_short(self):
         rows = [{"day": "2024-06-03", "time": "2024-06-03 14:00", "text": "2024-06-03 and later"}]
         self.assertEqual(texts(report_table(["day", "time", "text"], rows)), [["Jun 3, 2024", "Jun 3, 2024 14:00", "2024-06-03 and later"]])
 
-    def test_a_column_restating_another_is_left_out(self):
-        rows = [{"site": "a", "value": 1.5, "copy": 1.5}, {"site": "b", "value": 2.5, "copy": 2.5}]
-        self.assertEqual(report_table(["site", "value", "copy"], rows).headers, ("site", "value"))
-
-    def test_equal_columns_stay_with_one_row_or_one_value(self):
-        one_row = report_table(["a", "b"], [{"a": 1.5, "b": 1.5}])
-        self.assertEqual(one_row.headers, ("a", "b"))
-        same = report_table(["a", "b"], [{"a": 1, "b": 1}, {"a": 1, "b": 1}])
-        self.assertEqual(same.headers, ("a", "b"))
-
-    def test_equal_statistics_stay(self):
-        rows = [{"min": 1.0, "max": 1.0}, {"min": 2.0, "max": 2.0}]
-        self.assertEqual(report_table(["min", "max"], rows).headers, ("min", "max"))
+    def test_a_column_whose_values_match_anothers_stays(self):
+        cases = {
+            "a forecast's primary pollutant and action day": [
+                {"date": "2026-11-25", "aqi": 110, "action_day": True, "primary": True},
+                {"date": "2026-11-26", "aqi": 40, "action_day": False, "primary": False},
+            ],
+            "every valid cell above": [
+                {"date": "2024-06-01", "valid_cells": 40, "cells_above": 40},
+                {"date": "2024-06-02", "valid_cells": 38, "cells_above": 38},
+            ],
+            "two monitors reading alike": [
+                {"date": "2024-06-01", "34-003-0010": 41.5, "34-013-0003": 41.5},
+                {"date": "2024-06-02", "34-003-0010": 39.5, "34-013-0003": 39.5},
+            ],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                table = report_table(list(rows[0]), rows)
+                self.assertEqual(table.headers, tuple(rows[0]))
+                self.assertTrue(all(row[-1] == row[-2] for row in texts(table)))
 
     def test_a_constant_threshold_becomes_a_note(self):
         rows = [{"site": "a", "threshold": 35.0}, {"site": "b", "threshold": 35.0}]
         table = report_table(["site", "threshold"], rows)
         self.assertEqual(table.headers, ("site",))
-        self.assertEqual(table.notes, ("Standard: 35.",))
+        self.assertEqual(table.notes, ("Threshold: 35.",))
+
+    def test_a_constant_standard_becomes_a_note(self):
+        rows = [{"site": "a", "naaqs_level": 35.0}, {"site": "b", "naaqs_level": 35.0}]
+        self.assertEqual(report_table(["site", "naaqs_level"], rows).notes, ("Standard: 35.",))
+
+    def test_a_level_in_a_generic_table_stays_a_column(self):
+        rows = [{"site": "a", "level": 850}, {"site": "b", "level": 850}]
+        table = report_table(["site", "level"], rows, pollutant="o3", unit="ppm")
+        self.assertEqual((table.headers, table.notes), (("site", "level"), ()))
 
     def test_nan_and_empty_string_print_a_dash(self):
         table = report_table(["a", "b"], [{"a": float("nan"), "b": ""}])

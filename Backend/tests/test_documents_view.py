@@ -47,6 +47,8 @@ from tta_backend.documents.nodes import (
     FindingRef,
     GapAttrs,
     GapNode,
+    Heading,
+    HeadingAttrs,
     MarkNode,
     Paragraph,
     SectionAttrs,
@@ -358,6 +360,16 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["number"], first["notice"]), (None, LEFT_OUT_NOTE))
         self.assertEqual(first["blocks"], [{"type": "gap", "missing": "NO2.", "reason": "No granules."}])
         self.assertEqual(second["number"], 1)
+
+    async def test_a_section_of_only_headings_and_gaps_has_no_number_in_the_view_as_in_word(self):
+        sections, revisions = self.revision(
+            Heading(attrs=HeadingAttrs(level=2), content=(Text(text="Plumes"),)),
+            GapNode(attrs=GapAttrs(missing="NO2", reason="No granules")),
+        )
+        shown = await view.document_view(DOCUMENT, sections, revisions, user_id=USER, reader=self.reader())
+        first, second = shown["sections"]
+        self.assertEqual((first["number"], first["notice"], second["number"]), (None, LEFT_OUT_NOTE, 1))
+        self.assertEqual([b["type"] for b in first["blocks"]], ["heading", "gap"])
 
     async def test_a_figure_that_failed_to_draw_says_so_and_is_tried_again_next_time(self):
         async def failing(payload: Any, **kwargs: Any) -> bytes | None:

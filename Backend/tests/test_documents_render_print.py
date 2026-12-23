@@ -121,7 +121,8 @@ def stored_table(handle: HandleRecord, run_id: str, frame: pd.DataFrame, start: 
 async def line_table(
     resolver: HandleResolver, run_id: str, sites: int, *, names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """A stored table over a line summary of ``sites`` monitors over June 2024, read from points named ``names``."""
+    """A stored table over a line summary of the daily AQS ozone readings of ``sites`` monitors over June 2024, the
+    monitors listed as points named ``names``."""
     parents: tuple[str, ...] = ()
     if names is not None:
         points = await resolver.mint(
@@ -131,12 +132,20 @@ async def line_table(
             created_at=NOW,
         )
         parents = (points.id,)
+    series = await resolver.mint(
+        user_id=USER, conversation_id="conv-1", kind="series",
+        data=pd.DataFrame({"time": pd.to_datetime(["2024-06-01"], utc=True), "value": [0.08], "series": ["34-021-0000"]}),
+        descriptor=Descriptor(summary="EPA AQS daily Ozone", quantity="Ozone concentration", unit="ppm",
+                              product="EPA AQS", region=NEW_JERSEY, period=Period(start="2024-06-01", end="2024-06-30")),
+        operation="sources.monitors.readings", parents=parents,
+        parameters={"pollutant": "o3", "start": "2024-06-01", "end": "2024-06-30", "frequency": "daily"}, created_at=NOW,
+    )
     frame = line_frame(sites)
     handle = await resolver.mint(
         user_id=USER, conversation_id="conv-1", kind="table", data=frame,
         descriptor=Descriptor(summary="Each line", quantity="Ozone concentration", unit="ppm", product="EPA AQS",
                               region=NEW_JERSEY, period=Period(start="2024-06-01", end="2024-06-30")),
-        operation="operations.line_summary", parents=parents, created_at=NOW,
+        operation="operations.line_summary", parents=(series.id,), parameters={"data": series.id}, created_at=NOW,
     )
     return stored_table(handle, run_id, frame, "2024-06-01", "2024-06-30")
 
@@ -179,6 +188,11 @@ def section(key: str = "evidence") -> Section:
 def all_texts(data: bytes) -> list[str]:
     body = open_docx(io.BytesIO(data)).element.body
     return ["".join(t.text or "" for t in p.iter(qn("w:t"))) for p in body.iter(qn("w:p"))]
+
+
+def fields(paragraph: Any) -> list[str]:
+    """The instructions of the fields in a paragraph."""
+    return [code.text.strip() for code in paragraph._p.iter(qn("w:instrText"))]
 
 
 def captions(data: bytes) -> list[str]:
@@ -525,6 +539,22 @@ class PrintTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(found[2].endswith("Daily values are in Appendix A, Table A2."))
         self.assertTrue(found[3].startswith("Table A1. Daily values for Table 1, in ppm."))
         self.assertTrue(found[4].startswith("Table A2. Daily values for Table 3, in ppm."))
+
+    async def test_an_appendix_table_is_counted_by_a_field_so_word_lists_it_once(self):
+        await self.line_table("tbl_00000000000a", 12)
+        await self.line_table("tbl_00000000000b", 3)
+        data = await self.render(
+            TableRef(attrs=TableAttrs(table="tbl_00000000000a")), TableRef(attrs=TableAttrs(table="tbl_00000000000b")),
+        )
+        found = [p for p in open_docx(io.BytesIO(data)).paragraphs if p.style is not None and p.style.name == "Caption"]
+        self.assertEqual([(p.text.split(". ")[0], fields(p)) for p in found], [
+            ("Table 1", ["SEQ Table \\* ARABIC"]),
+            ("Table 2", ["SEQ Table \\* ARABIC"]),
+            ("Table A1", ["SEQ Table \\* ARABIC \\r 1"]),
+            ("Table A1 (continued).", []),
+            ("Table A2", ["SEQ Table \\* ARABIC"]),
+        ])
+        self.assertTrue(found[2].text.startswith("Table A1. Daily values for Table 1, in ppm. "))
 
     async def test_an_empty_table_prints_nothing_and_takes_no_number(self):
         await self.empty_table("tbl_00000000000e")
