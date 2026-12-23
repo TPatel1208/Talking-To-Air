@@ -535,6 +535,29 @@ class NetworkRuleRuns(PackRun):
         )
         self.assert_charts_stored(result)
 
+    async def run_v6(self, **inputs: Any) -> dict[str, Any]:
+        """The findings of a version 6 run, by name."""
+        given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES, **inputs}
+        result = await self.f.start(given, name="monitor-readings", version=6)
+        self.assertEqual(result.status, "done", result.reason)
+        return {f.name: f.value for f in result.findings}
+
+    async def test_v6_counts_every_monitor_when_all_had_readings(self):
+        both = await self.run_v6()
+        self.assertEqual((both["monitors_found"], both["monitors_with_readings"]), (2, 2))
+
+    async def test_v6_counts_the_monitors_that_had_readings_apart_from_those_listed(self):
+        self.aqs.rows["dailyData"] = [daily_row(SITE_A, "2024-06-01", 0.045)]
+        one = await self.run_v6()
+        self.assertEqual((one["monitors_found"], one["monitors_with_readings"]), (2, 1))
+
+    async def test_v6_counts_the_airnow_monitors_that_had_readings(self):
+        for pollutant in ("o3", "no2"):
+            with self.subTest(pollutant):
+                found = await self.run_v6(pollutant=pollutant, network="airnow", dates=self.AIRNOW_DATES)
+                self.assertGreaterEqual(found["monitors_found"], found["monitors_with_readings"])
+                self.assertGreater(found["monitors_with_readings"], 0)
+
     async def test_a_period_older_than_183_days_stays_on_aqs_without_a_check(self):
         result, entries = await self.run_v4()
 

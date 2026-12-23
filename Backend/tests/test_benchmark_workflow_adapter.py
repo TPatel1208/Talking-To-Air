@@ -265,7 +265,7 @@ class WorkflowAdapterRunTests(unittest.TestCase):
 
         self.assertTrue(outcome.done)
         self.assertIsNone(outcome.error)
-        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v5")
+        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v6")
         self.assertEqual(outcome.tokens, {})
         self.assertEqual(outcome.stages[0], "workflow.monitor-readings")
         # AQS has the day asked about, so the run stays on AQS and AirNow is never asked.
@@ -294,7 +294,7 @@ class WorkflowAdapterRunTests(unittest.TestCase):
                          ["Monitoring_Site_Locations_V2.dat", "daily_data_v2.dat"])
         self.assertIn(AIRNOW_FALLBACK, outcome.disclosures)
         self.assertEqual(set(outcome.finding_products.values()), {"AirNow"})
-        self.assertEqual([f["name"] for f in outcome.findings], ["monitors_found", "reading_mean", "reading_max"])
+        self.assertEqual([f["name"] for f in outcome.findings], ["monitors_found", "monitors_with_readings", "reading_mean", "reading_max"])
         self.assertEqual(len(outcome.charts), 1)
 
     def test_a_certified_period_stays_on_aqs(self):
