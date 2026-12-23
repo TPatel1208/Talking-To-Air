@@ -49,6 +49,13 @@ RUN uv sync --locked --no-dev
 # this stage; nothing else should.
 FROM builder AS devtools
 
+# As the runtime stage installs them, for the tests that lay out a Word file.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN uv sync --locked
 
 

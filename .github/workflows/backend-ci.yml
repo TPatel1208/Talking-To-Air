@@ -77,6 +77,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libproj-dev proj-data proj-bin libgeos-dev \
             libgdal-dev gdal-bin libhdf5-dev libnetcdf-dev
+          # Lays out Word exports for their page numbers; the image installs the same packages.
+          sudo apt-get install -y --no-install-recommends libreoffice-writer-nogui \
+            fonts-crosextra-carlito fonts-crosextra-caladea
 
       # Exactly what uv.lock pins, dev group included. --locked fails the job
       # when pyproject.toml has changed without the lock being regenerated.
@@ -125,7 +128,8 @@ jobs:
       # `docker compose --profile test run backend-test` now check the same suite.
       #
       # TTA_REQUIRE_REDIS and TTA_REQUIRE_POSTGRES make an unreachable service
-      # a collection error rather than a skip; the suite reaches the services
+      # a collection error rather than a skip, and TTA_REQUIRE_SOFFICE does the
+      # same for a missing LibreOffice; the suite reaches the services
       # above at its defaults, redis://127.0.0.1:6379/15 and the Postgres at
       # 127.0.0.1:55432/tta_test. `-rs` lists every remaining skip and its
       # reason in the log.
@@ -134,6 +138,7 @@ jobs:
           PYTHONPATH: Backend
           TTA_REQUIRE_REDIS: "1"
           TTA_REQUIRE_POSTGRES: "1"
+          TTA_REQUIRE_SOFFICE: "1"
         run: coverage run -m pytest Backend/tests -rs
 
       - name: Coverage report
@@ -147,6 +152,8 @@ jobs:
 
       # The suite above runs on the host interpreter; this is the only step
       # that starts the image itself.
+      # It also lays out a Word file with the image's own LibreOffice, which is
+      # not the version the suite uses.
       - name: Boot backend image and check /health
         run: |
           image="$(docker compose config --images | grep -m1 'tta-backend')"

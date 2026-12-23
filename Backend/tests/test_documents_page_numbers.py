@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shutil
+import sys
+import tempfile
 import unittest
 import zipfile
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -21,6 +25,10 @@ from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import FigureCache, contents_view
 from tta_backend.harness.storage import memory_stores
+
+# Set where LibreOffice is installed, so its absence fails the run rather than skips its test.
+if shutil.which("soffice") is None and os.environ.get("TTA_REQUIRE_SOFFICE") == "1":
+    raise RuntimeError("TTA_REQUIRE_SOFFICE=1 but soffice is not installed; refusing to skip the layout test.")
 
 NAMES = ("_Toc100000001", "_Toc100000002")
 
@@ -48,6 +56,14 @@ def packed(text: str, year: int = 2026) -> bytes:
     return out.getvalue()
 
 
+def running(pid: str) -> bool:
+    """Whether the process lives; one that is dead and not yet reaped does not."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
 class LayoutTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         layout._known.clear()
@@ -68,6 +84,22 @@ class LayoutTests(unittest.IsolatedAsyncioTestCase):
             for data in (packed("one"), packed("one", 2027), packed("two")):
                 self.assertEqual(await layout.page_numbers(data), {NAMES[0]: 1, NAMES[1]: 2})
         self.assertEqual(drawn.await_count, 2)
+
+    @unittest.skipIf(sys.platform == "win32", "process groups are POSIX")
+    async def test_a_layout_out_of_time_leaves_nothing_running(self):
+        """``soffice`` hands the work to a child, which must stop with it."""
+        with tempfile.TemporaryDirectory() as folder:
+            program, child = Path(folder) / "soffice", Path(folder) / "child"
+            program.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {child}\nwait\n")
+            program.chmod(0o755)
+            with found_program(str(program)), mock.patch.object(layout, "LAYOUT_SECONDS", 2):
+                self.assertEqual(await layout.page_numbers(packed("one")), {})
+            pid = child.read_text().strip()
+            for _ in range(50):
+                if not running(pid):
+                    return
+                await asyncio.sleep(0.1)
+            self.fail("the child is still running")
 
     async def test_a_caller_waits_only_so_long_for_its_turn(self):
         with (found_program("soffice"),
