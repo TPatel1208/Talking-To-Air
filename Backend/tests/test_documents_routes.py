@@ -1,4 +1,5 @@
 """The document routes: the user's list, the view, its figures and the Word download, scoped to the caller."""
+import dataclasses
 import io
 import os
 import sys
@@ -15,10 +16,10 @@ if TESTS_DIR not in sys.path:
 import auth_helpers  # noqa: E402 -- needs the TESTS_DIR insert above
 from harness_chat_helpers import PlaybackSupervisor, make_chat  # noqa: E402
 from tests.test_documents_checks import FakeReader, para, text  # noqa: E402
-from tta_backend.documents.nodes import SectionBody  # noqa: E402
+from tta_backend.documents.nodes import FigureAttrs, FigureRef, SectionBody  # noqa: E402
 from tta_backend.documents.service import DocumentService  # noqa: E402
 from tta_backend.documents.store import InMemoryDocumentStore  # noqa: E402
-from tta_backend.documents.model import ReviewBusy, RewriteBusy  # noqa: E402
+from tta_backend.documents.model import CHANGE_SECTION_BUSY, ReviewBusy, RewriteBusy  # noqa: E402
 from tta_backend.documents.view import review_view, rewrite_view  # noqa: E402
 from tta_backend.harness.supervisor.supervisor import AppAnswer  # noqa: E402
 from tta_backend.services import consistency_review, section_rewrite  # noqa: E402
@@ -409,8 +410,112 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
             f"/documents/{document.id}/reviews/{'rvw_' + '0' * 32}/cancel",
             f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/accept",
             f"/documents/{document.id}/suggestions/{'rev_' + '0' * 32}/reject",
+            f"/documents/{document.id}/changes/{'chg_' + '0' * 32}/accept",
+            f"/documents/{document.id}/changes/{'chg_' + '0' * 32}/reject",
         ):
             self.assertEqual((await self.post(path, json_body={"body": "hi"})).status_code, 401, path)
+
+    async def proposed_section(self, document, body: str = "Smoke drifted north."):
+        """A hidden section after the document's first, written, with its add pending. Its figure's chart is not
+        stored, so the figure shows that problem."""
+        charts = self.api.app.state.agent.chart_service
+        self.enterContext(mock.patch.object(charts, "get_owned_charts", mock.AsyncMock(return_value={})))
+        [first] = await self.store.sections("user-a", document.id)
+        hidden = await self.store.add_section(
+            "user-a", document.id, key="s2", title="Wind", position=1, hidden=True,
+        )
+        await self.store.add_revision(
+            "user-a", hidden.id, body=SectionBody(content=(para(text(body)), FigureRef(attrs=FigureAttrs(charts=("chart_gone",))))),
+            base_version=0, author_kind="writer",
+        )
+        add = await self.store.add_change(
+            "user-a", document.id, kind="add", section_id=hidden.id, after_section_id=first.id, run_id="run-r",
+            request="Add a wind section.",
+        )
+        return hidden, add
+
+    async def test_the_view_lists_pending_changes_and_previews_a_proposed_section(self):
+        document = await self.written("user-a", "Mine")
+        hidden, add = await self.proposed_section(document)
+        shown = (await self.get(f"/documents/{document.id}/view", self.mine)).json()
+        self.assertEqual([s["key"] for s in shown["sections"]], ["s1"])
+        [change] = shown["changes"]
+        self.assertEqual(
+            (change["id"], change["kind"], change["section_key"], change["after_key"], change["after_title"],
+             change["request"]),
+            (add.id, "add", "s2", "s1", "Overview", "Add a wind section."),
+        )
+        self.assertEqual(change["section"]["blocks"][0]["content"][0]["text"], "Smoke drifted north.")
+        self.assertEqual(change["section"]["number"], None)
+
+    async def test_a_proposed_sections_figure_is_served_while_its_add_is_pending(self):
+        document = await self.written("user-a", "Mine")
+        hidden, add = await self.proposed_section(document)
+        path = f"/documents/{document.id}/sections/{hidden.id}/figures/0?version=1"
+        served = await self.get(path, self.mine)
+        self.assertEqual(served.status_code, 200)
+        self.assertEqual(served.json()["panels"][0]["problem"], "Figure not available: chart_gone was not found.")
+        self.assertEqual((await self.get(path, self.theirs)).status_code, 404)
+        await self.post(f"/documents/{document.id}/changes/{add.id}/reject", self.mine)
+        self.assertEqual((await self.get(path, self.mine)).status_code, 409)
+        unversioned = f"/documents/{document.id}/sections/{hidden.id}/figures/0"
+        self.assertEqual((await self.get(unversioned, self.mine)).status_code, 404)
+
+    async def test_accepting_an_add_shows_the_section_and_a_decided_change_is_409(self):
+        document = await self.written("user-a", "Mine")
+        hidden, add = await self.proposed_section(document)
+        accepted = await self.post(f"/documents/{document.id}/changes/{add.id}/accept", self.mine)
+        self.assertEqual(accepted.status_code, 200)
+        body = accepted.json()
+        self.assertEqual(
+            {k: body[k] for k in ("id", "kind", "state", "section_key", "section_title", "after_key", "title")},
+            {"id": add.id, "kind": "add", "state": "accepted", "section_key": "s2", "section_title": "Wind",
+             "after_key": "s1", "title": None},
+        )
+        self.assertIsNotNone(body["decided_at"])
+        shown = (await self.get(f"/documents/{document.id}/view", self.mine)).json()
+        self.assertEqual([(s["key"], s["number"]) for s in shown["sections"]], [("s1", 1), ("s2", 2)])
+        self.assertEqual(shown["changes"], [])
+        for act in ("accept", "reject"):
+            again = await self.post(f"/documents/{document.id}/changes/{add.id}/{act}", self.mine)
+            self.assertEqual(again.status_code, 409)
+            self.assertEqual(again.json()["detail"], self.api.CHANGE_CLOSED)
+
+    async def test_a_rejected_rename_changes_nothing(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        rename = await self.store.add_change("user-a", document.id, kind="rename", section_id=section_id, title="Gist")
+        rejected = await self.post(f"/documents/{document.id}/changes/{rename.id}/reject", self.mine)
+        self.assertEqual((rejected.status_code, rejected.json()["state"], rejected.json()["title"]), (200, "rejected", "Gist"))
+        [overview] = (await self.get(f"/documents/{document.id}/view", self.mine)).json()["sections"]
+        self.assertEqual(overview["title"], "Overview")
+
+    async def test_a_change_that_can_no_longer_be_made_is_409_with_why(self):
+        document = await self.written("user-a", "Mine")
+        section_id = await self.section_of(document)
+        rename = await self.store.add_change("user-a", document.id, kind="rename", section_id=section_id, title="Gist")
+        section = self.store._sections[section_id]
+        self.store._sections[section_id] = dataclasses.replace(section, locked_by_user="user-a")
+        refused = await self.post(f"/documents/{document.id}/changes/{rename.id}/accept", self.mine)
+        self.assertEqual((refused.status_code, refused.json()["detail"]), (409, CHANGE_SECTION_BUSY))
+        self.assertEqual((await self.store.get_change("user-a", rename.id)).state, "pending")
+
+    async def test_another_users_or_another_documents_change_is_404(self):
+        document = await self.written("user-a", "Mine")
+        other = await self.written("user-a", "Other")
+        rename = await self.store.add_change(
+            "user-a", document.id, kind="rename", section_id=await self.section_of(document), title="Gist",
+        )
+        for path, headers in (
+            (f"/documents/{document.id}/changes/{rename.id}/accept", self.theirs),
+            (f"/documents/{document.id}/changes/{rename.id}/reject", self.theirs),
+            (f"/documents/{other.id}/changes/{rename.id}/accept", self.mine),
+            (f"/documents/{document.id}/changes/not-a-change/accept", self.mine),
+            (f"/documents/{document.id}/changes/{'chg_' + '0' * 32}/reject", self.mine),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual((await self.post(path, headers)).status_code, 404)
+        self.assertEqual((await self.store.get_change("user-a", rename.id)).state, "pending")
 
     async def test_a_host_without_documents_answers_503(self):
         self.api.app.state.agent.document_store = None

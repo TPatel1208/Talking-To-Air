@@ -7,11 +7,13 @@ wrong: it is refused, with the failures as text a writer can act on.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from tta_backend.documents.checks import CheckFailure
 from tta_backend.documents.model import (
+    ChangeKind,
     CommentNotFound,
     DocumentNotFound,
     DocumentStore,
@@ -52,10 +54,21 @@ from tta_backend.harness.writing.draft import (
 )
 from tta_backend.harness.writing.draft import BulletsBlock as DraftBullets
 from tta_backend.harness.writing.draft import ParagraphBlock as DraftParagraph
-from tta_backend.harness.writing.port import DeskArtifact, DeskBrief, DeskSection, Proposed, SectionBusy
+from tta_backend.harness.writing.port import (
+    DeskArtifact,
+    DeskBrief,
+    DeskDocument,
+    DeskOutlineSection,
+    DeskSection,
+    Proposed,
+    SectionBusy,
+)
 
 # A subheading inside a section sits below the section's own title.
 SUBHEADING_LEVEL = 2
+# How much of a section's text a revision plans from.
+EXCERPT_CHARS = 600
+_NUMBERED_KEY = re.compile(r"s(\d+)")
 
 
 def failure_text(failure: CheckFailure) -> str:
@@ -149,6 +162,31 @@ def persons_blocks(body: SectionBody) -> tuple[int, ...]:
     return tuple(n for n, (_, theirs) in enumerate(_drafted(body, None), start=1) if theirs)
 
 
+def _plain(parts: Sequence[Mapping[str, Any]]) -> str:
+    return "".join(str(p["text"]) if p["type"] == "text" else f"[{p['name']}]" for p in parts)
+
+
+def _block_text(block: Mapping[str, Any]) -> str:
+    kind = block["type"]
+    if kind == "paragraph":
+        return _plain(block["parts"])
+    if kind == "heading":
+        return str(block["text"])
+    if kind == "bullets":
+        return "\n".join(f"- {_plain(item)}" for item in block["items"])
+    if kind in ("figure", "table"):
+        caption = block.get("caption")
+        return f"[{kind.title()}: {caption}]" if caption else f"[{kind.title()}]"
+    return f"Missing: {block['missing']} {block['reason']}"
+
+
+def excerpt(body: SectionBody, titles: Mapping[str, str] | None = None, limit: int = EXCERPT_CHARS) -> str:
+    """The body as plain text, a block to a line, cut to about ``limit`` characters: a finding reads as its name
+    in brackets, a figure or table as its caption, a section reference as its section's title."""
+    text = "\n".join(_block_text(block) for block in draft_blocks(body, titles))
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
 def _proposed(proposal: Proposal) -> Proposed:
     return Proposed(
         accepted=proposal.accepted, failures=tuple(failure_text(f) for f in proposal.failures), flagged=proposal.flagged,
@@ -163,15 +201,73 @@ class ServiceDesk:
         self._user_id = user_id
         self._service = service
         self._store = store
+        # Section keys next_key has handed out, by document.
+        self._keys_given: dict[str, set[str]] = {}
 
     async def create(self, title: str) -> str:
         return (await self._service.create_document(self._user_id, title)).id
 
-    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
+    async def add_section(
+        self, document_id: str, *, key: str, title: str, guidance: str = "", after: str | None = None,
+        hidden: bool = False,
+    ) -> DeskSection:
+        """SectionNotFound when ``after`` names no section of the document."""
+        position: int | None = None
+        if after == "":
+            position = 0
+        elif after is not None:
+            sections = await self._store.sections(self._user_id, document_id)
+            anchor = next((s for s in sections if s.id == after), None)
+            if anchor is None:
+                raise SectionNotFound(after)
+            position = anchor.position + 1
         section = await self._service.add_section(
-            self._user_id, document_id, key=key, title=title, guidance=guidance,
+            self._user_id, document_id, key=key, title=title, guidance=guidance, position=position, hidden=hidden,
         )
         return DeskSection(id=section.id, version=section.version)
+
+    async def next_key(self, document_id: str) -> str:
+        # Keys handed out by this desk count as used, so concurrent adds in one run get different keys.
+        taken = self._keys_given.setdefault(document_id, set())
+        keys = {s.key for s in await self._store.sections(self._user_id, document_id)} | taken
+        numbers = [int(m.group(1)) for k in keys if (m := _NUMBERED_KEY.fullmatch(k))]
+        key = f"s{max(numbers, default=0) + 1}"
+        taken.add(key)
+        return key
+
+    async def document(self, document_id: str) -> DeskDocument | None:
+        try:
+            document = await self._store.get_document(self._user_id, document_id)
+            sections = await self._store.sections(self._user_id, document_id)
+            revisions = await self._store.current_revisions(self._user_id, document_id)
+            changes = await self._store.changes(self._user_id, document_id)
+        except DocumentNotFound:
+            return None
+        titles = {s.key: s.title for s in sections}
+        adding = {change.section_id for change in changes if change.kind == "add"}
+        outline: list[DeskOutlineSection] = []
+        for section in sections:
+            if section.status == "excluded":
+                continue
+            revision = revisions.get(section.id)
+            outline.append(DeskOutlineSection(
+                id=section.id, key=section.key, title=section.title, guidance=section.guidance,
+                run_ids=revision.run_ids if revision is not None else (),
+                excerpt=excerpt(revision.body, titles) if revision is not None else "",
+                status=section.status,
+            ))
+        proposed = tuple(s.title for s in sections if s.status == "excluded" and s.id in adding)
+        return DeskDocument(id=document.id, title=document.title, sections=tuple(outline), proposed=proposed)
+
+    async def propose_change(
+        self, document_id: str, *, kind: ChangeKind, section_id: str, after: str | None = None,
+        title: str | None = None, run_id: str, request: str,
+    ) -> str:
+        change = await self._service.add_change(
+            self._user_id, document_id, kind=kind, section_id=section_id, after_section_id=after, title=title,
+            run_id=run_id, request=request,
+        )
+        return change.id
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
         try:
@@ -228,7 +324,7 @@ class ServiceDesk:
 
     async def suggest(
         self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
-        comment_id: str, flag_numbers: bool = False,
+        comment_id: str | None, flag_numbers: bool = False,
     ) -> Proposed:
         try:
             proposal = await self._service.propose(

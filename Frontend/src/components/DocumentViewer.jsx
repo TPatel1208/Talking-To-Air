@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import QuestionPicker from './QuestionPicker'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
@@ -13,6 +13,7 @@ import {
   cancelReview,
   cancelRewrite,
   categoryLabel,
+  decideChange,
   decideSuggestion,
   fetchDocumentFigure,
   fetchDocumentView,
@@ -500,6 +501,55 @@ function SectionReview({ documentId, section, textRef, scrollRoot, note, onChang
   )
 }
 
+function changeLabel(change) {
+  switch (change.kind) {
+    case 'remove': return 'Proposed: remove this section'
+    case 'move': return change.afterKey === null ? 'Proposed: move to the top' : `Proposed: move after ${change.afterTitle || 'another section'}`
+    case 'rename': return `Proposed title: ${change.title}`
+    default: return 'Proposed new section'
+  }
+}
+
+// A pending structural change, with Accept and Reject. The chat request it came from shows on hover; a refusal
+// from the server (the change can no longer be applied) shows next to the buttons.
+function ChangePanel({ documentId, change, scrollRoot, onChanged }) {
+  const [busy, setBusy] = useState(null)
+  const [error, setError] = useState(null)
+
+  async function decide(accept) {
+    setBusy(accept ? 'accept' : 'reject')
+    setError(null)
+    try {
+      await decideChange({ apiBase: API_BASE, documentId, changeId: change.id, accept, fetcher: apiFetch })
+      onChanged(change.section?.id || change.sectionKey, null)
+    } catch (failure) {
+      setBusy(null)
+      setError(failure.message || 'That failed')
+    }
+  }
+
+  const section = change.section
+  return (
+    <div style={suggestionStyle} title={change.request || undefined}>
+      <div style={{ ...rowStyle, marginTop: 0 }}>
+        <strong style={{ color: '#0f766e', flex: 1, minWidth: 0 }}>{changeLabel(change)}</strong>
+        <button type="button" onClick={() => decide(false)} disabled={!!busy} style={smallButtonStyle}>Reject</button>
+        <button type="button" onClick={() => decide(true)} disabled={!!busy} style={primaryButtonStyle}>Accept</button>
+      </div>
+      {error && <div role="alert" style={alertStyle}>{error}</div>}
+      {section && (
+        <div style={{ background: '#fff', borderRadius: '6px', padding: '8px 12px', marginTop: '8px', fontSize: '14px', lineHeight: 1.6 }}>
+          <h2 style={{ fontSize: '18px', margin: '4px 0 10px' }}>{section.title}</h2>
+          {section.blocks.map((block, i) => (
+            <Block key={`${section.version}:${i}`} block={block} documentId={documentId} sectionId={section.id} version={section.version} scrollRoot={scrollRoot} />
+          ))}
+          {section.notice && <div style={noticeStyle}>{section.notice}</div>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function savedNote(saved) {
   const text = saved.flagged > 0
     ? 'Saved. Highlighted numbers are typed rather than drawn from a finding; check them before sharing.'
@@ -507,7 +557,7 @@ function savedNote(saved) {
   return { text, error: false }
 }
 
-function DocumentSection({ documentId, section, scrollRoot, note, onChanged, loading }) {
+function DocumentSection({ documentId, section, changes, scrollRoot, note, onChanged, loading }) {
   const textRef = useRef(null)
   const [editing, setEditing] = useState(false)
   // The version a save made; the old text is not shown again while the page reloads to it.
@@ -517,6 +567,7 @@ function DocumentSection({ documentId, section, scrollRoot, note, onChanged, loa
     <section id={sectionAnchor(section.id)} style={{ marginBottom: '22px' }}>
       <div ref={textRef}>
         <h2 style={{ fontSize: '18px', margin: '22px 0 10px' }}>{section.number} {section.title}</h2>
+        {changes.map(change => <ChangePanel key={change.id} documentId={documentId} change={change} scrollRoot={scrollRoot} onChanged={onChanged} />)}
         {editing
           ? (
             <Suspense fallback={<div style={noticeStyle}>Opening the editor…</div>}>
@@ -542,16 +593,41 @@ function DocumentSection({ documentId, section, scrollRoot, note, onChanged, loa
   )
 }
 
+// Where each pending change shows: on its section, or for a new section after the one it follows (the top when none).
+function placeChanges(view) {
+  const keys = new Set(view.sections.map(s => s.key))
+  const onSection = {}
+  const added = { top: [] }
+  for (const change of view.changes) {
+    if (change.kind === 'add') {
+      const place = change.afterKey === null ? 'top' : keys.has(change.afterKey) ? change.afterKey : 'end'
+      ;(added[place] ||= []).push(change)
+    } else if (keys.has(change.sectionKey)) {
+      ;(onSection[change.sectionKey] ||= []).push(change)
+    }
+  }
+  return { onSection, added }
+}
+
 function DocumentBody({ view, scrollRoot, notes, onChanged, loading }) {
+  const { onSection, added } = placeChanges(view)
+  const ghosts = list => (list || []).map(change => (
+    <ChangePanel key={change.id} documentId={view.id} change={change} scrollRoot={scrollRoot} onChanged={onChanged} />
+  ))
   return (
     <article style={paperStyle}>
       <h1 style={{ fontSize: '24px', margin: '0 0 22px', lineHeight: 1.25 }}>{view.title}</h1>
+      {ghosts(added.top)}
       {view.sections.map(section => (
-        <DocumentSection
-          key={section.id} documentId={view.id} section={section} scrollRoot={scrollRoot} note={notes[section.id]} onChanged={onChanged}
-          loading={loading}
-        />
+        <Fragment key={section.id}>
+          <DocumentSection
+            documentId={view.id} section={section} changes={onSection[section.key] || []} scrollRoot={scrollRoot}
+            note={notes[section.id]} onChanged={onChanged} loading={loading}
+          />
+          {ghosts(added[section.key])}
+        </Fragment>
       ))}
+      {ghosts(added.end)}
     </article>
   )
 }
@@ -673,7 +749,7 @@ function DownloadButton({ documentId, title }) {
    the sections for statements that disagree, leaving reviewer comments and drafting fixes; each section
    takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
    when a run has a question), and shows suggested rewrites to accept or reject. */
-export default function DocumentViewer({ documentId, title }) {
+export default function DocumentViewer({ documentId, title, mentions = 0 }) {
   const scrollRoot = useRef(null)
   const [nonce, setNonce] = useState(0)
   // A line per section saying how its last comment or rewrite went, kept across reloads.
@@ -683,7 +759,8 @@ export default function DocumentViewer({ documentId, title }) {
     setNonce(n => n + 1)
   }, [])
   const [loaded, setLoaded] = useState({ key: null, view: null, error: null })
-  const key = `${documentId}:${nonce}`
+  // A chat reply naming this document, such as a revision, changes `mentions` and so reloads it.
+  const key = `${documentId}:${nonce}:${mentions}`
   const loading = loaded.key !== key
 
   useEffect(() => {

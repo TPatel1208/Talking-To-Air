@@ -470,7 +470,7 @@
       "id": 10,
       "type": "bargauge",
       "title": "Tokens by step",
-      "description": "What the model was doing: the chat supervisor, conversation summaries, explorations, workflow steps, outlines, section writing and reviewing.",
+      "description": "What the model was doing: the chat supervisor, conversation summaries, explorations, workflow steps, outlines, revision plans, section writing and reviewing.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "harness-trace"

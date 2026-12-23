@@ -55,6 +55,34 @@ class DeskBrief:
 
 
 @dataclass(frozen=True)
+class DeskOutlineSection:
+    """A shown section as a revision plans from it."""
+
+    id: str
+    key: str
+    title: str
+    guidance: str
+    run_ids: tuple[str, ...]
+    # The current text as plain text, cut to about 600 characters; empty for a section never written.
+    excerpt: str
+    status: str
+
+
+@dataclass(frozen=True)
+class DeskDocument:
+    """A document as a revision reads it: its shown sections, excluded ones left out, in order."""
+
+    id: str
+    title: str
+    sections: tuple[DeskOutlineSection, ...]
+    # Titles of new sections already proposed and waiting for a person to accept.
+    proposed: tuple[str, ...] = ()
+
+
+ChangeKind = Literal["add", "remove", "move", "rename"]
+
+
+@dataclass(frozen=True)
 class DeskArtifact:
     """A chart or table as a writer is told of it."""
 
@@ -79,8 +107,28 @@ class DocumentDesk(Protocol):
         """A new, empty document; its id."""
         ...
 
-    async def add_section(self, document_id: str, *, key: str, title: str, guidance: str = "") -> DeskSection:
-        """A new section at the end of the document, keeping ``guidance`` on what it is for."""
+    async def add_section(
+        self, document_id: str, *, key: str, title: str, guidance: str = "", after: str | None = None,
+        hidden: bool = False,
+    ) -> DeskSection:
+        """A new section keeping ``guidance`` on what it is for: at the end when ``after`` is None, first when it
+        is "", else right after the section with that id. ``hidden`` keeps it excluded until a person accepts it."""
+        ...
+
+    async def next_key(self, document_id: str) -> str:
+        """The next unused section key, s1, s2, ..., counting every section, excluded ones included."""
+        ...
+
+    async def document(self, document_id: str) -> DeskDocument | None:
+        """The document as a revision reads it; None for a missing document or another user's."""
+        ...
+
+    async def propose_change(
+        self, document_id: str, *, kind: ChangeKind, section_id: str, after: str | None = None,
+        title: str | None = None, run_id: str, request: str,
+    ) -> str:
+        """Keep a structural change pending for a person to accept; its id. ``after`` is the section a move or an
+        add follows, None for first; ``title`` is a rename's new title."""
         ...
 
     async def claim(self, section_id: str, *, run_id: str, seconds: float) -> DeskSection:
@@ -111,10 +159,10 @@ class DocumentDesk(Protocol):
 
     async def suggest(
         self, section_id: str, draft: Draft, *, base_version: int, run_id: str, run_ids: Sequence[str],
-        comment_id: str, flag_numbers: bool = False,
+        comment_id: str | None, flag_numbers: bool = False,
     ) -> Proposed:
-        """Check the draft as a writer revision of the leasing run and keep it as a suggestion answering
-        ``comment_id``, or refuse it; the section's text does not change."""
+        """Check the draft as a writer revision of the leasing run and keep it as a suggestion, answering
+        ``comment_id`` when given, or refuse it; the section's text does not change."""
         ...
 
     async def title(self, document_id: str) -> str | None:

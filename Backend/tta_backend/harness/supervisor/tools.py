@@ -1,4 +1,4 @@
-"""The supervisor's eight tools, built for one turn.
+"""The supervisor's nine tools, built for one turn.
 
 - ``run_workflow(name, inputs)``: a runnable workflow at its latest runnable
   version. Inputs that fail the spec's checks come back with the reason; a
@@ -14,8 +14,13 @@
   as cancelled. Its provider jobs are not cancelled.
 - ``explore(tasks)``: at most ``MAX_TASKS`` exploration tasks, run together.
 - ``write_document(request)``: a document run written from the
-  conversation's results, at most one per turn. Refused when the context has
-  no document desk or nothing in the conversation can be written up.
+  conversation's results. Refused when the context has no document desk or
+  nothing in the conversation can be written up.
+- ``revise_document(request, document_id)``: a revision of a document the
+  conversation made, the latest when no id is given; its changes wait for the
+  user to accept them in the document view. Refused when there is no desk or
+  no such document. A turn makes at most one write_document or
+  revise_document run.
 - ``resolve_area``, ``search_datasets``, ``check_availability``: lookups
   through ``invoke``. A turn's lookups share one exploratory run, started on
   the first and closed with ``close`` at the end of the turn.
@@ -76,13 +81,14 @@ from tta_backend.harness.workflows.runner import (
     WorkflowRunner,
     cancel_paused,
 )
+from tta_backend.harness.writing.revise import start_revision
 from tta_backend.harness.writing.run import DocumentRefused, resume_document, start_document
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAMES = (
-    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "resolve_area", "search_datasets",
-    "check_availability",
+    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "revise_document", "resolve_area",
+    "search_datasets", "check_availability",
 )
 LOOKUPS = {
     "resolve_area": "sources.areas.resolve",
@@ -122,7 +128,11 @@ NOT_CANCELLABLE = (
     "this one cannot be cancelled now."
 )
 DOCUMENT_REQUEST = "write_document takes the user's request for the document, in their words."
-ONE_DOCUMENT = "A report was already started this turn; answer from its result."
+REVISE_REQUEST = "revise_document takes the user's request for the change, in their words."
+DOCUMENT_ID = (
+    "revise_document's document_id is a document id from the session ledger, or left out for the latest document."
+)
+ONE_DOCUMENT = "A report was already started or revised this turn; answer from its result."
 TOO_MANY_TASKS = f"An explore call takes 1 to {MAX_TASKS} tasks; split the work or drop a task."
 SPLIT_PLACE = (
     "'{place}' is one part of a place the user joined with '+'. Pass the whole place exactly as the user "
@@ -131,7 +141,7 @@ SPLIT_PLACE = (
 _QUOTED_PLACE_CHARS = 80
 
 
-GATHERING_LEFT_OUT = frozenset({"write_document", "cancel_run"})
+GATHERING_LEFT_OUT = frozenset({"write_document", "revise_document", "cancel_run"})
 
 
 def part_of_combined_place(place: str, message: str) -> bool:
@@ -175,6 +185,17 @@ WRITE_DOCUMENT_DESCRIPTION = (
     "needs first and call this once those runs finish."
 )
 REQUEST_FIELD = "The user's request for the document, in their words, including any sections they named."
+REVISE_DOCUMENT_DESCRIPTION = (
+    "Change a report this conversation already wrote: rewrite, add, remove, move or rename its sections. Each "
+    "change waits in the document view for the user to accept or reject. No new data is retrieved, so when the "
+    "change needs results the conversation does not have, run what it needs first and call this once those runs "
+    "finish."
+)
+REVISE_REQUEST_FIELD = "The user's request for the change, in their words, including any sections they named."
+DOCUMENT_ID_FIELD = (
+    "Only when the user names a document other than the latest: its id from the session ledger's documents. "
+    "Left out, the latest document is revised."
+)
 TASK_FIELDS = {
     "objective": "What the task must establish, in one or two sentences.",
     "bundle": "analyse retrieves and computes, investigate works on existing handles, find-data learns what data exists.",
@@ -298,6 +319,14 @@ def tool_schemas(workflow_names: Sequence[str], capabilities: CapabilityRegistry
             "properties": {"request": {"type": "string", "description": REQUEST_FIELD}},
             "required": ["request"],
         },
+        "revise_document": {
+            "type": "object",
+            "properties": {
+                "request": {"type": "string", "description": REVISE_REQUEST_FIELD},
+                "document_id": {"type": "string", "description": DOCUMENT_ID_FIELD},
+            },
+            "required": ["request"],
+        },
     }
     for tool, capability in LOOKUPS.items():
         schemas[tool] = provider_schema(tool_schema(capabilities.get(capability)))
@@ -353,7 +382,7 @@ class TurnTools:
         gathering: bool = False,
     ) -> None:
         self.context = context
-        # A turn that only fetches data for the app has no write_document or cancel_run.
+        # A turn that only fetches data for the app has no write_document, revise_document or cancel_run.
         self._gathering = gathering
         # The user's message this turn, which places passed to the tools are checked against.
         self._message = message
@@ -392,6 +421,7 @@ class TurnTools:
             "cancel_run": self.cancel_run,
             "explore": self.explore,
             "write_document": self.write_document,
+            "revise_document": self.revise_document,
         }
         descriptions = {
             "run_workflow": RUN_WORKFLOW_DESCRIPTION,
@@ -399,6 +429,7 @@ class TurnTools:
             "cancel_run": CANCEL_DESCRIPTION,
             "explore": EXPLORE_DESCRIPTION,
             "write_document": WRITE_DOCUMENT_DESCRIPTION,
+            "revise_document": REVISE_DOCUMENT_DESCRIPTION,
         }
         for tool, name in LOOKUPS.items():
             capability = self._capabilities.get(name)
@@ -559,7 +590,7 @@ class TurnTools:
         self._produced(result)
         return result_view(result)
 
-    # write_document
+    # write_document and revise_document
 
     async def write_document(self, request: Any = None, **extra: Any) -> str:
         if extra or not isinstance(request, str) or not request.strip():
@@ -568,6 +599,26 @@ class TurnTools:
             return _refused(ONE_DOCUMENT)
         try:
             result = await start_document(self.context, self._build_env, request, backoff=self._backoff)
+        except DocumentRefused as refused:
+            return _refused(refused.reason)
+        self._document_started = True
+        self._produced(result)
+        return result_view(result)
+
+    async def revise_document(self, request: Any = None, document_id: Any = None, **extra: Any) -> str:
+        if extra or not isinstance(request, str) or not request.strip():
+            return _refused(REVISE_REQUEST)
+        if isinstance(document_id, str) and not document_id.strip():
+            document_id = None
+        if document_id is not None and not isinstance(document_id, str):
+            return _refused(DOCUMENT_ID)
+        if self._document_started:
+            return _refused(ONE_DOCUMENT)
+        try:
+            result = await start_revision(
+                self.context, self._build_env, request, document_id.strip() if document_id else None,
+                backoff=self._backoff,
+            )
         except DocumentRefused as refused:
             return _refused(refused.reason)
         self._document_started = True
