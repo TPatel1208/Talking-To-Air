@@ -12,7 +12,8 @@ For one task:
    model as text with a note that it could not be resolved.
 4. A specialist is built for the bundle, less the capabilities that need a
    connector whose service is down (the result discloses each such source),
-   and run. A question from a tool ends
+   and run. An analyse task that names its sources is shown their tools first
+   and can add the others (see ``selection``). A question from a tool ends
    the task ``needs_input``; a retrieval still running ends it ``waiting``;
    a spent budget ends it ``incomplete``; models that all fail end it ``failed``.
 5. The answer is checked, re-prompted once and salvaged as ``answer`` says;
@@ -58,6 +59,7 @@ from tta_backend.harness.specialists.answer import Answer, AnswerGuard, accepted
 from tta_backend.harness.specialists.builder import build_specialist
 from tta_backend.harness.specialists.bundles import get_bundle
 from tta_backend.harness.specialists.prompt import answered_message, notes_in_play, system_prompt, task_message
+from tta_backend.harness.specialists.selection import NARROWED_NOTE, SourceSelection, starting_sources
 from tta_backend.harness.specialists.state import TaskState, scalar_value
 from tta_backend.harness.specialists.task import ExploreLimits, ExploreTask
 from tta_backend.harness.specialists.tools import Caller, TaskStop, capability_tools, question_step, tool_name
@@ -151,6 +153,8 @@ class _Answered:
     # The parameters the answer sets; None when the answer stops the task.
     applied: dict[str, Any] | None
     saved: Result
+    # The capability groups the run called before it paused.
+    used: frozenset[str] = frozenset()
 
 
 class _TaskFailed(StepFailure):
@@ -354,12 +358,21 @@ class _Task:
         self.state.shown_notes.update(note.id for note in start_notes)
         guard = AnswerGuard(self.state)
         offered, groups = self._offered()
+        tools = capability_tools(offered, caller)
+        used = self.answered.used if self.answered is not None else frozenset()
+        start = starting_sources(self.registry, self.task.bundle, self.task.sources, inputs, used)
+        selection = None
+        if start is not None:
+            by_name = {group.name: group for group in groups}
+            selection = SourceSelection([(by_name[c.group], t) for c, t in zip(offered, tools, strict=True)], start)
         specialist = build_specialist(
             choice,
-            capability_tools(offered, caller),
-            system_prompt(groups, start_notes),
+            tools if selection is None else selection.registered,
+            system_prompt(groups, start_notes) if selection is None
+            else system_prompt(selection.shown_groups(), start_notes, about_tools=NARROWED_NOTE),
             guard,
             self.limits,
+            selection=selection,
             backoff=self.backoff,
         )
         today = self.env.context.clock.now().astimezone(datetime.UTC).date()
@@ -580,6 +593,18 @@ def _paused_call(
     return None
 
 
+def _groups_used(entries: Sequence[TraceEntry], registry: CapabilityRegistry) -> frozenset[str]:
+    """The groups of the capabilities the run has called."""
+    groups: set[str] = set()
+    for entry in entries:
+        if entry.kind == "use" and entry.capability is not None:
+            try:
+                groups.add(registry.get(entry.capability).group)
+            except UnknownCapability:
+                continue
+    return frozenset(groups)
+
+
 def _with_saved(result: Result, saved: Result) -> Result:
     """``result`` still listing what the run had when it paused, however the rest of it ended."""
     def both(before: tuple[str, ...], after: tuple[str, ...]) -> tuple[str, ...]:
@@ -649,7 +674,7 @@ async def resume_exploration(
     })
     answered = _Answered(
         capability=capability, params=called, kind=str(question["kind"]), prompt=str(question["prompt"]),
-        answer=checked, applied=apply_rule(rule, checked), saved=saved,
+        answer=checked, applied=apply_rule(rule, checked), saved=saved, used=_groups_used(entries, registry),
     )
     try:
         await traces.resume_run(user_id, run_id)

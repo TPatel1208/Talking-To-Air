@@ -66,6 +66,7 @@ from tta_backend.harness.results import Mode, Result
 from tta_backend.harness.results_store import ResultNotFound
 from tta_backend.harness.run_context import RunContext, RunEnv, report_finished
 from tta_backend.harness.specialists.explore import explore, resume_exploration
+from tta_backend.harness.specialists.selection import selectable
 from tta_backend.harness.specialists.task import ExploreLimits, ExploreTask
 from tta_backend.harness.specialists.tools import failure_view, retry_helps, tool_schema
 from tta_backend.harness.specialists.tools import result_view as capability_view
@@ -219,6 +220,10 @@ TASK_FIELDS = {
     "places": "Places exactly as the user wrote them, never expanded or corrected.",
     "variable": "The variable or pollutant as the user wrote it.",
     "dates": "The dates or period as the user wrote them.",
+    "sources": (
+        "For analyse: name every source the objective needs, so the task starts with their tools alone. "
+        "It can add others itself; leave this out only when you cannot tell."
+    ),
 }
 LOOKUP_NOTES = {
     "resolve_area": " Pass the place exactly as the user wrote it; the area handle it returns can be passed on.",
@@ -291,10 +296,11 @@ def provider_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
     return flat
 
 
-def _task_schema() -> dict[str, Any]:
+def _task_schema(capabilities: CapabilityRegistry) -> dict[str, Any]:
     schema = provider_schema(ExploreTask.model_json_schema())
     for name, said in TASK_FIELDS.items():
         schema["properties"][name]["description"] = said
+    schema["properties"]["sources"]["items"] = {"type": "string", "enum": list(selectable(capabilities))}
     return schema
 
 
@@ -335,7 +341,7 @@ def tool_schemas(workflow_names: Sequence[str], capabilities: CapabilityRegistry
         },
         "explore": {
             "type": "object",
-            "properties": {"tasks": {"type": "array", "items": _task_schema(), "minItems": 1, "maxItems": MAX_TASKS}},
+            "properties": {"tasks": {"type": "array", "items": _task_schema(capabilities), "minItems": 1, "maxItems": MAX_TASKS}},
             "required": ["tasks"],
         },
         "write_document": {

@@ -14,6 +14,7 @@ MAX_HANDLES = 12
 MAX_PLACES = 4
 MAX_PLACE_CHARS = 200
 MAX_WORDING_CHARS = 200
+MAX_SOURCES = 20
 
 _Place = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PLACE_CHARS)]
 _Wording = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_WORDING_CHARS)]
@@ -24,7 +25,8 @@ class ExploreTask(BaseModel):
 
     ``handles`` are ids already resolved. ``places``, ``variable`` and
     ``dates`` are the user's own wording, verbatim; places are resolved in
-    code before the model is called.
+    code before the model is called. ``sources`` are the source groups an
+    analyse task starts with; with none it starts with all of them.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -35,6 +37,7 @@ class ExploreTask(BaseModel):
     places: tuple[_Place, ...] = Field(default=(), max_length=MAX_PLACES)
     variable: _Wording | None = None
     dates: _Wording | None = None
+    sources: tuple[_Wording, ...] = Field(default=(), max_length=MAX_SOURCES)
 
     @field_validator("handles")
     @classmethod
@@ -50,6 +53,8 @@ class ExploreTask(BaseModel):
             recorded["variable"] = self.variable
         if self.dates is not None:
             recorded["dates"] = self.dates
+        if self.sources:
+            recorded["sources"] = list(self.sources)
         return recorded
 
 
