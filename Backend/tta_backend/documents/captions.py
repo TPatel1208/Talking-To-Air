@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tta_backend.datasets.printing import prose_date
+from tta_backend.datasets.printing import prose_date, quantity_name
 from tta_backend.datasets.registry import load_registry
 from tta_backend.documents.artifacts import is_map_table
 
@@ -32,6 +32,13 @@ def recorded_sources(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         if isinstance(holder, Mapping) and isinstance(holder.get("sources"), list):
             return [s for s in holder["sources"] if isinstance(s, Mapping)]
     return []
+
+
+def source_products(source: Mapping[str, Any]) -> list[str]:
+    """The products behind one recorded source: its own, or those of the inputs it was computed from."""
+    product, several = source.get("product"), source.get("products")
+    found = [product, *(several if isinstance(several, list) else [])]
+    return [p for p in found if isinstance(p, str) and p]
 
 
 def source_handles(payload: Mapping[str, Any]) -> list[str]:
@@ -107,6 +114,9 @@ NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm
 def quantity_text(quantity: str) -> str:
     """A recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
     comma left out, a leading "the" after the pollutant dropped, and chemical names in capitals."""
+    named = quantity_name(quantity)
+    if named != quantity:
+        return named
     text = re.split(r"[(,]", quantity, maxsplit=1)[0].replace("_", " ")
     words = [NAMES.get(word.lower(), word) for word in text.split()]
     if len(words) > 2 and words[1].lower() == "the":
@@ -167,7 +177,7 @@ def lineage_text(
     quantities = list(dict.fromkeys(
         quantity_text(str(s["quantity"])) for s in sources if isinstance(s.get("quantity"), str) and s["quantity"]
     ))
-    products = list(dict.fromkeys(str(s["product"]) for s in sources if isinstance(s.get("product"), str) and s["product"]))
+    products = list(dict.fromkeys(product for s in sources for product in source_products(s)))
     periods = [s["period"] for s in sources if isinstance(s.get("period"), Mapping)]
 
     what = " and ".join(quantities) if 0 < len(quantities) <= _MAX_QUANTITIES else ""
@@ -197,4 +207,5 @@ __all__ = [
     "quantity_text",
     "recorded_sources",
     "source_handles",
+    "source_products",
 ]

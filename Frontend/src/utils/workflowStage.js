@@ -54,6 +54,7 @@ const STAGE_LABELS = {
   'operations.aggregate_time': 'Reducing over time',
   'operations.daily_peak': 'Finding daily peaks',
   'operations.difference': 'Differencing two grids',
+  'operations.ratio': 'Computing a column ratio',
   'operations.regional_series': 'Computing a regional series',
   'operations.statistic': 'Computing a statistic',
   'operations.threshold': 'Checking against a threshold',

@@ -50,7 +50,7 @@ class ShippedNotesTest(unittest.TestCase):
     def test_a_quantity_and_a_dataset_pull_their_notes(self) -> None:
         catalogue = load_notes(PACKS, DATASETS)
         by_quantity = [n.id for n in catalogue.notes_for(quantities=["no2_tropospheric_column"])]
-        self.assertEqual(by_quantity, ["column-vs-surface"])
+        self.assertEqual(by_quantity, ["column-vs-surface", "hcho-no2-ratio"])
         by_dataset = [n.id for n in catalogue.notes_for(datasets=["TEMPO_O3PROF"])]
         self.assertEqual(by_dataset, ["ozone-profile-layers", "tempo-coverage-and-cadence"])
 

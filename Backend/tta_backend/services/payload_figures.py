@@ -20,6 +20,7 @@ import pandas as pd
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 
+from tta_backend.datasets.printing import quantity_name
 from tta_backend.services.export_service import ExportService
 from tta_backend.utils.csv_cells import safe_cell
 
@@ -72,7 +73,7 @@ def _heatmap(payload: dict[str, Any]) -> bytes | None:
     if points:
         ax.scatter([_number(p.get("lon")) for p in points], [_number(p.get("lat")) for p in points],
                    s=12, c="black", marker="o", linewidths=0)
-    fig.colorbar(mesh, ax=ax, label=str(payload.get("units") or ""))
+    fig.colorbar(mesh, ax=ax, label=str(payload.get("units") or quantity_name(str(payload.get("variable") or ""))))
     ax.set_title(str(payload.get("title") or payload.get("variable") or "Map"))
     ax.set_xlabel("Longitude")
     ax.set_ylabel("Latitude")
