@@ -998,6 +998,13 @@ class PickerTests(unittest.TestCase):
             "run_id": RUN_A, "step": "days", "kind": "confirm_list", "question": "Days?", "prompt": "Days?",
             "items": ["2024-06-01"],
         }), {"run_id": RUN_A, "step": "days", "kind": "confirm_list", "question": "Days?", "items": ["2024-06-01"]})
+        outline = {"title": "Ozone in July", "sections": [{"title": "Summary", "run_ids": [RUN_A], "guidance": ""}]}
+        sent = question_payload({
+            "run_id": RUN_A, "step": "document.outline", "kind": "pick_one", "question": "Write it?",
+            "options": ["Write it"], "outline": outline,
+        })
+        assert sent is not None
+        self.assertEqual(sent["outline"], outline)
         # A question that ended its run, as an input asked for, is not one the app can answer.
         self.assertIsNone(question_payload({"kind": "inputs", "inputs": [{"name": "area", "ask": "Where?"}]}))
 

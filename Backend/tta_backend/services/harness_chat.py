@@ -658,8 +658,8 @@ def picker_payload(variable_choice: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-# The fields of a question a paused run waits on that the app is sent.
-QUESTION_FIELDS = ("run_id", "step", "kind", "question", "options", "items")
+# The fields of a question a paused run waits on that the app is sent; ``outline`` is a report's.
+QUESTION_FIELDS = ("run_id", "step", "kind", "question", "options", "items", "outline")
 
 
 def question_payload(question: dict[str, Any] | None) -> dict[str, Any] | None:

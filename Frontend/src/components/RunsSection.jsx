@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import ModeBadge from './ModeBadge'
-import QuestionPicker from './QuestionPicker'
+import QuestionCard from './QuestionCard'
 import { runActions, runBadge, runQuestion, runStatusLabel } from '../utils/pausedRuns'
 
 // The conversation's paused runs, listed in the jobs panel beside the
@@ -41,7 +41,7 @@ function AnswerModal({ question, hidden, onAnswer, onClose }) {
             ×
           </button>
         </div>
-        <QuestionPicker question={question} onAnswer={onAnswer} />
+        <QuestionCard question={question} onAnswer={onAnswer} canReply />
       </div>
     </div>
   )

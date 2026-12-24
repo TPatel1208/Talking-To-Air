@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  extractQuestion, normalizeQuestion, optionText, pickOneCandidates, pickOneRequest,
+  extractQuestion, normalizeQuestion, optionText, pickOneChoices, filterChoices, replyQuestion,
+  typedReply, typedReplyRequest, withoutQuestion,
   togglePick, pickManyRequest, isIsoDate, itemType, addItem, removeItem,
   confirmListMessage, confirmListRequest, textRequest,
 } from '../src/utils/pausedQuestion.js'
@@ -42,17 +43,66 @@ test('an option reads by its label, name or value', () => {
 })
 
 test('pick_one answers with the option itself and its text as the message', () => {
-  const q = normalizeQuestion(question({ options: ['confirm', { label: 'Narrow it', id: 2 }] }))
-  assert.deepEqual(pickOneRequest(q, 'confirm'), {
-    message: 'confirm', answer: { run_id: RUN, step: 'data', value: 'confirm' },
-  })
-  assert.deepEqual(pickOneRequest(q, 'Narrow it').answer.value, { label: 'Narrow it', id: 2 })
-  assert.equal(pickOneRequest(q, 'other'), null)
+  const q = normalizeQuestion(question({ options: ['TEMPO', { label: 'OMI', id: 2 }, 'TEMPO'] }))
+  const choices = pickOneChoices(q)
+  assert.deepEqual(choices.map(c => c.label), ['TEMPO', 'OMI'])
+  assert.deepEqual(choices[0].request, { message: 'TEMPO', answer: { run_id: RUN, step: 'data', value: 'TEMPO' } })
+  assert.deepEqual(choices[1].request.answer.value, { label: 'OMI', id: 2 })
+  assert.deepEqual(filterChoices(choices, ' omi ').map(c => c.label), ['OMI'])
+  assert.equal(filterChoices(choices, '').length, 2)
 })
 
-test('pick_one candidates are the options by text, a repeat once', () => {
-  const q = normalizeQuestion(question({ options: ['a', 'b', 'a'] }))
-  assert.deepEqual(pickOneCandidates(q).map(c => [c.name, c.prompt]), [['a', 'a'], ['b', 'b']])
+test('a size check says what each choice does and still answers with the option', () => {
+  const [go, stop] = pickOneChoices(normalizeQuestion(question()))
+  assert.equal(go.label, 'Go ahead')
+  assert.deepEqual(go.request, { message: 'Go ahead', answer: { run_id: RUN, step: 'data', value: 'confirm' } })
+  assert.equal(stop.request.answer.value, 'narrow')
+  assert.ok(go.detail && stop.detail)
+  // The same word among other options is only a word.
+  assert.equal(pickOneChoices(normalizeQuestion(question({ options: ['confirm', 'later'] })))[0].label, 'confirm')
+})
+
+const OUTLINE = {
+  title: 'Ozone in July',
+  sections: [{ title: 'Summary', run_ids: [RUN], guidance: 'Main points' }, { title: 'Wind', run_ids: [] }],
+}
+
+test('a report outline is kept, and changes to it go into the run', () => {
+  const q = normalizeQuestion(question({ step: 'document.outline', options: ['Write it'], outline: OUTLINE }))
+  assert.deepEqual(q.outline.sections, [
+    { title: 'Summary', guidance: 'Main points', results: 1 }, { title: 'Wind', guidance: '', results: 0 },
+  ])
+  assert.equal(pickOneChoices(q)[0].label, 'Write the report')
+  assert.equal(pickOneChoices(q)[0].request.answer.value, 'Write it')
+  const reply = typedReply(q, false)
+  assert.deepEqual(typedReplyRequest(q, reply, ' Drop wind '), {
+    message: 'Drop wind', answer: { run_id: RUN, step: 'document.outline', value: 'Drop wind' },
+  })
+  assert.equal(normalizeQuestion(question({ outline: { sections: [] } })).outline, null)
+})
+
+test('a typed reply to any other question is an ordinary message, where one can be sent', () => {
+  const q = normalizeQuestion(question())
+  assert.deepEqual(typedReplyRequest(q, typedReply(q, true), 'Only Houston'), { message: 'Only Houston' })
+  assert.equal(typedReplyRequest(q, typedReply(q, true), '  '), null)
+  assert.equal(typedReply(q, false), null)
+  assert.equal(typedReply(normalizeQuestion(question({ kind: 'text' })), true), null)
+  assert.notEqual(typedReply(replyQuestion('Where?'), true), null)
+})
+
+test('the question an answer ends with is left out beside its card', () => {
+  const q = normalizeQuestion(question({ question: 'Go  ahead?' }))
+  const asked = 'Question: Go ahead?\nOptions: confirm | narrow'
+  assert.equal(withoutQuestion(`It is large.\n\n${asked}`, q), 'It is large.')
+  assert.equal(withoutQuestion(asked, q), '')
+  assert.equal(withoutQuestion(`Here.\n\nOutline: Ozone\n1. Summary (1 result)\n${asked}`, q), 'Here.')
+  for (const kept of [
+    'It is large.', `It is large.\n\n${asked}\nQuestion: Which days?`, 'Lead.\n\nQuestion: Another?',
+    `Lead.\n\nMore prose.\n${asked}`,
+  ]) {
+    assert.equal(withoutQuestion(kept, q), kept)
+  }
+  assert.equal(withoutQuestion(asked, null), asked)
 })
 
 test('pick_many toggles picks in option order and answers with the picked options', () => {

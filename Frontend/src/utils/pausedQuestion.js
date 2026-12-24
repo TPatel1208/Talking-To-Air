@@ -2,10 +2,13 @@
 //
 // The chat `done` event and a row of `GET /runs` carry the same payload:
 // {run_id, step, kind, question, options | items}. Four kinds exist. This is
-// the pure core of QuestionPicker.jsx: it normalises the payload, builds the
+// the pure core of QuestionCard.jsx: it normalises the payload, builds the
 // `answer` ({run_id, step, value}) and the short `message` the transcript
 // records, and edits a confirm_list's items. The backend checks every answer
 // again in code, so nothing here is the only guard.
+//
+// A question that ended its run has no run to answer into. It becomes a
+// `reply` question: its answer is sent as an ordinary message.
 
 export const QUESTION_KINDS = ['pick_one', 'pick_many', 'confirm_list', 'text']
 
@@ -42,6 +45,7 @@ export function normalizeQuestion(raw) {
     text: typeof raw.question === 'string' ? raw.question : '',
     options: [],
     items: [],
+    outline: normalizeOutline(raw.outline),
   }
   if (raw.kind === 'pick_one' || raw.kind === 'pick_many') {
     if (!Array.isArray(raw.options) || raw.options.length === 0) return null
@@ -51,6 +55,25 @@ export function normalizeQuestion(raw) {
     question.items = raw.items
   }
   return question
+}
+
+// A report's proposed outline: its title, and each section with how many results it draws on.
+function normalizeOutline(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sections)) return null
+  const sections = raw.sections
+    .filter(s => s && typeof s.title === 'string' && s.title)
+    .map(s => ({
+      title: s.title,
+      guidance: typeof s.guidance === 'string' ? s.guidance : '',
+      results: Array.isArray(s.run_ids) ? s.run_ids.length : 0,
+    }))
+  if (sections.length === 0) return null
+  return { title: typeof raw.title === 'string' ? raw.title : '', sections }
+}
+
+// A question answered by an ordinary message. Each option is {label, detail, message}.
+export function replyQuestion(text, options = []) {
+  return { runId: null, step: null, kind: 'reply', text, options, items: [], outline: null }
 }
 
 export function extractQuestion(doneData) {
@@ -72,27 +95,42 @@ function clip(text) {
 
 // pick_one
 
-// The options as candidates for the chip or modal picker, named by their text.
-// A repeated text is shown once.
-export function pickOneCandidates(question) {
-  const seen = new Set()
-  const candidates = []
-  for (const option of question.options) {
-    const text = optionText(option)
-    if (seen.has(text)) continue
-    seen.add(text)
-    candidates.push({
-      name: text, category: 'distinct', units: null, validFraction: null, reasons: [], prompt: text,
-    })
-  }
-  return candidates
+// What the backend's fixed options say on the card. `confirm` and `narrow`
+// always come as a pair, for the size of a download.
+const SIZE_CHECK_WORDING = {
+  confirm: { label: 'Go ahead', detail: 'Download the data at this size.' },
+  narrow: { label: "Don't download it", detail: 'Stop here, then ask for a smaller area or fewer dates.' },
+}
+const WRITE_IT = 'Write it'
+
+function optionWording(question, option) {
+  const sizeCheck = question.options.length === 2
+    && question.options.every(o => typeof o === 'string' && Object.hasOwn(SIZE_CHECK_WORDING, o))
+  if (sizeCheck) return SIZE_CHECK_WORDING[option]
+  if (question.outline && option === WRITE_IT) return { label: 'Write the report', detail: 'Use the outline as shown.' }
+  return { label: optionText(option), detail: '' }
 }
 
-// The answer for the option whose text was picked; null when none has it.
-export function pickOneRequest(question, text) {
-  const option = question.options.find(o => optionText(o) === text)
-  if (option === undefined) return null
-  return answerRequest(question, option, optionText(option))
+// The rows the card offers: {label, detail, request}. A repeated label is shown once.
+export function pickOneChoices(question) {
+  const seen = new Set()
+  const choices = []
+  for (const option of question.options) {
+    const { label, detail } = question.kind === 'reply' ? option : optionWording(question, option)
+    if (seen.has(label)) continue
+    seen.add(label)
+    const request = question.kind === 'reply' ? { message: option.message } : answerRequest(question, option, label)
+    choices.push({ label, detail, request })
+  }
+  return choices
+}
+
+// More rows than this get a search box.
+export const SEARCHABLE_CHOICES = 6
+
+export function filterChoices(choices, query) {
+  const wanted = query.trim().toLowerCase()
+  return wanted ? choices.filter(c => `${c.label} ${c.detail}`.toLowerCase().includes(wanted)) : choices
 }
 
 // pick_many
@@ -187,4 +225,47 @@ export function textRequest(question, text) {
   const value = String(text ?? '').trim()
   if (!value || value.length > MAX_TEXT_ANSWER_CHARS) return null
   return answerRequest(question, value, value)
+}
+
+// Any question answered in the user's own words
+
+// How the card takes a typed reply, or null when it only takes its own
+// control's answer. Changes to an outline go into the run; other replies are
+// ordinary messages, which need `canReply`.
+export function typedReply(question, canReply) {
+  if (question.outline) {
+    return { label: 'Or change the outline', placeholder: 'For example: add a section on wind', toRun: true }
+  }
+  if (question.kind === 'text' || !canReply) return null
+  if (question.kind === 'reply' && question.options.length === 0) {
+    return { label: '', placeholder: 'Type your answer', toRun: false }
+  }
+  return { label: 'Or reply in your own words', placeholder: 'Type something else', toRun: false }
+}
+
+export function typedReplyRequest(question, reply, text) {
+  if (reply.toRun) return textRequest(question, text)
+  const message = String(text ?? '').trim()
+  return message ? { message } : null
+}
+
+// The answer text without the question it ends with, for when the card beside
+// it shows the same question. The backend writes that question as the last
+// paragraph, in fixed lines. Text ending any other way, or on more than one
+// question, is returned as it is.
+const ASKED_LINE = /^(Outline: |Question: |Options: |Items: |\d+\. )/
+const PROMPT = 'Question: '
+
+export function withoutQuestion(content, question) {
+  if (typeof content !== 'string' || !question) return content
+  const start = content.lastIndexOf('\n\n')
+  const lines = content.slice(start === -1 ? 0 : start + 2).trim().split('\n')
+  const asked = lines.filter(line => line.startsWith(PROMPT))
+  const same = asked.length === 1 && oneLine(asked[0].slice(PROMPT.length)) === oneLine(question.text)
+  if (!same || !lines.every(line => ASKED_LINE.test(line))) return content
+  return start === -1 ? '' : content.slice(0, start)
+}
+
+function oneLine(text) {
+  return text.split(/\s+/).filter(Boolean).join(' ')
 }

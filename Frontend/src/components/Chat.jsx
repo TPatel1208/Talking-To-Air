@@ -10,8 +10,8 @@ import CardPreview from './CardPreview.jsx'
 import { outputLabel } from '../utils/outputList.js'
 import { compareBadgeLabel, isChartComparable, isSelectionFull, slotIndexOf } from '../utils/compareMode'
 import { reachableArtifacts } from '../utils/artifactReachability'
-import VariableChoicePicker from './VariableChoicePicker'
-import QuestionPicker from './QuestionPicker'
+import QuestionCard from './QuestionCard'
+import FollowupList from './FollowupList'
 import ModeBadge from './ModeBadge'
 import ResultActions from './ResultActions'
 import DocumentActions from './DocumentActions'
@@ -19,12 +19,17 @@ import { answerBadge, modeBadge } from '../utils/resultMode'
 import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
 import { visiblePrompts } from '../utils/answeredPrompts.js'
+import { withoutQuestion } from '../utils/pausedQuestion.js'
 import { activateOnKey } from '../utils/keyboard.js'
 import AgentSteps from './AgentSteps.jsx'
 import { liveActivity } from '../utils/agentActivity.js'
 
 // Messages and the composer share one centred column.
 const CHAT_COLUMN_MAX_WIDTH = 760
+
+// Prompts belong to the newest reply only: once a later message exists they
+// are answered or stale, and leave the transcript.
+const NO_PROMPTS = { question: null, followups: false }
 
 /* ── Compact output card — click opens the full view in the artifact
     pane, or (while compare mode is active) toggles slot membership.
@@ -134,39 +139,6 @@ function LoadingMessage({ statusMessage, workflowStage, startedAt }) {
   )
 }
 
-/* ── Follow-up suggestion chips ── */
-function FollowupChips({ suggestions, onSend }) {
-  if (!suggestions?.length) return null
-
-  return (
-    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '2px 2px 0' }}>
-      {suggestions.map((text, i) => (
-        <button
-          key={i}
-          onClick={() => onSend(text)}
-          style={{
-            padding: '6px 12px', borderRadius: '100px',
-            fontSize: '12px', fontFamily: 'var(--font)',
-            background: 'var(--bg-card)', border: '1px solid var(--border)',
-            color: 'var(--teal-text)', cursor: 'pointer',
-            transition: 'border-color 0.15s, background 0.15s',
-          }}
-          onMouseEnter={e => {
-            e.currentTarget.style.borderColor = 'var(--teal)'
-            e.currentTarget.style.background  = 'var(--teal-light)'
-          }}
-          onMouseLeave={e => {
-            e.currentTarget.style.borderColor = 'var(--border)'
-            e.currentTarget.style.background  = 'var(--bg-card)'
-          }}
-        >
-          {text}
-        </button>
-      ))}
-    </div>
-  )
-}
-
 /* ── "Reload session" — the one-click recovery affordance on a
     connection-lost message. Re-fetches history into place rather
     than leaving the researcher to know to reload the session by hand. ── */
@@ -190,12 +162,13 @@ function ReloadSessionButton({ onReloadSession }) {
 
 /* ── Message bubble ── */
 function MessageBubble({
-  msg, onFollowupClick, onAnswer, isLatest, focusedOutput, onFocusOutput,
+  msg, prompts, onFollowupClick, onAnswer, focusedOutput, onFocusOutput,
   compareMode, compareSelection, onToggleCompareSlot, onCompareCapFull,
   onReloadSession, onOpenConnectors,
 }) {
   const isUser = msg.role === 'user'
-  const prompts = visiblePrompts(msg, isLatest)
+  // The card shows the question, so the text beside it does not repeat it.
+  const content = withoutQuestion(msg.content, prompts.question)
   const comparing = compareMode === 'active'
 
   const handleChartCardClick = (chart) => {
@@ -250,13 +223,16 @@ function MessageBubble({
       </div>
 
       {/* Bubble content */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxWidth: '78%', minWidth: 0 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxWidth: '78%', minWidth: 0,
+        // The question card and the follow-ups fill the column rather than hug their text.
+        width: prompts.question || prompts.followups ? '78%' : undefined,
+      }}>
         {!isUser && !msg.isLoading && <ModeBadge badge={answerBadge(msg)} />}
 
         {/* What the agent did for this reply, one dropdown per run. */}
         {!isUser && !msg.isLoading && <AgentSteps activity={msg.activity} />}
 
-        {(msg.content || isUser) && (
+        {(content || isUser) && (
           <div
             className="msg-bubble"
             style={{
@@ -284,7 +260,7 @@ function MessageBubble({
                 {msg.isError && msg.workflowStage?.failedStage && (
                   <WorkflowStrip workflowStage={msg.workflowStage} />
                 )}
-                {msg.content && (
+                {content && (
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm, remarkMath]}
                     rehypePlugins={[rehypeKatex]}
@@ -349,7 +325,7 @@ function MessageBubble({
                       ),
                     }}
                   >
-                    {msg.content}
+                    {content}
                   </ReactMarkdown>
                 )}
                 {msg.isConnectionLost && <ReloadSessionButton onReloadSession={onReloadSession} />}
@@ -404,25 +380,14 @@ function MessageBubble({
           />
         )}
 
-        {/* Prompts belong to the newest reply only: once a later message
-            exists they are answered or stale, and leave the transcript. A
-            reloaded conversation answers a waiting question from the runs panel. */}
-        {/* The deterministic variable-choice picker — shown when the
-            resolver couldn't confidently choose. Clicking a candidate sends
-            its reconstructed prompt through the same path as a typed message. */}
-        {prompts.variableChoice && (
-          <VariableChoicePicker variableChoice={msg.variableChoice} onSend={onFollowupClick} />
-        )}
-
-        {/* The question a paused run waits on, answered directly into the run. */}
         {prompts.question && (
-          <QuestionPicker question={msg.question} onAnswer={onAnswer} />
+          <QuestionCard question={prompts.question} onAnswer={onAnswer} canReply />
         )}
 
-        {/* Follow-up suggestions grounded in this turn's answer —
-            clicking one sends it through the same path as typing. */}
+        {/* Follow-ups grounded in this turn's answer; picking one sends it
+            through the same path as typing. */}
         {prompts.followups && (
-          <FollowupChips suggestions={msg.suggestedFollowups} onSend={onFollowupClick} />
+          <FollowupList suggestions={msg.suggestedFollowups} onSend={onFollowupClick} />
         )}
       </div>
     </div>
@@ -512,7 +477,7 @@ function EmptyState({ onChipClick }) {
 
 /* ── Main Chat component ── */
 export default function Chat({
-  messages, loading, error, chatTitle, onSend, onAbort, onClearError,
+  messages, runs, loading, error, chatTitle, onSend, onAbort, onClearError,
   historyError, onRetryHistory, onReloadSession,
   focusedOutput, onFocusOutput,
   compareMode = 'off', compareSelection = [], onToggleCompareSlot,
@@ -535,15 +500,19 @@ export default function Chat({
     if (capFullTimeoutRef.current) clearTimeout(capFullTimeoutRef.current)
   }, [])
 
+  const latestPrompts = visiblePrompts(messages.at(-1), true, runs)
+  // A reloaded question arrives after its message, and is scrolled to as well.
+  const questionShown = Boolean(latestPrompts.question)
+
   useEffect(() => {
     const el = scrollContainerRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [messages, loading])
+  }, [messages, loading, questionShown])
 
   // An answer to a paused run's question goes into the run with the readable
-  // message the transcript records.
+  // message the transcript records; a reply without one is an ordinary message.
   const handleAnswer = async (request) => {
-    await onSend(request.message, { answer: request.answer })
+    await onSend(request.message, request.answer ? { answer: request.answer } : null)
   }
 
   const handleSend = async (text) => {
@@ -721,7 +690,7 @@ export default function Chat({
                   msg={msg}
                   onFollowupClick={handleSend}
                   onAnswer={handleAnswer}
-                  isLatest={i === messages.length - 1}
+                  prompts={i === messages.length - 1 ? latestPrompts : NO_PROMPTS}
                   focusedOutput={focusedOutput}
                   onFocusOutput={onFocusOutput}
                   compareMode={compareMode}

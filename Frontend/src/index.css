@@ -24,6 +24,9 @@
   --error:           oklch(0.5 0.15 30);
   --error-bg:        oklch(0.96 0.05 30);
   --error-border:    oklch(0.85 0.08 30);
+  --attention:       oklch(0.47 0.11 65);
+  --attention-bg:    oklch(0.96 0.045 80);
+  --attention-border: oklch(0.8 0.1 75);
   --font:            'Manrope', -apple-system, sans-serif;
   --font-mono:       'IBM Plex Mono', 'Fira Code', monospace;
   --shadow-sm:       0 1px 4px rgba(0,0,0,0.07);
@@ -127,3 +130,82 @@ html, body, #root {
 .document-contents-text { flex: 0 1 auto; min-width: 0; }
 .document-contents-leader { flex: 1 0 24px; margin: 0 5px 4px; border-bottom: 1.5px dotted #8c959f; }
 .document-contents-page { flex: 0 0 auto; min-width: 1.4em; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A question the agent waits on. Amber sets it apart from answers and results. */
+.question-card {
+  width: 100%; margin-top: 6px; overflow: hidden; border: 1px solid var(--attention-border); border-radius: 12px;
+  background: var(--bg-card); box-shadow: var(--shadow-md); color: var(--text-primary); font-family: var(--font);
+}
+.question-header {
+  display: flex; align-items: center; gap: 7px; padding: 8px 14px;
+  background: var(--attention-bg); color: var(--attention); font-size: 12px; font-weight: 700;
+}
+.question-body { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
+.question-text { font-size: 14px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.question-choices { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; }
+.question-choice {
+  display: flex; flex-direction: column; flex-shrink: 0; gap: 1px; width: 100%; padding: 9px 12px; text-align: left;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); color: inherit; font-family: inherit;
+  cursor: pointer; transition: border-color 0.15s, background 0.15s;
+}
+.question-choice-check { flex-direction: row; align-items: center; gap: 9px; }
+.question-choice-check input { accent-color: var(--teal); }
+.question-choice:hover { border-color: var(--teal); background: var(--teal-light); }
+.question-choice-only { border-color: var(--teal); background: var(--teal); color: var(--accent-text); }
+.question-choice-only:hover { background: var(--teal-hover); }
+.question-choice-only .question-choice-detail { color: inherit; }
+.question-choice-label { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.question-choice-detail { font-size: 12px; color: var(--text-secondary); }
+.question-row { display: flex; gap: 6px; }
+.question-input {
+  flex: 1; min-width: 0; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-primary); color: var(--text-primary); font-family: inherit; font-size: 13px;
+}
+.question-typed { display: flex; flex-direction: column; gap: 6px; }
+.question-typed label { font-size: 12px; color: var(--text-secondary); }
+.question-submit, .question-secondary {
+  padding: 8px 14px; border-radius: 8px; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.question-submit { align-self: flex-start; border: 1px solid var(--teal); background: var(--teal); color: var(--accent-text); }
+.question-submit:hover:not(:disabled) { background: var(--teal-hover); }
+.question-secondary { border: 1px solid var(--border); background: var(--bg-card); color: var(--teal-text); }
+.question-secondary:hover:not(:disabled) { border-color: var(--teal); }
+.question-submit:disabled, .question-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
+.question-items { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow-y: auto; }
+.question-item {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--bg-primary); font-family: var(--font-mono); font-size: 12px;
+}
+.question-item button { border: none; background: none; color: var(--text-muted); font-size: 14px; line-height: 1; cursor: pointer; }
+.question-item button:hover { color: var(--error); }
+.question-empty { font-size: 12px; color: var(--text-muted); }
+.question-problem { font-size: 12px; color: var(--error); }
+.question-outline {
+  max-height: 300px; overflow-y: auto; padding: 11px 14px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-primary); font-size: 13px;
+}
+.question-outline-title { margin-bottom: 6px; font-weight: 700; }
+.question-outline ol { padding-left: 20px; }
+.question-outline li { padding: 3px 0; }
+.question-outline-section { font-weight: 600; }
+.question-outline-guidance { display: block; font-size: 12px; color: var(--text-secondary); }
+.question-outline-gap { margin-left: 8px; font-size: 11.5px; color: var(--attention); }
+
+/* Suggested next questions, set apart from the answer by a rule and quieter than a question. */
+.followups { width: 100%; margin-top: 10px; }
+.followups h3 { padding: 0 8px 4px; font-size: 12px; font-weight: 600; color: var(--text-muted); }
+.followups ul { list-style: none; border-top: 1px solid var(--border); }
+.followups li { border-bottom: 1px solid var(--border); }
+.followups button {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 8px;
+  border: none; background: none; color: var(--text-primary); font-family: inherit; font-size: 13px; line-height: 1.45;
+  text-align: left; cursor: pointer; transition: background 0.15s;
+}
+.followups svg { flex-shrink: 0; color: var(--text-hint); transition: color 0.15s, transform 0.15s; }
+.followups button:hover { background: var(--teal-light); color: var(--teal-text); }
+.followups button:hover svg { color: var(--teal); transform: translateX(2px); }
+
+.question-card :is(button, input):focus-visible, .followups button:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .question-choice, .followups button, .followups svg { transition: none; }
+}
