@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from tta_backend.datasets.registry import CollectionConfig, load_registry
+from tta_backend.datasets.registry import CollectionConfig, satellite_registry
 from tta_backend.harness.capabilities.products import match_named
 
 NEEDS_INSTRUMENT = (
@@ -47,7 +47,7 @@ def _short(instrument: str) -> str:
 
 def instruments(registry: Mapping[str, CollectionConfig] | None = None) -> dict[str, tuple[str, ...]]:
     """Each quantity's instruments in the registry, in rank order."""
-    entries = registry if registry is not None else load_registry()
+    entries = registry if registry is not None else satellite_registry()
     ranked = sorted(entries.values(), key=lambda c: (c.quantity or "", c.rank if c.rank is not None else 999))
     found: dict[str, list[str]] = {}
     for cfg in ranked:
@@ -63,7 +63,7 @@ def mentioned(message: str, registry: Mapping[str, CollectionConfig] | None = No
 
     Only instrument names count, such as TEMPO or MODIS, never platforms such
     as Aqua or Terra, which are also ordinary words."""
-    entries = registry if registry is not None else load_registry()
+    entries = registry if registry is not None else satellite_registry()
     words = {part.strip() for c in entries.values() if c.instrument for part in _short(c.instrument).split("+")}
     hits: list[tuple[int, str]] = []
     for word in words:
@@ -79,7 +79,7 @@ def instrument_refusal(
     named: object, quantity: object, message: str, registry: Mapping[str, CollectionConfig] | None = None,
 ) -> str | None:
     """Why ``named`` cannot go into a satellite workflow call, or None when it can."""
-    entries = registry if registry is not None else load_registry()
+    entries = registry if registry is not None else satellite_registry()
     serving = instruments(entries).get(quantity, ()) if isinstance(quantity, str) else ()
     every = sorted({name for names in instruments(entries).values() for name in names})
     offered = ", ".join(serving or every)
@@ -110,7 +110,7 @@ def explore_refusal(
     the capability, which refuses it with its own wording."""
     if not user or capability not in DATA_CALLS:
         return None
-    entries = registry if registry is not None else load_registry()
+    entries = registry if registry is not None else satellite_registry()
     chosen = params.get("product") or params.get("named")
     said = " or ".join(user)
     if not isinstance(chosen, str) or not chosen.strip():

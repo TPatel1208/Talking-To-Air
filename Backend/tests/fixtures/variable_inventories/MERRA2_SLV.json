@@ -1,0 +1,325 @@
+{
+  "registry_key": "MERRA2_SLV",
+  "collection_id": "C1276812863-GES_DISC",
+  "short_name": "M2T1NXSLV",
+  "source": "CMR UMM-Var records, 2026-12-24",
+  "primary_var": "T2M",
+  "quality_flag_var": null,
+  "groups": [],
+  "variables": [
+    {
+      "name": "CLDPRS",
+      "long_name": "cloud_top_pressure",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "CLDTMP",
+      "long_name": "Cloud top temperature, time average",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "DISPH",
+      "long_name": "zero_plane_displacement_height",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "H1000",
+      "long_name": "height_at_1000_mb",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "H250",
+      "long_name": "height_at_250_hPa",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "H500",
+      "long_name": "height_at_500_hPa",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "H850",
+      "long_name": "height_at_850_hPa",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "OMEGA500",
+      "long_name": "omega_at_500_hPa",
+      "units": "Pa s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PBLTOP",
+      "long_name": "pbltop_pressure",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "PS",
+      "long_name": "Surface pressure, time average",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "Q250",
+      "long_name": "specific_humidity_at_250_hPa",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "Q500",
+      "long_name": "specific_humidity_at_500_hPa",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "Q850",
+      "long_name": "specific_humidity_at_850_hPa",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "QV10M",
+      "long_name": "10-meter_specific_humidity",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "QV2M",
+      "long_name": "2-meter_specific_humidity",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "SLP",
+      "long_name": "sea_level_pressure",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "T10M",
+      "long_name": "10-meter_air_temperature",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T250",
+      "long_name": "air_temperature_at_250_hPa",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T2M",
+      "long_name": "2-meter air temperature, time average",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T2MDEW",
+      "long_name": "dew_point_temperature_at_2_m",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T2MWET",
+      "long_name": "wet_bulb_temperature_at_2_m",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T500",
+      "long_name": "air_temperature_at_500_hPa",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "T850",
+      "long_name": "air_temperature_at_850_hPa",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "TO3",
+      "long_name": "Total column ozone, time average",
+      "units": "Dobsons",
+      "standard_name": null
+    },
+    {
+      "name": "TOX",
+      "long_name": "total_column_odd_oxygen",
+      "units": "kg m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TQI",
+      "long_name": "total_precipitable_ice_water",
+      "units": "kg m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TQL",
+      "long_name": "total_precipitable_liquid_water",
+      "units": "kg m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TQV",
+      "long_name": "Total precipitable water vapor, time average",
+      "units": "kg m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TROPPB",
+      "long_name": "tropopause_pressure_based_on_blended_estimate",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "TROPPT",
+      "long_name": "tropopause_pressure_based_on_thermal_estimate",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "TROPPV",
+      "long_name": "tropopause_pressure_based_on_EPV_estimate",
+      "units": "Pa",
+      "standard_name": null
+    },
+    {
+      "name": "TROPQ",
+      "long_name": "tropopause_specific_humidity_using_blended_TROPP_estimate",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "TROPT",
+      "long_name": "tropopause_temperature_using_blended_TROPP_estimate",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "TS",
+      "long_name": "Surface skin temperature, time average",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "U10M",
+      "long_name": "10-meter Eastward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "U250",
+      "long_name": "eastward_wind_at_250_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "U2M",
+      "long_name": "2-meter_eastward_wind",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "U500",
+      "long_name": "eastward_wind_at_500_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "U50M",
+      "long_name": "50-meter eastward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "U850",
+      "long_name": "eastward_wind_at_850_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V10M",
+      "long_name": "10-meter Northward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V250",
+      "long_name": "northward_wind_at_250_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V2M",
+      "long_name": "2-meter_northward_wind",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V500",
+      "long_name": "northward_wind_at_500_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V50M",
+      "long_name": "50-meter northward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "V850",
+      "long_name": "northward_wind_at_850_hPa",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "ZLCL",
+      "long_name": "lifting_condensation_level",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "lat",
+      "long_name": "latitude",
+      "units": "degrees_north",
+      "standard_name": null
+    },
+    {
+      "name": "lon",
+      "long_name": "longitude",
+      "units": "degrees_east",
+      "standard_name": null
+    },
+    {
+      "name": "time",
+      "long_name": "time",
+      "units": "minutes since 2021-08-31 00:30:00",
+      "standard_name": null
+    }
+  ],
+  "expected_roles": {
+    "T2M": "science",
+    "T2MDEW": "unclassified",
+    "QV2M": "unclassified",
+    "PS": "unclassified",
+    "U10M": "unclassified",
+    "V10M": "unclassified",
+    "SLP": "unclassified",
+    "T850": "unclassified",
+    "H500": "unclassified"
+  },
+  "classifier_gaps": {
+    "note": "Weather fields the classifier has no rule for; 'unclassified' is what it returns. sources.merra2 names its variables itself and does not use these roles."
+  }
+}

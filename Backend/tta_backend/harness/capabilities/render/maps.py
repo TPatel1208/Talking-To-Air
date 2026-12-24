@@ -35,6 +35,7 @@ from tta_backend.domain.charts.heatmap import (
 )
 from tta_backend.domain.charts.provenance import attach_reproducibility
 from tta_backend.domain.geo import identify_time
+from tta_backend.domain.weather.variables import CIRCULAR, weather_name
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import col_info_for, region_name, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
@@ -116,9 +117,9 @@ def _build(
     if title:
         resolved_title = title
     elif is_aggregated:
-        resolved_title = f"{variable} {agg_meta['title_suffix']} over {title_place}"
+        resolved_title = f"{weather_name(variable)} {agg_meta['title_suffix']} over {title_place}"
     else:
-        resolved_title = f"{variable} over {title_place}"
+        resolved_title = f"{weather_name(variable)} over {title_place}"
 
     diverging = style == "diverging"
     payload = heatmap_payload(
@@ -163,6 +164,12 @@ def _days(data: xr.DataArray) -> list[tuple[datetime.date, list[int]]] | None:
     return sorted(days.items()) or None
 
 
+def _without_angle_statistics(payload: dict[str, Any]) -> None:
+    """Keep only the cell counts: an angle's mean, minimum and maximum mean nothing. ``angle`` stops a viewer computing them."""
+    payload["angle"] = True
+    payload["statistics"] = {k: v for k, v in payload["statistics"].items() if k in ("count", "valid_fraction")}
+
+
 async def _render_map(call: Call[MapParams]) -> CapabilityResult:
     p = call.params
     record = call.handle("grid")
@@ -170,6 +177,8 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
     extra = [str(d) for d in grid.data.dims if d not in ("time", "lat", "lon")]
     if extra:
         raise refuse(call, "wrong_dims", param="grid", dims=", ".join(str(d) for d in grid.data.dims))
+    if record.descriptor.quantity in CIRCULAR and grid.data.sizes.get("time", 1) > 1:
+        raise refuse(call, "mean_of_an_angle", param="grid", count=grid.data.sizes["time"])
     if p.by_day:
         return await _render_days(call, record, grid)
 
@@ -181,6 +190,8 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
     if payload is None:
         return CapabilityResult(status="insufficient_evidence", reason=NO_VALID, values={"situation": "too_little_valid"})
 
+    if record.descriptor.quantity in CIRCULAR:
+        _without_angle_statistics(payload)
     disclosures: list[str] = []
     meta = payload["aggregation_meta"]
     if payload["is_aggregated"]:
@@ -207,7 +218,7 @@ async def _render_days(call: Call[MapParams], record: Any, grid: Any) -> Capabil
     if len(days) > MAX_DAY_MAPS:
         raise refuse(call, "too_many_days", param="grid", count=len(days), limit=MAX_DAY_MAPS)
     time_dim = identify_time(grid.data)
-    base = p.title or f"{grid.data.name or ''} over {region_title(record)}".strip()
+    base = p.title or f"{weather_name(str(grid.data.name or ''))} over {region_title(record)}".strip()
     overlays, disclosures = await _overlays(call)
     found = sources((record, *call.handles("points"), *call.handles("polygons")))
     charts: list[str] = []

@@ -1,9 +1,11 @@
 """Reductions: a grid over time, a grid over its area at each time, and one statistic."""
 from __future__ import annotations
 
+import hashlib
 from typing import Annotated, Any, Literal, Self
 
 import numpy as np
+import xarray as xr
 from pydantic import Field, JsonValue, model_validator
 
 from tta_backend.datasets.cadence import CADENCES
@@ -11,6 +13,7 @@ from tta_backend.domain.analysis.comparison import field_summary
 from tta_backend.domain.analysis.lines import MAX_DAY_COLUMNS, line_summaries
 from tta_backend.domain.analysis.reduction import reduce_over_time, regional_series
 from tta_backend.domain.analysis.statistics import grid_statistic, series_statistic
+from tta_backend.domain.weather.variables import WIND_COMPONENTS
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import number, plain, region_title
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
@@ -25,6 +28,7 @@ from tta_backend.harness.capabilities.operations.common import (
 from tta_backend.harness.capabilities.operations.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import series_frame
+from tta_backend.harness.handles.model import HandleRecord
 from tta_backend.harness.handles.payloads import ScalarInput
 
 __all__ = ["CAPABILITIES", "GROUP", "aggregate_time", "line_summary", "regional_series_capability", "statistic"]
@@ -41,12 +45,26 @@ class AggregateTimeParams(Params):
     stat: ReductionStat = "mean"
 
 
+def _with_steps(call: Call[Any], source: HandleRecord, data: xr.DataArray, steps: list[int]) -> dict[str, JsonValue]:
+    """The recorded parameters; a wind component also keeps a fingerprint of the times averaged, so its two parts can be matched."""
+    if source.descriptor.quantity not in WIND_COMPONENTS:
+        return {**call.recorded}
+    times = "\n".join(str(t) for t in data["time"].values[steps])
+    return {**call.recorded, "times_averaged": hashlib.sha256(times.encode()).hexdigest()}
+
+
 def _time_basis(stat: str, cadence: str) -> str:
     if stat != "mean":
         return "per cell over every valid time step"
     if cadence in CADENCES:
         return f"each {cadence} period weighted equally"
     return "each time step weighted equally"
+
+
+def _reduced_quantity(source: HandleRecord, stat: str) -> str | None:
+    """The input's quantity; a wind component's extreme or spread is named as one, so it is never combined as a wind."""
+    quantity = source.descriptor.quantity
+    return f"{quantity} {stat}" if quantity in WIND_COMPONENTS and stat != "mean" else quantity
 
 
 async def _aggregate_time(call: Call[AggregateTimeParams]) -> CapabilityResult:
@@ -63,8 +81,9 @@ async def _aggregate_time(call: Call[AggregateTimeParams]) -> CapabilityResult:
         "grid", grid_dataset(reduced, grid.unit),
         derived(
             source, f"{p.stat} over time of {source.descriptor.summary}",
-            unit=grid.unit, masking=grid.masking,
+            unit=grid.unit, masking=grid.masking, quantity=_reduced_quantity(source, p.stat),
         ),
+        parameters=_with_steps(call, source, grid.data, steps),
     )
     summary: dict[str, JsonValue] = {
         "stat": p.stat,
@@ -110,7 +129,8 @@ async def _regional_series(call: Call[RegionalSeriesParams]) -> CapabilityResult
     frame = series_frame(frame)
     record = await call.mint(
         "series", frame,
-        derived(source, f"{p.stat} over {name} at each time step of {source.descriptor.summary}", unit=grid.unit, masking=grid.masking),
+        derived(source, f"{p.stat} over {name} at each time step of {source.descriptor.summary}", unit=grid.unit, masking=grid.masking,
+                quantity=_reduced_quantity(source, p.stat)),
     )
     values = frame["value"].to_numpy(dtype=float)
     summary: dict[str, JsonValue] = {

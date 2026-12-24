@@ -17,11 +17,12 @@ from typing import Any
 from tta_backend.datasets.printing import prose_date
 from tta_backend.datasets.registry import load_registry
 from tta_backend.documents.artifacts import is_map_table
+from tta_backend.domain.weather.variables import VARIABLES
 
 # Products whose readings are preliminary by nature.
-PRELIMINARY_PRODUCTS = frozenset({"AirNow"})
+PRELIMINARY_PRODUCTS = frozenset({"AirNow", "AirNow weather"})
 # Products whose series lines and map points are monitors.
-MONITOR_PRODUCTS = frozenset({"AirNow", "EPA AQS"})
+MONITOR_PRODUCTS = frozenset({"AirNow", "AirNow weather", "EPA AQS"})
 # A caption names at most this many quantities before leaving them out.
 _MAX_QUANTITIES = 2
 
@@ -105,8 +106,10 @@ NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm
 
 
 def quantity_text(quantity: str) -> str:
-    """A recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
+    """A weather variable by its name; any other recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
     comma left out, a leading "the" after the pollutant dropped, and chemical names in capitals."""
+    if quantity in VARIABLES:
+        return VARIABLES[quantity].name
     text = re.split(r"[(,]", quantity, maxsplit=1)[0].replace("_", " ")
     words = [NAMES.get(word.lower(), word) for word in text.split()]
     if len(words) > 2 and words[1].lower() == "the":

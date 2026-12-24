@@ -1,0 +1,57 @@
+12/23/26|13:00|090010017|Greenwich|-5|RWD|DEGREES|65|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090010017|Greenwich|-5|RWS|KNOTS|0.8|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090010017|Greenwich|-5|TEMP|C|8.8|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|BARPR|MILLIBAR|1029.1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|BC_LC|UG/M3|2.28|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|DEWPOINT|C|3|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|NO|PPB|59.6|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|NO2|PPB|32.5|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|NOX|PPB|89.6|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|OZONE|PPB|1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|PM10|UG/M3|25|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|PM2.5|UG/M3|11.6|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|PMC|UG/M3|14|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|RHUM|PERCENT|81.1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|RWD|DEGREES|32|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|RWS|KNOTS|1.1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|SO2|PPB|1.1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|SRAD|WATTS/M2|26.1|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|TEMP|C|6|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|090090027|New Haven|-5|UV-AETH|UG/M3|3.18|Connecticut Dept. of Energy and Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|BARPR|MILLIBAR|1014.1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|CO|PPM|0.4|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|NO|PPB|23|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|NO2|PPB|33|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|NOX|PPB|57|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|PM2.5|UG/M3|4.5|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|RHUM|PERCENT|85.1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|TEMP|C|7.2|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|WD|DEGREES|85|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340030010|Fort Lee Near Road|-5|WS|M/S|2.1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|BARPR|MILLIBAR|1024.9|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|NO|PPB|79|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|NO2|PPB|42|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|NOX|PPB|121|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|OZONE|PPB|1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|RHUM|PERCENT|72.9|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|SO2|PPB|1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|TEMP|C|8.9|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|WD|DEGREES|54|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340170006|Bayonne|-5|WS|M/S|2.2|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340219991|Wash. Crossing|-5|OZONE|PPB|7|EPA Office of Atmospheric Protection
+12/23/26|13:00|340219991|Wash. Crossing|-5|TEMP|C|8.3|EPA Office of Atmospheric Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|BARPR|MILLIBAR|1024.6|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|CO|PPM|1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|NO|PPB|210|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|NO2|PPB|55|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|NOX|PPB|266|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|PM2.5|UG/M3|13.1|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|RHUM|PERCENT|64.8|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|SO2|PPB|4|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|TEMP|C|7.8|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|WD|DEGREES|30|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|340390004|Elizabeth Trailer|-5|WS|M/S|1.7|New Jersey Dept. of Environmental Protection
+12/23/26|13:00|840TT5950010|Salton Sea Beach|-8|RHUM|PERCENT|-7999|Torres Martinez Desert Cahuilla Indians
+12/23/26|13:00|840TT5950010|Salton Sea Beach|-8|RWS|KNOTS|-15548.8|Torres Martinez Desert Cahuilla Indians
+12/23/26|13:00|840TT5950010|Salton Sea Beach|-8|TEMP|C|-7999|Torres Martinez Desert Cahuilla Indians
+12/23/26|13:30|DS1010001|New Delhi|5.5|PM2.5|UG/M3|348|U.S. Department of State India - New Delhi

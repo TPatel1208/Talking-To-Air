@@ -34,6 +34,10 @@ REFUSALS: dict[str, str] = {
     "too_many_units": "{name}: the series are in {count} different units ({units}); a chart has at most {limit} y axes.",
     "too_many_lines": "{name}: the series hold {count} lines; a chart shows at most {limit}.",
     "not_a_profile": "{name}: {param} is not a vertical profile table; it needs the columns {columns}.",
+    "mean_of_an_angle": (
+        "{name}: {param} is a wind direction at {count} times, and an angle has no ordinary mean to map; average the eastward "
+        "and northward wind with operations.aggregate_time, combine them with operations.wind_from_components, and map that."
+    ),
     "no_days": "{name}: {param} has no dated time axis or date column, so it cannot be drawn one map per day.",
     "too_many_days": "{name}: {param} covers {count} days; one map per day draws at most {limit}.",
 }

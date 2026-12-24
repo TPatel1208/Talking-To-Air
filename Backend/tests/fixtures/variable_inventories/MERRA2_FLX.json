@@ -1,0 +1,309 @@
+{
+  "registry_key": "MERRA2_FLX",
+  "collection_id": "C1276812838-GES_DISC",
+  "short_name": "M2T1NXFLX",
+  "source": "CMR UMM-Var records, 2026-12-24",
+  "primary_var": "PRECTOTCORR",
+  "quality_flag_var": null,
+  "groups": [],
+  "variables": [
+    {
+      "name": "BSTAR",
+      "long_name": "surface_bouyancy_scale",
+      "units": "m s-2",
+      "standard_name": null
+    },
+    {
+      "name": "CDH",
+      "long_name": "surface_exchange_coefficient_for_heat",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "CDM",
+      "long_name": "surface_exchange_coefficient_for_momentum",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "CDQ",
+      "long_name": "surface_exchange_coefficient_for_moisture",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "CN",
+      "long_name": "surface_neutral_drag_coefficient",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "DISPH",
+      "long_name": "zero_plane_displacement_height",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "EFLUX",
+      "long_name": "Total latent energy flux, time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "EVAP",
+      "long_name": "Evaporation from turbulence, time average",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "FRCAN",
+      "long_name": "areal_fraction_of_anvil_showers",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "FRCCN",
+      "long_name": "areal_fraction_of_convective_showers",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "FRCLS",
+      "long_name": "areal_fraction_of_nonanvil_large_scale_showers",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "FRSEAICE",
+      "long_name": "ice_covered_fraction_of_tile",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "GHTSKIN",
+      "long_name": "Ground_heating_for_skin_temp",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "HFLUX",
+      "long_name": "Sensible heat flux from turbulence, time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "HLML",
+      "long_name": "surface_layer_height",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "NIRDF",
+      "long_name": "surface_downwelling_nearinfrared_diffuse_flux",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "NIRDR",
+      "long_name": "surface_downwelling_nearinfrared_beam_flux",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "PBLH",
+      "long_name": "planetary_boundary_layer_height",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "PGENTOT",
+      "long_name": "Total_column_production_of_precipitation",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECANV",
+      "long_name": "anvil_precipitation",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECCON",
+      "long_name": "convective_precipitation",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECLSC",
+      "long_name": "nonanvil_large_scale_precipitation",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECSNO",
+      "long_name": "snowfall",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECTOT",
+      "long_name": "Total surface precipitation, time average",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PRECTOTCORR",
+      "long_name": "Bias corrected total surface precipitation, time average",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "PREVTOT",
+      "long_name": "Total_column_re-evap/subl_of_precipitation",
+      "units": "kg m-2 s-1",
+      "standard_name": null
+    },
+    {
+      "name": "QLML",
+      "long_name": "surface_specific_humidity",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "QSH",
+      "long_name": "effective_surface_specific_humidity",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "QSTAR",
+      "long_name": "surface_moisture_scale",
+      "units": "kg kg-1",
+      "standard_name": null
+    },
+    {
+      "name": "RHOA",
+      "long_name": "air_density_at_surface",
+      "units": "kg m-3",
+      "standard_name": null
+    },
+    {
+      "name": "RISFC",
+      "long_name": "surface_bulk_richardson_number",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "SPEED",
+      "long_name": "Surface wind speed, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "SPEEDMAX",
+      "long_name": "Surface wind maximum speed",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "TAUGWX",
+      "long_name": "surface_eastward_gravity_wave_stress",
+      "units": "N m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TAUGWY",
+      "long_name": "surface_northward_gravity_wave_stress",
+      "units": "N m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TAUX",
+      "long_name": "eastward_surface_stress",
+      "units": "N m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TAUY",
+      "long_name": "northward_surface_stress",
+      "units": "N m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TCZPBL",
+      "long_name": "transcom_planetary_boundary_layer_height",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "TLML",
+      "long_name": "surface_air_temperature",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "TSH",
+      "long_name": "effective_surface_skin_temperature",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "TSTAR",
+      "long_name": "surface_temperature_scale",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "ULML",
+      "long_name": "Surface eastward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "USTAR",
+      "long_name": "surface_velocity_scale",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "VLML",
+      "long_name": "Surface northward wind, time average",
+      "units": "m s-1",
+      "standard_name": null
+    },
+    {
+      "name": "Z0H",
+      "long_name": "surface_roughness_for_heat",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "Z0M",
+      "long_name": "surface_roughness",
+      "units": "m",
+      "standard_name": null
+    },
+    {
+      "name": "lat",
+      "long_name": "latitude",
+      "units": "degrees_north",
+      "standard_name": null
+    },
+    {
+      "name": "lon",
+      "long_name": "longitude",
+      "units": "degrees_east",
+      "standard_name": null
+    },
+    {
+      "name": "time",
+      "long_name": "time",
+      "units": "minutes since 2024-06-01 00:30:00",
+      "standard_name": null
+    }
+  ],
+  "expected_roles": {
+    "PRECTOTCORR": "science",
+    "PBLH": "context"
+  }
+}

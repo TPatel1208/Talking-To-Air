@@ -11,7 +11,7 @@ import xarray as xr
 
 from tests.test_harness_grids import LATS, LONS, NJ, granule
 from tta_backend.datasets.qa_flags import QA_VERIFIED
-from tta_backend.datasets.registry import load_registry
+from tta_backend.datasets.registry import load_registry, satellite_registry
 from tta_backend.harness.capabilities import CapabilityRegistry, CapabilityResult, JobStillRunning, begin, complete, invoke
 from tta_backend.harness.capabilities.failures import JobFailed
 from tta_backend.harness.capabilities.sources import areas, satellite
@@ -770,7 +770,7 @@ class DiscoveryTests(SatelliteCase):
         self.assertEqual(self.tools(), [])
 
     async def test_an_unknown_product_fails_as_bad_input_for_both_capabilities(self):
-        keys = ", ".join(sorted(load_registry()))
+        keys = ", ".join(sorted(satellite_registry()))
         cases = [
             (satellite.describe, {"product": "NOPE"}, "sources.satellite.describe"),
             (satellite.check_availability,
@@ -788,7 +788,7 @@ class DiscoveryTests(SatelliteCase):
     def test_the_product_description_lists_every_key_within_the_cap(self):
         for params in (satellite.DescribeParams, satellite.AvailabilityParams):
             description = params.model_fields["product"].description or ""
-            for key in load_registry():
+            for key in satellite_registry():
                 self.assertIn(key, description)
             self.assertLess(len(description), 600)
 

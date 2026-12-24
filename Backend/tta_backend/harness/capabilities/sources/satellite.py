@@ -48,7 +48,7 @@ import pandas as pd
 from pydantic import Field, JsonValue, model_validator
 
 from tta_backend.datasets.cadence import Cadence
-from tta_backend.datasets.registry import CollectionConfig, load_registry
+from tta_backend.datasets.registry import CollectionConfig, load_registry, satellite_registry
 from tta_backend.domain.earthdata.opening import combine, quality_summary
 from tta_backend.domain.earthdata.retrieval import (
     PAUSED_STATUS,
@@ -135,7 +135,7 @@ DateList = Annotated[list[date], Field(min_length=1, max_length=MAX_DATES)]
 
 def _registry_quantities() -> tuple[str, ...]:
     """Every distinct registry quantity, sorted. Fails at import on an empty or malformed registry."""
-    names = {cfg.quantity for cfg in load_registry().values() if cfg.quantity is not None}
+    names = {cfg.quantity for cfg in satellite_registry().values() if cfg.quantity is not None}
     if not names:
         raise ValueError("the dataset registry names no quantity, so sources.satellite cannot offer one")
     for name in names:
@@ -146,7 +146,7 @@ def _registry_quantities() -> tuple[str, ...]:
 
 QUANTITIES = _registry_quantities()
 _QUANTITY_DESCRIPTION = "Canonical quantity, one of: " + ", ".join(QUANTITIES) + "."
-_PRODUCT_KEYS = tuple(sorted(load_registry()))
+_PRODUCT_KEYS = tuple(sorted(satellite_registry()))
 _PRODUCT_DESCRIPTION = "Registered product key, one of: " + ", ".join(_PRODUCT_KEYS) + "."
 
 
@@ -243,14 +243,14 @@ def _short(text: str, limit: int = _NAME_CHARS) -> str:
 
 
 @dataclass(frozen=True)
-class _Dates:
+class RequestDates:
     kind: Literal["date", "range", "list"]
     start: date
     end: date
     listed: tuple[date, ...] = ()
 
     @classmethod
-    def of(cls, value: date | DateSpan | list[date]) -> _Dates:
+    def of(cls, value: date | DateSpan | list[date]) -> RequestDates:
         if isinstance(value, DateSpan):
             return cls("range", value.start, value.end)
         if isinstance(value, list):
@@ -278,7 +278,7 @@ class _Dates:
         return self.start.isoformat()
 
 
-def _period(start: date, end: date) -> Period:
+def period_of(start: date, end: date) -> Period:
     return Period(start=start.isoformat(), end=end.isoformat())
 
 
@@ -332,7 +332,7 @@ def _considered_values(resolution: Resolution) -> list[JsonValue]:
 
 
 def _unavailable(
-    resolution: Resolution, *, quantity: str, area: str, dates: _Dates, name: str
+    resolution: Resolution, *, quantity: str, area: str, dates: RequestDates, name: str
 ) -> CapabilityResult:
     """The result, or the failure, when no product can serve the request."""
     reason = resolution.unavailable
@@ -365,9 +365,9 @@ def _unavailable(
 
 
 def _resolve(
-    call: Call[Any], choice: _ProductChoice, area_bounds: Sequence[float], dates: _Dates, area: str
+    call: Call[Any], choice: _ProductChoice, area_bounds: Sequence[float], dates: RequestDates, area: str
 ) -> tuple[str, CollectionConfig, Resolution] | CapabilityResult:
-    registry = load_registry()
+    registry = satellite_registry()
     quantity = _quantity(choice, registry)
     if quantity is None:
         raise StepFailure(
@@ -398,7 +398,7 @@ def _contract(call: Call[Any], what: str) -> StepFailure:
     return StepFailure(FailureCategory.INTERNAL_ERROR, f"{call.capability.name}: the data service returned no {what}.")
 
 
-async def _dataset(call: Call[Any], key: str, cfg: CollectionConfig) -> str:
+async def find_dataset(call: Call[Any], key: str, cfg: CollectionConfig) -> str:
     """The dataset handle for exactly the chosen product's collection; never another collection.
 
     The search is filtered to the collection's concept id, and the reply is
@@ -416,7 +416,7 @@ async def _dataset(call: Call[Any], key: str, cfg: CollectionConfig) -> str:
     return handle
 
 
-async def _aoi(call: Call[Any], bounds: Sequence[float]) -> str:
+async def define_aoi(call: Call[Any], bounds: Sequence[float]) -> str:
     defined = await call.earthdata.call("define_area_of_interest", {"location": bbox_location(bounds)})
     handle = aoi_handle_from_result(defined)
     if handle is None:
@@ -424,7 +424,7 @@ async def _aoi(call: Call[Any], bounds: Sequence[float]) -> str:
     return handle
 
 
-async def _granules(call: Call[Any], dataset: str, aoi: str, time_range: str) -> int:
+async def count_granules(call: Call[Any], dataset: str, aoi: str, time_range: str) -> int:
     checked = await call.earthdata.call(
         "check_coverage", {"dataset_handle": dataset, "aoi_handle": aoi, "time_range": time_range}
     )
@@ -434,13 +434,13 @@ async def _granules(call: Call[Any], dataset: str, aoi: str, time_range: str) ->
     return count
 
 
-async def _nearest_with_data(
-    call: Call[Any], dataset: str, aoi: str, dates: _Dates, cadence: str
+async def nearest_with_data(
+    call: Call[Any], dataset: str, aoi: str, dates: RequestDates, cadence: str
 ) -> list[str]:
     """Up to two dates near ``dates``, nearest first, that have granules over the area."""
     found: list[str] = []
     for candidate in nearby_dates(dates.start, cadence, today=call.today, end=dates.end):
-        if await _granules(call, dataset, aoi, day_time_range(candidate)):
+        if await count_granules(call, dataset, aoi, day_time_range(candidate)):
             found.append(candidate.isoformat())
             if len(found) == 2:
                 break
@@ -506,7 +506,7 @@ async def _begin(call: Call[GetDataParams]) -> JobRef | CapabilityResult:
     p = call.params
     area = area_facts(call.handle("area"), call=call)
     area_name = _short(area.name)
-    dates = _Dates.of(p.dates)
+    dates = RequestDates.of(p.dates)
     chosen = _resolve(call, p, area.bounds, dates, area_name)
     if isinstance(chosen, CapabilityResult):
         return chosen
@@ -514,25 +514,25 @@ async def _begin(call: Call[GetDataParams]) -> JobRef | CapabilityResult:
 
     choice: dict[str, Any] = {"product": key, "rule": resolution.rule, "skipped": _skipped(resolution)}
     disclosed = tuple(_choice_disclosures(choice, cfg))
-    dataset = await _dataset(call, key, cfg)
-    aoi = await _aoi(call, area.bounds)
+    dataset = await find_dataset(call, key, cfg)
+    aoi = await define_aoi(call, area.bounds)
     facts = {"product": key, "area": area_name, "dates": dates.text(), "quantity": cfg.quantity or key}
 
     # Coverage, applied by the role of the dates.
     dropped: list[str] = []
     granules = 0
     if dates.kind == "range":
-        granules = await _granules(call, dataset, aoi, span_time_range(dates.start, dates.end))
+        granules = await count_granules(call, dataset, aoi, span_time_range(dates.start, dates.end))
         if not granules:
             nearest: list[str] = []
             if p.date_role == "subject":
-                nearest = await _nearest_with_data(call, dataset, aoi, dates, cfg.cadence)
+                nearest = await nearest_with_data(call, dataset, aoi, dates, cfg.cadence)
             return _no_data("gap", facts, product=key, nearest_dates=nearest, disclosures=disclosed)
         plan: list[tuple[str, str | None, int]] = [(span_time_range(dates.start, dates.end), None, granules)]
     else:
         kept: list[tuple[date, int]] = []
         for day in dates.listed:
-            count = await _granules(call, dataset, aoi, day_time_range(day))
+            count = await count_granules(call, dataset, aoi, day_time_range(day))
             if count:
                 kept.append((day, count))
             else:
@@ -540,7 +540,7 @@ async def _begin(call: Call[GetDataParams]) -> JobRef | CapabilityResult:
         if not kept:
             nearest = []
             if p.date_role == "subject":
-                nearest = await _nearest_with_data(call, dataset, aoi, dates, cfg.cadence)
+                nearest = await nearest_with_data(call, dataset, aoi, dates, cfg.cadence)
             listed = dropped if p.date_role == "comparison" else []
             return _no_data(
                 "gap", facts, product=key, nearest_dates=nearest, dropped=listed, disclosures=disclosed,
@@ -638,7 +638,7 @@ def _no_data(
 # ── Waiting for jobs ───────────────────────────────────────────────────────
 
 
-def _job_entries(job: Mapping[str, Any]) -> list[dict[str, Any]]:
+def job_entries(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     entries = job.get("jobs")
     return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
 
@@ -654,7 +654,7 @@ async def _cancel(call: Call[Any], job_id: str) -> bool:
     return True
 
 
-async def _wait(call: Call[Any], job: Mapping[str, Any], product: str) -> dict[str, str]:
+async def wait_for_jobs(call: Call[Any], job: Mapping[str, Any], product: str) -> dict[str, str]:
     """Each job id mapped to its result handle, once every job is ready.
 
     Raises JobStillRunning at the timeout, and a named failure for a paused,
@@ -664,7 +664,7 @@ async def _wait(call: Call[Any], job: Mapping[str, Any], product: str) -> dict[s
     loop = asyncio.get_running_loop()
     deadline = loop.time() + limits.retrieval_timeout_seconds
     interval = limits.poll_min_seconds
-    pending = [str(entry["job"]) for entry in _job_entries(job)]
+    pending = [str(entry["job"]) for entry in job_entries(job)]
     ready: dict[str, str] = {}
     failures = 0
     while True:
@@ -741,13 +741,13 @@ async def _complete(call: Call[GetDataParams], job: JobRef) -> CapabilityResult:
     p = call.params
     area = area_facts(call.handle("area"), call=call)
     area_name = _short(area.name)
-    dates = _Dates.of(p.dates)
+    dates = RequestDates.of(p.dates)
     key = str(job["product"])
     cfg = load_registry()[key]
-    ready = await _wait(call, job, key)
+    ready = await wait_for_jobs(call, job, key)
 
     region_value = area.region()
-    entries = _job_entries(job)
+    entries = job_entries(job)
     records: list[HandleRecord] = []
     for entry in entries:
         day = entry.get("day")
@@ -759,7 +759,7 @@ async def _complete(call: Call[GetDataParams], job: JobRef) -> CapabilityResult:
             unit=cfg.units,
             product=key,
             region=region_value,
-            period=_period(start, end),
+            period=period_of(start, end),
             masking=_masking_plan(cfg, str(job["variable"])),
         )
         records.append(await call.record_retrieval(ready[str(entry["job"])], "grid", descriptor))
@@ -787,7 +787,7 @@ async def _complete(call: Call[GetDataParams], job: JobRef) -> CapabilityResult:
             unit=cfg.units,
             product=key,
             region=region_value,
-            period=_period(dates.start, dates.end),
+            period=period_of(dates.start, dates.end),
             masking=masking,
         )
         dataset = await call.compute(lambda g: g.dataset().load(), grid)
@@ -837,7 +837,7 @@ async def _complete(call: Call[GetDataParams], job: JobRef) -> CapabilityResult:
     if fraction == 0.0 or fraction < p.min_valid_fraction:
         facts = {"product": key, "area": area_name, "dates": dates.text(), "percent": f"{fraction:.1%}"}
         if p.date_role == "subject":
-            nearest = await _nearest_with_data(call, str(job["dataset"]), str(job["aoi"]), dates, cfg.cadence)
+            nearest = await nearest_with_data(call, str(job["dataset"]), str(job["aoi"]), dates, cfg.cadence)
             if nearest:
                 values["nearest_dates"] = list[JsonValue](nearest)
                 disclosures.append(
@@ -889,7 +889,7 @@ async def _series_begin(call: Call[PointSeriesParams]) -> JobRef | CapabilityRes
     p = call.params
     area = area_facts(call.handle("area"), call=call)
     area_name = _short(area.name)
-    dates = _Dates.of(p.dates)
+    dates = RequestDates.of(p.dates)
     span = (dates.end - dates.start).days + 1
     if span > call.limits.max_point_timeseries_days:
         raise StepFailure(
@@ -901,8 +901,8 @@ async def _series_begin(call: Call[PointSeriesParams]) -> JobRef | CapabilityRes
     if isinstance(chosen, CapabilityResult):
         return chosen
     key, cfg, resolution = chosen
-    dataset = await _dataset(call, key, cfg)
-    aoi = await _aoi(call, area.bounds)
+    dataset = await find_dataset(call, key, cfg)
+    aoi = await define_aoi(call, area.bounds)
     science = cfg.primary_var
     request: dict[str, Any] = {
         "dataset_handle": dataset, "aoi_handle": aoi,
@@ -952,16 +952,16 @@ async def _series_complete(call: Call[PointSeriesParams], job: JobRef) -> Capabi
     p = call.params
     area = area_facts(call.handle("area"), call=call)
     area_name = _short(area.name)
-    dates = _Dates.of(p.dates)
+    dates = RequestDates.of(p.dates)
     key = str(job["product"])
     cfg = load_registry()[key]
-    ready = await _wait(call, job, key)
-    [entry] = _job_entries(job)
+    ready = await wait_for_jobs(call, job, key)
+    [entry] = job_entries(job)
     region_value = area.region()
     raw = await call.record_retrieval(ready[str(entry["job"])], "table", Descriptor(
         summary=_short(f"{key} point samples at {area_name}, {dates.text()}", 500),
         quantity=cfg.quantity, unit=cfg.units, product=key, region=region_value,
-        period=_period(dates.start, dates.end),
+        period=period_of(dates.start, dates.end),
     ))
     table = await call.env.resolver.open(call.user_id, raw.id, "table")
     frame = await call.compute(_series_from_table, table, str(job["variable"]), key)
@@ -978,7 +978,7 @@ async def _series_complete(call: Call[PointSeriesParams], job: JobRef) -> Capabi
     descriptor = Descriptor(
         summary=_short(f"{key} point series at {area_name}, {dates.text()}", 500),
         quantity=cfg.quantity, unit=cfg.units, product=key, region=region_value,
-        period=_period(dates.start, dates.end),
+        period=period_of(dates.start, dates.end),
         masking={"variable": str(job["variable"]), "quality_flag": None, "point_sample": True},
     )
     record = await call.mint("series", frame, descriptor, parents=(area.id, raw.id))
@@ -1027,7 +1027,7 @@ NO_REGISTERED_MATCH = "No registered product matched; only registered products c
 
 async def _search(call: Call[SearchParams]) -> CapabilityResult:
     found = await call.earthdata.call("search_datasets", {"query": call.params.query, "filters": None})
-    registry = load_registry()
+    registry = satellite_registry()
     listed: list[JsonValue] = []
     any_registered = False
     for entry in search_hits(found):
@@ -1085,7 +1085,7 @@ def product_facts(key: str, cfg: CollectionConfig) -> dict[str, JsonValue]:
 
 
 async def _describe(call: Call[DescribeParams]) -> CapabilityResult:
-    registry = load_registry()
+    registry = satellite_registry()
     key = call.params.product
     if key not in registry:
         raise failure(UNKNOWN_PRODUCT, name=call.capability.name, keys=", ".join(_PRODUCT_KEYS))
@@ -1108,13 +1108,13 @@ describe = Capability(
 
 async def _availability(call: Call[AvailabilityParams]) -> CapabilityResult:
     p = call.params
-    registry = load_registry()
+    registry = satellite_registry()
     if p.product not in registry:
         raise failure(UNKNOWN_PRODUCT, name=call.capability.name, keys=", ".join(_PRODUCT_KEYS))
     cfg = registry[p.product]
     area = area_facts(call.handle("area"), call=call)
     area_name = _short(area.name)
-    dates = _Dates.of(p.dates)
+    dates = RequestDates.of(p.dates)
     west, south, east, north = area.bounds
     resolution = resolve_product(
         quantity=cfg.quantity or "", area=BBox(west, south, east, north), dates=dates.resolver_dates(),
@@ -1133,17 +1133,17 @@ async def _availability(call: Call[AvailabilityParams]) -> CapabilityResult:
         # The same fixed wording a retrieval gives, so an answer built on this lookup carries it.
         said = (NO_DATA_REASONS[resolution.no_data].format(**facts),) if resolution.no_data is not None else ()
         return call.done(product=p.product, values=values, disclosures=said)
-    dataset = await _dataset(call, p.product, cfg)
-    aoi = await _aoi(call, area.bounds)
+    dataset = await find_dataset(call, p.product, cfg)
+    aoi = await define_aoi(call, area.bounds)
     if dates.kind == "range":
-        count = await _granules(call, dataset, aoi, span_time_range(dates.start, dates.end))
+        count = await count_granules(call, dataset, aoi, span_time_range(dates.start, dates.end))
         values.update({"available": count > 0, "granules": count, "situation": None if count else "gap"})
         return call.done(product=p.product, values=values, disclosures=() if count else (NO_DATA_REASONS["gap"].format(**facts),))
     with_data: list[JsonValue] = []
     without: list[JsonValue] = []
     total = 0
     for day in dates.listed:
-        count = await _granules(call, dataset, aoi, day_time_range(day))
+        count = await count_granules(call, dataset, aoi, day_time_range(day))
         total += count
         (with_data if count else without).append(day.isoformat())
     values.update({

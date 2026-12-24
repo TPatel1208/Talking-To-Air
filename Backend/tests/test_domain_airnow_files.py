@@ -806,5 +806,72 @@ class DefaultStoreTests(unittest.TestCase):
         self.assertEqual(settings.airnow_store_max_bytes, 512 * 1024 ** 2)
 
 
+HOUR = datetime(2026, 11, 27, 9, tzinfo=timezone.utc)
+HOURLY = (FIXTURES / "HourlyData_2026122312_nj.dat").read_bytes()
+
+
+class HourlyFileTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.files = FakeFiles()
+        self.clock = FakeClock()
+        self.url = airnow_files.hourly_url(HOUR)
+
+    def store(self, **kwargs):
+        return AirNowFileStore(
+            self._tmp.name, max_bytes=kwargs.pop("max_bytes", 10**9), transport=self.files.transport,
+            clock=self.clock, retry_delays=(0.0, 0.0),
+        )
+
+    def test_weather_rows_are_read_with_utc_times_and_the_file_unit(self):
+        parsed = airnow_files.parse_hourly(HOURLY.decode())
+        self.assertEqual({row.parameter for row in parsed.rows} - airnow_files.WEATHER_PARAMETERS, set())
+        row = next(r for r in parsed.rows if r.aqsid == "340170006" and r.parameter == "WS")
+        self.assertEqual(
+            (row.time, row.unit, row.value), (datetime(2026, 12, 23, 12, tzinfo=timezone.utc), "M/S", 2.2),
+        )
+        missing = airnow_files.parse_hourly("12/23/26|12:00|1|n|0|TEMP|C|-999|a\n")
+        self.assertEqual((missing.rows, missing.skipped), ([], 0))
+        unreadable = airnow_files.parse_hourly("12/23/26|12:00|1|n|0|TEMP|C|x|a\n")
+        self.assertEqual(unreadable.skipped, 1)
+
+    async def test_a_recent_hour_is_checked_again_and_an_old_one_is_final(self):
+        self.files.serve(self.url, HOURLY)
+        store = self.store()
+        await store.hourly(HOUR)
+        self.clock.advance(minutes=20)
+        await store.hourly(HOUR)
+        self.assertEqual(len(self.files.requests), 1)
+        self.clock.advance(minutes=20)
+        await store.hourly(HOUR)
+        self.assertEqual(len(self.files.requests), 2)
+        self.clock.advance(days=4)
+        await store.hourly(HOUR)
+        self.clock.advance(days=30)
+        await store.hourly(HOUR)
+        self.assertEqual(len(self.files.requests), 3)
+
+    async def test_a_missing_hour_is_remembered_briefly(self):
+        store = self.store()
+        for _ in range(2):
+            with self.assertRaises(airnow_files.AirNowHourlyNotPublished):
+                await store.hourly(HOUR)
+        self.assertEqual(len(self.files.requests), 1)
+        self.clock.advance(minutes=6)
+        self.files.serve(self.url, HOURLY)
+        self.assertTrue((await store.hourly(HOUR)).rows)
+
+    async def test_hourly_files_are_evicted_at_the_size_cap(self):
+        later = HOUR + timedelta(hours=1)
+        self.files.serve(self.url, HOURLY)
+        self.files.serve(airnow_files.hourly_url(later), HOURLY)
+        store = self.store(max_bytes=int(len(HOURLY) * 1.5))
+        await store.hourly(HOUR)
+        await store.hourly(later)
+        kept = sorted(path.name for path in (Path(self._tmp.name) / "hourly").rglob("*.dat"))
+        self.assertEqual(kept, ["2026112710.dat"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,10 @@
+ACU55-00189  18.6000  -63.4700   10.0    SOMBRERO                                     AG
+UKI0000EGLL  51.4775   -0.4614   25.3    HEATHROW                                     GB
+USC00363018  41.1184  -75.7277  459.9 PA FRANCIS E WALTER DAM                         US
+USI0000KJRB  40.7012  -74.0090    2.1 NY PORT AUTH DOWNTN MANHATTAN WAL               US
+USL000MHRN6  40.6410  -74.1620    2.6 NY MARINERS HARBOR                              US
+USL000ROBN4  40.6500  -74.0667   72.0 NJ ROBINS REEF                                  US
+USW00000178  40.6169  -74.2500    7.0 NJ LINDEN AP                                    US
+USW00014734  40.6828  -74.1692    1.8 NJ NEWARK LIBERTY INTL AP                 72502 US
+USW00094706  40.7011  -74.0153    3.0 NY NEW YORK WB CITY                             US
+USW00094741  40.8589  -74.0561    0.9 NJ TETERBORO AP                                 US

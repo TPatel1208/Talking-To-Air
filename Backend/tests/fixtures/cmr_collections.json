@@ -108,5 +108,20 @@
     "collection_id": "C3618504061-GES_DISC",
     "short_name": "AER_DBDT_D10KM_L3_MODIS_AQUA",
     "version": "001"
+  },
+  "MERRA2_SLV": {
+    "collection_id": "C1276812863-GES_DISC",
+    "short_name": "M2T1NXSLV",
+    "version": "5.12.4"
+  },
+  "MERRA2_FLX": {
+    "collection_id": "C1276812838-GES_DISC",
+    "short_name": "M2T1NXFLX",
+    "version": "5.12.4"
+  },
+  "MERRA2_RAD": {
+    "collection_id": "C1276812851-GES_DISC",
+    "short_name": "M2T1NXRAD",
+    "version": "5.12.4"
   }
 }

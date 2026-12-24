@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from pydantic import Field, JsonValue
 
 from tta_backend.domain.charts.timeseries import MAX_AXES, Line, axis_units, line_points, multi_series_payload
+from tta_backend.domain.weather.variables import CIRCULAR, weather_name
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.common import region_name, region_title
@@ -81,8 +82,12 @@ async def _render_timeseries(call: Call[TimeseriesParams]) -> CapabilityResult:
 
     variable = _variable(records)
     place = region_title(records[0])
-    title = p.title or (f"{variable} over {place}" if variable else f"Time series over {place}")
+    title = p.title or (f"{weather_name(variable)} over {place}" if variable else f"Time series over {place}")
     payload = multi_series_payload(lines, title=title, variable=variable, stat="value")
+    # Viewers summarise the first line; an angle has no ordinary mean, minimum or maximum.
+    first = next(r for r in records if r.id == lines[0].source["handle"])
+    if first.descriptor.quantity in CIRCULAR:
+        payload["angle"] = True
     handles = list(call.input_ids())
     payload["provenance"] = {
         "variable": variable,

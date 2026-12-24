@@ -148,6 +148,9 @@ class CollectionConfig(BaseModel):
     # rank: order among entries with the same quantity when no workflow list
     #   decides; 1 is preferred over 2. Unranked entries come after ranked.
     rank:         Optional[int] = Field(default=None, ge=1)
+    # weather: a weather model collection. Its own source names it explicitly;
+    #   nothing chooses it for a quantity, so it records no quantity or rank.
+    weather:      bool = False
 
     @field_validator("quantity")
     @classmethod
@@ -167,6 +170,12 @@ class CollectionConfig(BaseModel):
                 f"record_end ({self.record_end}) must be on or after "
                 f"record_start ({self.record_start})"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _weather_is_never_a_default(self) -> "CollectionConfig":
+        if self.weather and (self.quantity is not None or self.rank is not None):
+            raise ValueError("a weather entry records no quantity or rank, so no product choice can pick it")
         return self
 
     @field_validator("fill_value", "valid_min", "valid_max", mode="before")
@@ -234,6 +243,11 @@ def load_registry(path: str | None = None) -> dict[str, CollectionConfig]:
 
     logger.info("Dataset registry loaded: %d collections", len(registry))
     return registry
+
+
+def satellite_registry() -> dict[str, CollectionConfig]:
+    """The entries satellite retrieval, its instruments and its workflows choose from: all but weather."""
+    return {key: cfg for key, cfg in load_registry().items() if not cfg.weather}
 
 
 # Collections established to publish no per-pixel quality flag variable at all,
@@ -315,6 +329,9 @@ COLLECTIONS_WITHOUT_QUALITY_FLAG: dict[str, str] = {
         "(per its own abstract), so screening happens upstream and the QF3 groups are "
         "already-filtered variants rather than a per-pixel flag to apply"
     ),
+    "MERRA2_SLV": "a model reanalysis, not a retrieval: its catalogue record (CMR, 2026-12-24) lists no quality flag variable",
+    "MERRA2_FLX": "a model reanalysis, not a retrieval: its catalogue record (CMR, 2026-12-24) lists no quality flag variable",
+    "MERRA2_RAD": "a model reanalysis, not a retrieval: its catalogue record (CMR, 2026-12-24) lists no quality flag variable",
     "AERDA_AOD_NRT_3H": (
         "granule-verified 2026-08-02: the 3-hourly cut of AERDA_AOD_NRT, confirmed "
         "structurally identical (432 bands, 121 groups, same four leaf names), so the "
