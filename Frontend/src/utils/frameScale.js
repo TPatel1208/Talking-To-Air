@@ -27,6 +27,9 @@
 // switched to max to see, which is the one thing that mode exists to show.
 export function resolveScrubberScale(chart, scrubbing, statistic = 'mean') {
   if (!scrubbing) return null
+  // A range someone chose holds for every frame and statistic, so the map's
+  // own scale stays.
+  if (chart?.scale?.method === 'custom') return null
 
   const source = statisticRange(chart?.frames, statistic)
   const range = source?.value_range

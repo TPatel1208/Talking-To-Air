@@ -1,7 +1,8 @@
 import unittest
 
 
-from tta_backend.utils.colormaps import resolve
+from tta_backend.domain.charts.colormaps import DIVERGING_PALETTES, SEQUENTIAL_PALETTES
+from tta_backend.utils.colormaps import by_name, resolve
 
 
 class ColormapRegistryTests(unittest.TestCase):
@@ -27,6 +28,22 @@ class ColormapRegistryTests(unittest.TestCase):
 
         self.assertEqual(resolution.name, "viridis")
         self.assertTrue(resolution.lut)
+
+    def test_a_registry_quantity_gets_its_own_palette(self):
+        for quantity, name in {
+            "no2_tropospheric_column": "no2_omi", "hcho_total_column": "plasma", "so2_total_column": "magma",
+            "aod_550nm": "YlOrBr", "o3_total_column": "viridis", "air_temperature": "RdYlBu_r",
+        }.items():
+            with self.subTest(quantity):
+                self.assertEqual(resolve(quantity).name, name)
+
+    def test_every_offered_palette_resolves_and_no_other_name_does(self):
+        for name in (*SEQUENTIAL_PALETTES, *DIVERGING_PALETTES):
+            with self.subTest(name):
+                found = by_name(name)
+                assert found is not None
+                self.assertEqual((found.name, len(found.lut)), (name, 256))
+        self.assertIsNone(by_name("jet"))
 
     def test_missing_variable_falls_back_to_viridis_rather_than_erroring(self):
         resolution = resolve(None)

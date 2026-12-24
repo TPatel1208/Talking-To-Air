@@ -609,6 +609,18 @@ class EveryExportTypeStillRendersTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(png_bytes.startswith(PNG_MAGIC))
 
+    async def test_a_heatmap_exports_with_the_palette_and_range_on_screen(self):
+        from tta_backend.utils import plotting
+
+        with patch.object(plotting, "plot_map", wraps=plotting.plot_map) as plot_map:
+            await self._render({
+                "type": "heatmap", "title": "no2", "colormap": {"name": "cividis"}, "vmin": 0.0, "vmax": 12.0,
+                "export": {"variable": "no2", "units": "mol/m^2", "source_handles": ["obs"]},
+            })
+
+        drawn = plot_map.call_args.kwargs
+        self.assertEqual((drawn["cmap"], drawn["vmin"], drawn["vmax"]), ("cividis", 0.0, 12.0))
+
     async def test_a_comparison_renders_every_panel_under_one_colorbar(self):
         """The multi-panel path is the one that shares a colorbar across axes
         -- ``fig.colorbar(mesh, ax=axes.ravel().tolist())`` -- which is the

@@ -15,6 +15,8 @@ GROUP = Group(
         "place and dates; with by_day leave the date out, as each map's day is added. Add points "
         "(such as monitor locations) and polygons (such as smoke extent) to carry them in the chart data as "
         "overlays. Use style=diverging for a difference, so zero is the centre of the colour scale. "
+        "Give map a palette only when the user asks for colours (cividis suits colour-blind readers). "
+        "Give maps to be compared the same vmin and vmax. To recolour a map, draw its grid again. "
         "monitor_map maps monitors that carry a value, each given its pollutant's AQI category and colour: pass "
         "points with a value, or a monitor summary or exceedance table (site_id, name, lat, lon, value, unit), "
         "whose rows are reduced to one value per site with stat=max (default) or mean; give pollutant when the "
@@ -27,7 +29,8 @@ GROUP = Group(
         "table shows a table handle, cut to max_rows with a disclosure. "
         "Disclosures say what the chart data holds; repeat them to the user. "
         "A refusal names its reason (wrong_dims, no_values, missing_columns, mixed_units, unknown_pollutant, "
-        "unit_mismatch, too_many_units, too_many_lines, not_a_profile, no_days, too_many_days): do not retry it "
+        "unit_mismatch, too_many_units, too_many_lines, not_a_profile, palette_style, bad_range, off_centre_range, "
+        "no_days, too_many_days): do not retry it "
         "with the same inputs."
     ),
 )

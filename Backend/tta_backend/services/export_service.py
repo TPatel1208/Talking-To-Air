@@ -360,6 +360,8 @@ class ExportService:
                 extent=region["bounds"] if region else None,
                 mask_geometry=region["geometry"] if region else None,
                 cmap=payload.get("colormap", {}).get("name") or resolve_colormap(export.get("variable")).name,
+                vmin=payload.get("vmin"),
+                vmax=payload.get("vmax"),
             )
 
         fig.tight_layout()

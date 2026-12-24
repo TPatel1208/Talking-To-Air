@@ -268,6 +268,52 @@ class MapTests(RenderCase):
         sequential = await invoke(self.env, maps.render_map, {"grid": grid.id})
         self.assertEqual(self.artifacts.stored[sequential.charts[0]]["scale"]["method"], "percentile")
 
+    async def draw(self, params: dict[str, Any], ds: xr.Dataset | None = None, **descriptor: Any) -> tuple[Any, dict[str, Any]]:
+        grid = await self.seed_grid(ds, **descriptor)
+        result = await invoke(self.env, maps.render_map, {"grid": grid.id, **params})
+        return result, self.artifacts.stored[result.charts[0]]
+
+    async def test_the_palette_follows_the_grids_quantity_unless_one_is_given(self):
+        _, usual = await self.draw({}, quantity="no2_tropospheric_column")
+        self.assertEqual((usual["colormap"]["name"], usual["cmap"]), ("no2_omi", "no2_omi"))
+        _, chosen = await self.draw({"palette": "cividis"}, quantity="no2_tropospheric_column")
+        self.assertEqual(chosen["colormap"]["name"], "cividis")
+        self.assertEqual(chosen["export"]["chart_parameters"]["cmap"], "cividis")
+        _, difference = await self.draw(
+            {"style": "diverging", "palette": "PuOr_r"}, quantity="no2_tropospheric_column difference",
+        )
+        self.assertEqual((difference["colormap"]["name"], difference["vmin"]), ("PuOr_r", -difference["vmax"]))
+
+    async def test_a_chosen_range_is_used_and_disclosed(self):
+        result, payload = await self.draw({"vmin": 0, "vmax": 12})
+        self.assertEqual((payload["vmin"], payload["vmax"], payload["scale"]), (0.0, 12.0, {"method": "custom"}))
+        self.assertIn(
+            "The colour scale was set to 0 to 12 molecules/cm^2; values outside it take the end colours.", result.disclosures,
+        )
+
+    async def test_daily_maps_share_a_chosen_range_and_palette(self):
+        result, _ = await self.draw({"by_day": True, "vmin": 0, "vmax": 12, "palette": "magma"}, grid_dataset(times=3))
+        drawn = [self.artifacts.stored[chart] for chart in result.charts]
+        self.assertEqual([(p["vmin"], p["vmax"], p["colormap"]["name"]) for p in drawn], [(0.0, 12.0, "magma")] * 3)
+
+    async def test_a_wind_direction_is_coloured_over_the_whole_circle(self):
+        _, payload = await self.draw({}, quantity="wind_direction")
+        self.assertEqual((payload["colormap"]["name"], payload["vmin"], payload["vmax"]), ("twilight", 0.0, 360.0))
+
+    async def test_colours_that_would_mislead_are_refused(self):
+        grid = await self.seed_grid()
+        for params, reason in (
+            ({"palette": "RdBu_r"}, "palette_style"),
+            ({"palette": "viridis", "style": "diverging"}, "palette_style"),
+            ({"vmin": 1}, "bad_range"),
+            ({"vmin": 3, "vmax": 3}, "bad_range"),
+            ({"vmin": -1, "vmax": 4, "style": "diverging"}, "off_centre_range"),
+        ):
+            with self.subTest(params):
+                failure = await self.failure(maps.render_map, {"grid": grid.id, **params})
+                self.assertEqual(failure.result, {"refusal": reason})
+        self.assertEqual(self.events.charts, [])
+
     async def test_a_grid_with_a_level_dimension_is_refused(self):
         grid = await self.seed_grid(grid_dataset(extra_dim=True))
         failure = await self.failure(maps.render_map, {"grid": grid.id})

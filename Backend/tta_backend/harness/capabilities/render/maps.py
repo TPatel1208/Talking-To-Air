@@ -18,6 +18,7 @@ frame gate refuses for its span, cadence or extent carries
 from __future__ import annotations
 
 import datetime
+import math
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -28,6 +29,14 @@ from pydantic import Field, JsonValue
 from tta_backend.datasets.printing import quantity_name
 from tta_backend.domain.aggregation.aggregation_service import AggregationService
 from tta_backend.domain.charts import media
+from tta_backend.domain.charts.colormaps import (
+    DIVERGING_PALETTES,
+    SEQUENTIAL_PALETTES,
+    ColormapResolution,
+    Palette,
+    by_name,
+    resolve,
+)
 from tta_backend.domain.charts.heatmap import (
     DIVERGING_SCALE_DISCLOSURE,
     diverging_bounds,
@@ -59,8 +68,11 @@ from tta_backend.harness.run_context import Artifacts
 
 __all__ = ["CAPABILITIES", "GROUP", "render_map"]
 
-# The colormap hint the current map payload carries.
-CMAP = "Spectral_r"
+# How a range the caller chose is recorded, for the legend's note.
+CUSTOM_SCALE: dict[str, Any] = {"method": "custom"}
+
+# An angle's whole circle, so a cyclic palette meets itself at north.
+FULL_CIRCLE = (0.0, 360.0)
 
 NO_VALID = "The grid has no valid values after masking, so there is no map to draw."
 
@@ -76,6 +88,13 @@ class MapParams(Params):
     style: Literal["sequential", "diverging"] = Field(
         default="sequential", description="diverging centres the colour scale on zero, for a difference.",
     )
+    palette: Palette | None = Field(
+        default=None, description="Defaults to the quantity's usual palette.",
+    )
+    vmin: float | None = Field(
+        default=None, description="Colour scale minimum, in the grid's unit, given with vmax; by default the scale fits the data.",
+    )
+    vmax: float | None = Field(default=None, description="Colour scale maximum.")
     title: str | None = Field(
         default=None, max_length=200,
         description=(
@@ -90,8 +109,37 @@ class MapParams(Params):
     )
 
 
+def _check_colours(call: Call[MapParams]) -> None:
+    """Refuse a palette of the other style, and a range that is incomplete, reversed or off centre."""
+    p = call.params
+    choices = DIVERGING_PALETTES if p.style == "diverging" else SEQUENTIAL_PALETTES
+    if p.palette is not None and p.palette not in choices:
+        raise refuse(call, "palette_style", palette=p.palette, style=p.style, choices=", ".join(choices))
+    if p.vmin is None and p.vmax is None:
+        return
+    if p.vmin is None or p.vmax is None or not (math.isfinite(p.vmin) and math.isfinite(p.vmax)) or p.vmin >= p.vmax:
+        raise refuse(call, "bad_range")
+    if p.style == "diverging" and not math.isclose(p.vmin, -p.vmax):
+        raise refuse(call, "off_centre_range")
+
+
+def _colours(p: MapParams, quantity: str | None) -> dict[str, Any]:
+    """The palette and range ``_build`` draws with: the caller's where given, else the quantity's own."""
+    chosen = by_name(p.palette) if p.palette is not None else None
+    value_range, scale = None, None
+    if p.vmin is not None and p.vmax is not None:
+        value_range, scale = (p.vmin, p.vmax), CUSTOM_SCALE
+    elif quantity in CIRCULAR:
+        value_range = FULL_CIRCLE
+    return {
+        "colormap": chosen or resolve(quantity, diverging=p.style == "diverging"),
+        "value_range": value_range, "scale": scale,
+    }
+
+
 def _build(
-    data: xr.DataArray, *, style: str, title: str | None, place: str, title_place: str, col_info: dict[str, Any] | None,
+    data: xr.DataArray, *, style: str, colormap: ColormapResolution, value_range: tuple[float, float] | None,
+    scale: dict[str, Any] | None, title: str | None, place: str, title_place: str, col_info: dict[str, Any] | None,
     masking: dict[str, Any], handles: list[str], region: dict[str, Any] | None,
     artifacts: Artifacts, region_area: float | None,
 ) -> dict[str, Any] | None:
@@ -123,15 +171,16 @@ def _build(
     else:
         resolved_title = f"{named} over {title_place}"
 
-    diverging = style == "diverging"
+    if value_range is None and style == "diverging":
+        value_range, scale = diverging_bounds(np.asarray(field.values)), DIVERGING_SCALE_DISCLOSURE
     payload = heatmap_payload(
         field, resolved_title, variable, units,
-        diverging=diverging,
-        value_range=diverging_bounds(np.asarray(field.values)) if diverging else None,
-        scale_disclosure=DIVERGING_SCALE_DISCLOSURE if diverging else None,
+        value_range=value_range,
+        scale_disclosure=scale,
+        colormap=colormap,
         overlay_renderer=artifacts.store_overlay,
     )
-    payload["cmap"] = CMAP
+    payload["cmap"] = colormap.name
     if region is not None:
         payload["bounds"] = list(region["bounds"])
     payload["aggregation_meta"] = agg_meta
@@ -139,7 +188,7 @@ def _build(
     attach_reproducibility(
         payload, handles, field, place,
         agg_meta["aggregation_label"] if is_aggregated else "single snapshot",
-        {"chart_type": "heatmap", "style": style, "cmap": CMAP},
+        {"chart_type": "heatmap", "style": style, "cmap": colormap.name, "vmin": payload["vmin"], "vmax": payload["vmax"]},
         agg_meta, region, col_info,
     )
     # After the reproducibility block: the frame recipe lands beside it in ``export``.
@@ -174,6 +223,7 @@ def _without_angle_statistics(payload: dict[str, Any]) -> None:
 
 async def _render_map(call: Call[MapParams]) -> CapabilityResult:
     p = call.params
+    _check_colours(call)
     record = call.handle("grid")
     grid = await open_grid_param(call, "grid")
     extra = [str(d) for d in grid.data.dims if d not in ("time", "lat", "lon")]
@@ -188,6 +238,7 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
         _build, grid.data, style=p.style, title=p.title, place=region_name(record), title_place=region_title(record),
         col_info=col_info_for(record), masking=dict(grid.masking), handles=list(call.input_ids()),
         region=region_of(record), artifacts=call.env.context.artifacts, region_area=grid.region_area,
+        **_colours(p, record.descriptor.quantity),
     )
     if payload is None:
         return CapabilityResult(status="insufficient_evidence", reason=NO_VALID, values={"situation": "too_little_valid"})
@@ -198,6 +249,7 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
     meta = payload["aggregation_meta"]
     if payload["is_aggregated"]:
         disclosures.append(f"The map shows the time mean of the grid ({meta['aggregation_label']}).")
+    disclosures.extend(_range_disclosures(p, grid.data))
     overlays, overlay_disclosures = await _overlays(call)
     disclosures.extend(overlay_disclosures)
     if overlays:
@@ -223,6 +275,7 @@ async def _render_days(call: Call[MapParams], record: Any, grid: Any) -> Capabil
     base = p.title or f"{weather_name(str(grid.data.name or ''))} over {region_title(record)}".strip()
     overlays, disclosures = await _overlays(call)
     found = sources((record, *call.handles("points"), *call.handles("polygons")))
+    colours = _colours(p, record.descriptor.quantity)
     charts: list[str] = []
     drawn: list[str] = []
     empty: list[str] = []
@@ -233,6 +286,7 @@ async def _render_days(call: Call[MapParams], record: Any, grid: Any) -> Capabil
             place=region_name(record), title_place=region_title(record), col_info=col_info_for(record),
             masking=dict(grid.masking), handles=list(call.input_ids()), region=region_of(record),
             artifacts=call.env.context.artifacts, region_area=grid.region_area,
+            **colours,
         )
         if payload is None:
             empty.append(day_label(day))
@@ -246,11 +300,20 @@ async def _render_days(call: Call[MapParams], record: Any, grid: Any) -> Capabil
     if first is None:
         return CapabilityResult(status="insufficient_evidence", reason=NO_VALID, values={"situation": "too_little_valid"})
     disclosures.insert(0, f"One map was drawn per day, each the mean of that day's time steps, for {len(drawn)} days.")
+    disclosures.extend(_range_disclosures(p, grid.data))
     if empty:
         disclosures.append(f"No map was drawn for {', '.join(empty)}: no valid values that day.")
     summary = {**chart_summary(first), "title": f"{base}, one map per day", "maps": len(charts), "days": drawn}
     values = {**_values(p.style, overlays, False), "by_day": True}
     return call.done(charts=tuple(charts), summary=summary, values=values, disclosures=tuple(disclosures))
+
+
+def _range_disclosures(p: MapParams, data: xr.DataArray) -> list[str]:
+    """What a chosen colour range does to the values outside it."""
+    if p.vmin is None or p.vmax is None:
+        return []
+    unit = str(data.attrs.get("units", "") or "")
+    return [f"The colour scale was set to {p.vmin:g} to {p.vmax:g}{f' {unit}' if unit else ''}; values outside it take the end colours."]
 
 
 def _values(style: str, overlays: dict[str, Any], time_mean: bool) -> dict[str, JsonValue]:
