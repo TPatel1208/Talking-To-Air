@@ -40,6 +40,7 @@ class FakeSupervisor:
     def __init__(self) -> None:
         self.chat: Any = None
         self.to_start: list[tuple[str, dict[str, Any] | None]] = []
+        self.to_read: list[str] = []
         self.states: dict[str, str] = {}
         self.messages: list[tuple[str, str | None, bool]] = []
         self.charges: list[tuple[str, str]] = []
@@ -73,7 +74,8 @@ class FakeSupervisor:
         if self.gate is not None:
             await self.gate.wait()
         results = [await self.put(new_run_id(), status, question) for status, question in self.to_start]
-        return make_turn("Started.", results=tuple(results), status=self.turn_status)
+        recalled = tuple([await self.put(new_run_id(), status) for status in self.to_read])
+        return make_turn("Started.", results=tuple(results), recalled=recalled, status=self.turn_status)
 
     async def job_states(self, context, earthdata):
         return dict(self.states)
@@ -143,6 +145,15 @@ class RewriteJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((context.identity.user_id, context.identity.conversation_id), (USER, CONVERSATION))
         self.assertEqual((ask.run_ids, ask.unavailable, ask.comment_id), (done.run_ids, (), self.comment.id))
         self.assertEqual(len(done.run_ids), 1)
+
+    async def test_a_finished_run_the_agent_only_read_back_is_drawn_on_too(self):
+        self.supervisor.to_read = ["done", "failed"]
+        job = await self.jobs.start(USER, self.document.id, self.comment.id)
+        done = await self.settled(job.id)
+        ask = self.rewrite.await_args.args[2]
+        self.assertEqual((len(ask.run_ids), ask.unavailable), (1, ()))
+        read = await self.chat.stores.results.get(USER, ask.run_ids[0])
+        self.assertEqual((read.status, done.status), ("done", "done"))
 
     async def test_waiting_runs_are_continued_once_their_jobs_are_ready(self):
         self.supervisor.to_start = [("waiting", None)]

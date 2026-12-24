@@ -29,6 +29,7 @@ def make_turn(
     text: str,
     *,
     results: tuple[Result, ...] = (),
+    recalled: tuple[Result, ...] = (),
     status: Any = "answered",
     followups: tuple[str, ...] = (),
     question: dict[str, Any] | None = None,
@@ -36,7 +37,7 @@ def make_turn(
     unavailable: tuple[str, ...] = (),
 ) -> Turn:
     return Turn(
-        text=text, results=results, run_ids=tuple(r.trace_id for r in results), followups=followups,
+        text=text, results=results, recalled=recalled, run_ids=tuple(r.trace_id for r in results), followups=followups,
         question=question, variable_choice=variable_choice, unavailable=unavailable, status=status, model_calls=1, tool_calls=0,
         input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_creation_tokens=0,
     )

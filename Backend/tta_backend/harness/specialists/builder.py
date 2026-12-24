@@ -2,7 +2,7 @@
 
 Middleware order, outermost first::
 
-    [*resilience_middleware(choice), meter, guard, model-call limit, tool-call budget]
+    [*resilience_middleware(choice), meter, source selection, guard, model-call limit, tool-call budget]
 
 Retry and fallback wrap each model call, and the meter sits inside them so it
 sees every attempt. The guard's ``wrap_model_call`` is innermost, so it sees
@@ -38,6 +38,7 @@ from tta_backend.harness.models import (
     system_message,
 )
 from tta_backend.harness.specialists.answer import ANSWER_TOOL, AnswerGuard, SpecialistAnswer
+from tta_backend.harness.specialists.selection import ADD_SOURCES, SourceSelection
 from tta_backend.harness.specialists.task import ExploreLimits
 
 
@@ -47,7 +48,8 @@ class ToolCallBudget(AgentMiddleware[Any, Any, Any]):
     After each model turn it counts the turn's tool calls and raises
     ``ToolCallLimitExceededError`` before any of them runs when they would go
     over the limit. A turn that answers is not counted: the answer is not a
-    tool call, and the guard runs none of the turn's other calls.
+    tool call, and the guard runs none of the turn's other calls. Nor is adding
+    sources, which runs no capability.
     """
 
     def __init__(self, limit: int) -> None:
@@ -62,7 +64,7 @@ class ToolCallBudget(AgentMiddleware[Any, Any, Any]):
         last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         if last is None or any(call["name"] == ANSWER_TOOL for call in last.tool_calls):
             return None
-        wanted = self._count + len(last.tool_calls)
+        wanted = self._count + sum(call["name"] != ADD_SOURCES for call in last.tool_calls)
         if wanted > self._limit:
             raise ToolCallLimitExceededError(
                 thread_count=wanted, run_count=wanted, thread_limit=None, run_limit=self._limit,
@@ -87,6 +89,7 @@ def build_specialist(
     guard: AnswerGuard,
     limits: ExploreLimits,
     *,
+    selection: SourceSelection | None = None,
     max_retries: int = 2,
     backoff: Backoff = DEFAULT_BACKOFF,
 ) -> Specialist:
@@ -94,6 +97,7 @@ def build_specialist(
     middleware = [
         *resilience_middleware(choice, max_retries=max_retries, backoff=backoff),
         meter,
+        *([selection] if selection is not None else []),
         guard,
         ModelCallLimitMiddleware(run_limit=limits.model_calls, exit_behavior="error"),
         ToolCallBudget(limits.tool_calls),

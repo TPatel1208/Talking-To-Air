@@ -8,7 +8,9 @@ into play later is attached to the tool result that brought it.
 from __future__ import annotations
 
 import datetime
+import json
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.handles.model import HandleRecord
@@ -42,9 +44,9 @@ def note_text(note: Note) -> str:
     return f"{note.title}: {note.body}"
 
 
-def system_prompt(groups: Sequence[Group], notes: Sequence[Note]) -> str:
-    """The role, then each group's usage notes, then the knowledge notes in play."""
-    parts = [ROLE]
+def system_prompt(groups: Sequence[Group], notes: Sequence[Note], *, about_tools: str | None = None) -> str:
+    """The role, then what to know of the tools offered, each group's usage notes and the knowledge notes in play."""
+    parts = [ROLE] if about_tools is None else [ROLE, about_tools]
     usage = [f"{group.name}: {group.notes}" for group in groups if group.notes.strip()]
     if usage:
         parts.append("Capability notes:\n" + "\n\n".join(usage))
@@ -87,6 +89,18 @@ def task_message(
         lines.extend(f"- {place}" for place in unresolved)
         lines.append(UNRESOLVED_NOTE)
     return "\n".join(lines)
+
+
+def answered_message(question: str, answer: Any, tool: str, shown: str) -> str:
+    """What the user answered to the question the task paused on, and what the paused call then returned."""
+    said = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+    return (
+        f"This task paused to ask the user: {question}\n"
+        f"The user answered: {said}\n"
+        f"{tool} has now run with that answer; do not call it again for the same data. Its result: {shown}\n"
+        "The answer covers that call only; another large retrieval asks the user again.\n"
+        "Carry on with the objective from there, using the handles above."
+    )
 
 
 def keys_in_play(record: HandleRecord) -> tuple[set[str], set[str], set[str]]:

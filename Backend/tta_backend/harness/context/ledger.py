@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +50,10 @@ HEADING = "Session ledger (oldest first):"
 NO_RESULT = "No result was saved for this run."
 
 _WORDING_CHARS = 120
+# A label on an item shown in short.
+_LABEL_CHARS = 60
+# Kinds of handle an older run's line only counts.
+_COUNTED_KINDS = frozenset({"scalar", "table"})
 _OPTION_CHARS = 80
 
 # What resume_run's answer is for each kind of question.
@@ -155,7 +160,8 @@ class LedgerOpenRun:
     """A run that is not done, with what its result says it is waiting for.
 
     ``job_state`` is set for a waiting run only. ``workflow`` says whether it
-    is a workflow run, which can be resumed, or an exploration, which cannot.
+    is a workflow run, which can be resumed once its jobs are ready, or an
+    exploration, which can be resumed only with the answer to its question.
     ``document`` marks a document run, which is resumed with the reply to its outline.
     """
 
@@ -485,13 +491,46 @@ def _chart_line(chart: LedgerChart) -> str:
     return f"{' '.join(said)} (run {chart.run_id})"
 
 
-def _handle_line(handle: LedgerHandle, *, short: bool) -> str:
+def _newest_areas(areas: Sequence[LedgerArea]) -> list[LedgerArea]:
+    """One area for each place and wording, the newest: resolving a place again gives an equal area a new handle."""
+    newest = {(area.name or area.handle, area.wording): area for area in areas}
+    kept = {area.handle for area in newest.values()}
+    return [area for area in areas if area.handle in kept]
+
+
+def _short_chart_line(chart: LedgerChart) -> str:
+    title = f' "{_line(chart.title, _LABEL_CHARS)}"' if chart.title else ""
+    return f"- {chart.ref}: {chart.kind or 'chart'}{title} (run {chart.run_id})"
+
+
+def _short_handle(handle: LedgerHandle) -> str:
+    if not handle.known:
+        return f"{handle.id}: no record"
+    evicted = ", evicted" if handle.evicted else ""
+    label = f' "{_line(handle.summary, _LABEL_CHARS)}"' if handle.summary else ""
+    return f"{handle.id} {handle.kind}{evicted}{label}"
+
+
+def _short_handle_lines(handles: Sequence[LedgerHandle]) -> list[str]:
+    """One line for each run, naming its handles; scalars and tables, which ``read_run`` lists, are counted."""
+    by_run: dict[str, list[str]] = {}
+    counted: dict[str, Counter[str]] = {}
+    for handle in handles:
+        said = by_run.setdefault(handle.run_id, [])
+        if handle.known and handle.kind in _COUNTED_KINDS:
+            counted.setdefault(handle.run_id, Counter())[handle.kind] += 1
+        else:
+            said.append(_short_handle(handle))
+    for run_id, kinds in counted.items():
+        by_run[run_id].extend(f"{n} {kind}{'' if n == 1 else 's'}" for kind, n in sorted(kinds.items()))
+    return [f"- run {run_id}: {'; '.join(said)}" for run_id, said in by_run.items()]
+
+
+def _handle_line(handle: LedgerHandle) -> str:
     if not handle.known:
         return f"- {handle.id}: no record"
     evicted = ", evicted" if handle.evicted else ""
     head = f"- {handle.id} {handle.kind}{evicted}"
-    if short:
-        return head
     summary = _line(handle.summary or "")
     parts = [summary] if summary else []
     for label, value in (
@@ -578,10 +617,9 @@ def _outline_text(question: dict[str, Any]) -> list[str]:
 
 
 def _answer_advice(run: LedgerOpenRun) -> str | None:
-    """How to answer a workflow or document run paused on a question; None for any other run."""
+    """How to answer a run paused on a question that takes an answer; None for any other run."""
     question = run.question
-    resumable = run.workflow or run.document
-    if run.status != "needs_input" or not resumable or question is None or not answerable(question, run.run_id):
+    if run.status != "needs_input" or question is None or not answerable(question, run.run_id):
         return None
     if run.document:
         return DOCUMENT_ADVICE.format(run_id=run.run_id, write=_write_option(question))
@@ -626,25 +664,31 @@ def _findings_count_line(group: LedgerFindings) -> str:
     return f"- {group.run_id}, {_line(group.mode_label)}: {len(group.findings)} {noun}"
 
 
-def render_ledger(ledger: Ledger, *, max_handles: int = 30, max_finding_runs: int = 10) -> str:
+def render_ledger(
+    ledger: Ledger, *, max_handles: int = 12, max_finding_runs: int = 4, max_charts: int = 8
+) -> str:
     """The ledger as plain text lines under short headings, for a model.
 
     The newest ``max_handles`` handles are described in full; any older are
-    shown one short line each, id and kind, so none is dropped. Likewise the
-    newest ``max_finding_runs`` runs' findings are listed in full and older
-    runs' as one line each with the run id and the number of findings. Areas,
-    monitors and charts are always listed in full.
+    shown as id, kind and a short label, one line for each run, with its
+    scalars and tables counted. Likewise the newest ``max_finding_runs`` runs' findings are
+    listed in full and older runs' as one line each with the run id and the
+    number of findings, and charts past ``max_charts`` keep their ref and a
+    short title. A place resolved several times is listed once, by its newest
+    handle. Monitors, documents and runs not done are always listed in full.
     """
     if max_handles < 0:
         raise ValueError("max_handles is at least 0")
     if max_finding_runs < 0:
         raise ValueError("max_finding_runs is at least 0")
+    if max_charts < 0:
+        raise ValueError("max_charts is at least 0")
     if ledger.is_empty():
         return EMPTY
     lines = [HEADING]
     if ledger.areas:
         lines.append("Areas:")
-        lines.extend(_area_line(area) for area in ledger.areas)
+        lines.extend(_area_line(area) for area in _newest_areas(ledger.areas))
     if ledger.products:
         lines.append("Products:")
         lines.extend(_product_line(product) for product in ledger.products)
@@ -654,14 +698,17 @@ def render_ledger(ledger: Ledger, *, max_handles: int = 30, max_finding_runs: in
         lines.extend(_monitors_line(found, areas) for found in ledger.monitors)
     if ledger.handles:
         older = max(0, len(ledger.handles) - max_handles)
-        lines.append("Handles:" if not older else f"Handles ({older} oldest shown as id and kind only):")
-        lines.extend(_handle_line(h, short=i < older) for i, h in enumerate(ledger.handles))
+        lines.append("Handles:" if not older else f"Handles ({older} oldest shown in short; read_run lists a run's):")
+        lines.extend(_short_handle_lines(ledger.handles[:older]))
+        lines.extend(_handle_line(handle) for handle in ledger.handles[older:])
     if ledger.charts:
-        lines.append("Charts:")
-        lines.extend(_chart_line(chart) for chart in ledger.charts)
+        older = max(0, len(ledger.charts) - max_charts)
+        lines.append("Charts:" if not older else f"Charts ({older} oldest shown in short):")
+        lines.extend(_short_chart_line(chart) for chart in ledger.charts[:older])
+        lines.extend(_chart_line(chart) for chart in ledger.charts[older:])
     if ledger.findings:
         older = max(0, len(ledger.findings) - max_finding_runs)
-        lines.append("Findings:" if not older else f"Findings ({older} oldest runs shown as a count only):")
+        lines.append("Findings:" if not older else f"Findings ({older} oldest runs shown as a count; read_run gives them in full):")
         for i, group in enumerate(ledger.findings):
             if i < older:
                 lines.append(_findings_count_line(group))

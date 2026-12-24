@@ -111,6 +111,21 @@ class GrafanaReaderTests(PostgresTestCase):
                 rows = await self._as_reader(_expand_macros(query))
                 self.assertTrue(rows, "the panel's query found none of the sample rows")
 
+    async def test_the_estimated_cost_is_the_benchmarks_for_the_same_calls(self) -> None:
+        async with self.connect() as conn:
+            for model, *tokens in (("@gw/anthropic.claude-sonnet-5", 1_000_000, 10_000, 600_000, None),
+                                   ("@gw/anthropic.claude-sonnet-5-5", 1_000_000, 0, 1_000_000, None),
+                                   ("@gw/anthropic.claude-haiku-4-5@20251001", 100_000, 1_000, 0, 50_000)):
+                await conn.execute(
+                    "INSERT INTO llm_usage (at, feature, step, model, outcome, input_tokens, output_tokens,"
+                    " cache_read_tokens, cache_creation_tokens)"
+                    " VALUES (now(), 'chat', 'supervisor', %s, 'success', %s, %s, %s, %s)", (model, *tokens),
+                )
+            await conn.commit()
+        [query] = [query for title, query in _panel_queries() if title.endswith(": Estimated cost")]
+        [(cost,)] = await self._as_reader(_expand_macros(query))
+        self.assertAlmostEqual(float(cost), (0.8 + 0.12 + 0.1) + 0.1 + (0.05 + 0.0625 + 0.005))
+
     async def test_who_and_what_are_refused(self) -> None:
         for query in (
             "SELECT user_id FROM harness_runs",

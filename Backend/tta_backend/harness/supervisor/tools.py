@@ -1,17 +1,19 @@
-"""The supervisor's nine tools, built for one turn.
+"""The supervisor's ten tools, built for one turn.
 
 - ``run_workflow(name, inputs)``: a runnable workflow at its latest runnable
   version. Inputs that fail the spec's checks come back with the reason; a
   second such failure for the same workflow in a turn is answered with a
   fixed message saying not to retry it.
 - ``resume_run(run_id, answer)``: a waiting workflow run whose jobs the
-  turn's ledger shows as ready, failed or unchecked, with no answer; or a
-  workflow or document run the ledger shows waiting on a question, with the
+  turn's ledger shows as ready, failed or unchecked, with no answer; or any
+  run the ledger shows waiting on a question it takes an answer to, with the
   answer. Each run is resumed at most once per turn. An answer that does not
   fit comes back with the fixed reason once per run in a turn; after that the
   model is told to ask the user again.
 - ``cancel_run(run_id)``: a run the ledger shows paused or waiting, finished
   as cancelled. Its provider jobs are not cancelled.
+- ``read_run(run_ids)``: the saved results of up to ``MAX_READ`` of the
+  conversation's runs, for what the ledger shows only in short. It runs nothing.
 - ``explore(tasks)``: at most ``MAX_TASKS`` exploration tasks, run together.
 - ``write_document(request)``: a document run written from the
   conversation's results. Refused when the context has no document desk or
@@ -57,12 +59,14 @@ from tta_backend.harness.capabilities.definition import Capability
 from tta_backend.harness.capabilities.instruments import instrument_refusal, mentioned
 from tta_backend.harness.capabilities.invoke import invoke
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
-from tta_backend.harness.context.ledger import Ledger
+from tta_backend.harness.context.ledger import Ledger, LedgerOpenRun
 from tta_backend.harness.knowledge import NoteCatalogue
 from tta_backend.harness.models import Backoff
 from tta_backend.harness.results import Mode, Result
+from tta_backend.harness.results_store import ResultNotFound
 from tta_backend.harness.run_context import RunContext, RunEnv, report_finished
-from tta_backend.harness.specialists.explore import explore
+from tta_backend.harness.specialists.explore import explore, resume_exploration
+from tta_backend.harness.specialists.selection import selectable
 from tta_backend.harness.specialists.task import ExploreLimits, ExploreTask
 from tta_backend.harness.specialists.tools import failure_view, retry_helps, tool_schema
 from tta_backend.harness.specialists.tools import result_view as capability_view
@@ -87,7 +91,7 @@ from tta_backend.harness.writing.run import DocumentRefused, resume_document, st
 logger = logging.getLogger(__name__)
 
 TOOL_NAMES = (
-    "run_workflow", "resume_run", "cancel_run", "explore", "write_document", "revise_document", "resolve_area",
+    "run_workflow", "resume_run", "cancel_run", "read_run", "explore", "write_document", "revise_document", "resolve_area",
     "search_datasets", "check_availability",
 )
 LOOKUPS = {
@@ -110,12 +114,17 @@ NOT_READY = (
     "Only a workflow run the session ledger shows as waiting, with its retrieval jobs not still running, "
     "can be resumed; this one cannot be resumed now."
 )
+ASKED_THIS_TURN = (
+    "This run asked its question just now, and only the user can answer it, in their next message. "
+    "Do not answer for them or call resume_run for it again this turn. Finish any other work the user asked for, "
+    "then end with a short lead-in to the question."
+)
 ANSWER_NEEDED = (
     "This run is waiting for the user's answer to its question: call resume_run with their answer, "
     "or ask the user if they have not answered."
 )
 NOT_ASKING = (
-    "resume_run takes an answer only for a workflow run the session ledger shows waiting on a question; "
+    "resume_run takes an answer only for a run the session ledger shows waiting on a question; "
     "this one is not."
 )
 BAD_ANSWER = "{reason} Give the user's answer in that form, or ask the user."
@@ -127,6 +136,9 @@ NOT_CANCELLABLE = (
     "Only a run the session ledger shows as waiting, on the user or on its data, can be cancelled; "
     "this one cannot be cancelled now."
 )
+MAX_READ = 12
+NO_SUCH_RUN = "This conversation has no saved result for that run id; use one from the session ledger."
+READ_RUNS = f"read_run takes run_ids, a list of 1 to {MAX_READ} run ids from the session ledger."
 DOCUMENT_REQUEST = "write_document takes the user's request for the document, in their words."
 REVISE_REQUEST = "revise_document takes the user's request for the change, in their words."
 DOCUMENT_ID = (
@@ -164,11 +176,16 @@ RUN_WORKFLOW_DESCRIPTION = (
     "or normalise a place. An area input takes a handle from the session ledger or the place in the user's words."
 )
 RESUME_DESCRIPTION = (
-    "Continue a workflow or document run the session ledger shows as waiting, as its advice for that run says; "
-    "not one whose jobs are still running. For a run waiting on a question, give the user's answer as answer."
+    "Continue a run the session ledger shows as waiting, as its advice for that run says; "
+    "not one whose jobs are still running. For a run waiting on a question, give the user's answer as answer; "
+    "a run that asked in this turn waits for the user's next message."
 )
 CANCEL_DESCRIPTION = (
     "Cancel a run the session ledger shows waiting on the user or on its data, when the user says to drop it."
+)
+READ_RUN_DESCRIPTION = (
+    "Read the saved findings, handles and interpretation of earlier runs, when the session ledger shows them only "
+    "in short and the answer needs their values. Pass every run needed in one call. Runs nothing."
 )
 ANSWER_FIELD = (
     "Only for a run waiting on a question: the user's answer. One of the options for pick_one; a list of "
@@ -203,6 +220,10 @@ TASK_FIELDS = {
     "places": "Places exactly as the user wrote them, never expanded or corrected.",
     "variable": "The variable or pollutant as the user wrote it.",
     "dates": "The dates or period as the user wrote them.",
+    "sources": (
+        "For analyse: name every source the objective needs, so the task starts with their tools alone. "
+        "It can add others itself; leave this out only when you cannot tell."
+    ),
 }
 LOOKUP_NOTES = {
     "resolve_area": " Pass the place exactly as the user wrote it; the area handle it returns can be passed on.",
@@ -275,10 +296,11 @@ def provider_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
     return flat
 
 
-def _task_schema() -> dict[str, Any]:
+def _task_schema(capabilities: CapabilityRegistry) -> dict[str, Any]:
     schema = provider_schema(ExploreTask.model_json_schema())
     for name, said in TASK_FIELDS.items():
         schema["properties"][name]["description"] = said
+    schema["properties"]["sources"]["items"] = {"type": "string", "enum": list(selectable(capabilities))}
     return schema
 
 
@@ -309,9 +331,17 @@ def tool_schemas(workflow_names: Sequence[str], capabilities: CapabilityRegistry
             "properties": {"run_id": {"type": "string", "description": "A run id from the session ledger."}},
             "required": ["run_id"],
         },
+        "read_run": {
+            "type": "object",
+            "properties": {"run_ids": {
+                "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_READ,
+                "description": "Run ids from the session ledger.",
+            }},
+            "required": ["run_ids"],
+        },
         "explore": {
             "type": "object",
-            "properties": {"tasks": {"type": "array", "items": _task_schema(), "minItems": 1, "maxItems": MAX_TASKS}},
+            "properties": {"tasks": {"type": "array", "items": _task_schema(capabilities), "minItems": 1, "maxItems": MAX_TASKS}},
             "required": ["tasks"],
         },
         "write_document": {
@@ -396,6 +426,10 @@ class TurnTools:
         self._explore_limits = explore_limits
         self._backoff = backoff
         self.results: list[Result] = []
+        # Results of earlier runs read back this turn; not results of the turn.
+        self.recalled: list[Result] = []
+        # How often the model tried to answer a question asked this turn, which only the user can.
+        self.self_answers = 0
         # Every run the turn's tools made, a refused input failure's included, in order.
         self.run_ids: list[str] = []
         # Connectors whose service was down when work needing them was refused, in order.
@@ -419,6 +453,7 @@ class TurnTools:
             "run_workflow": self.run_workflow,
             "resume_run": self.resume_run,
             "cancel_run": self.cancel_run,
+            "read_run": self.read_run,
             "explore": self.explore,
             "write_document": self.write_document,
             "revise_document": self.revise_document,
@@ -427,6 +462,7 @@ class TurnTools:
             "run_workflow": RUN_WORKFLOW_DESCRIPTION,
             "resume_run": RESUME_DESCRIPTION,
             "cancel_run": CANCEL_DESCRIPTION,
+            "read_run": READ_RUN_DESCRIPTION,
             "explore": EXPLORE_DESCRIPTION,
             "write_document": WRITE_DOCUMENT_DESCRIPTION,
             "revise_document": REVISE_DOCUMENT_DESCRIPTION,
@@ -532,10 +568,15 @@ class TurnTools:
 
     async def resume_run(self, run_id: Any = None, answer: Any = None, **extra: Any) -> str:
         open_run = next((run for run in self._ledger.open_runs if run.run_id == run_id), None)
-        if extra or open_run is None or not (open_run.workflow or open_run.document) or open_run.run_id in self._resumed:
+        if any(r.trace_id == run_id and r.status == "needs_input" for r in self.results):
+            self.self_answers += 1
+            return _refused(ASKED_THIS_TURN)
+        if extra or open_run is None or open_run.run_id in self._resumed:
             return _refused(NOT_READY)
         if open_run.status == "needs_input" and answerable(open_run.question, open_run.run_id):
-            return await self._answer(open_run.run_id, answer, document=open_run.document)
+            return await self._answer(open_run, answer)
+        if not (open_run.workflow or open_run.document):
+            return _refused(NOT_READY)
         if answer is not None:
             return _refused(NOT_ASKING)
         if open_run.status != "waiting" or open_run.job_state not in RESUMABLE:
@@ -549,15 +590,21 @@ class TurnTools:
         self._produced(result)
         return result_view(result)
 
-    async def _answer(self, run_id: str, answer: Any, *, document: bool = False) -> str:
+    async def _answer(self, open_run: LedgerOpenRun, answer: Any) -> str:
         """Resume a run waiting on a question with the model's reading of the user's answer, checked in code."""
+        run_id = open_run.run_id
         if answer is None:
             return _refused(ANSWER_NEEDED)
         if self._bad_answers[run_id] >= 2:
             return _refused(ASK_AGAIN)
         try:
-            if document:
+            if open_run.document:
                 result = await resume_document(self.context, self._build_env, run_id, answer, backoff=self._backoff)
+            elif not open_run.workflow:
+                result = await resume_exploration(
+                    self.context, self._build_env, run_id, answer, registry=self._capabilities, notes=self._notes,
+                    limits=self._explore_limits, backoff=self._backoff,
+                )
             else:
                 result = await self._runner.resume(await self._build_env(self.context, run_id), answer)
         except BadAnswer as bad:
@@ -589,6 +636,49 @@ class TurnTools:
         self._resumed.add(open_run.run_id)
         self._produced(result)
         return result_view(result)
+
+    async def read_run(self, run_ids: Any = None, **extra: Any) -> str:
+        if (
+            extra or not isinstance(run_ids, list) or not 1 <= len(run_ids) <= MAX_READ
+            or not all(isinstance(run_id, str) for run_id in run_ids)
+        ):
+            return _refused(READ_RUNS)
+        views = []
+        for run_id in dict.fromkeys(run_ids):
+            result = await self._saved(run_id)
+            if result is None:
+                views.append({"run_id": run_id, "status": "refused", "reason": NO_SUCH_RUN})
+                continue
+            if all(known.trace_id != run_id for known in (*self.results, *self.recalled)):
+                self.recalled.append(result)
+            views.append(self._recalled_view(result))
+        return dumps({"results": views})
+
+    async def _saved(self, run_id: str) -> Result | None:
+        """The saved result of a run of this conversation, or None."""
+        identity, storage = self.context.identity, self.context.storage
+        try:
+            run = await storage.traces.get_run(identity.user_id, run_id)
+            if run.conversation_id != identity.conversation_id:
+                return None
+            return await storage.results.get(identity.user_id, run_id)
+        except (RunNotFound, ResultNotFound):
+            return None
+
+    def _recalled_view(self, result: Result) -> dict[str, Any]:
+        """A result as the model sees it, with what the ledger knows of each handle beside its id."""
+        known: dict[str, dict[str, Any]] = {
+            handle.id: {
+                "id": handle.id, "kind": handle.kind, "summary": handle.summary,
+                **({"evicted": True} if handle.evicted else {}),
+            }
+            for handle in self._ledger.handles if handle.known
+        }
+        known.update({area.handle: {"id": area.handle, "kind": "area", "summary": area.name} for area in self._ledger.areas})
+        view = view_of(result)
+        if "handles" in view:
+            view["handles"] = [known.get(handle, {"id": handle}) for handle in view["handles"]]
+        return view
 
     # write_document and revise_document
 

@@ -15,6 +15,7 @@ from tests.test_harness_ledger import SHORT_WAIT, STILL_RUNNING, TickingClock
 from tests.test_harness_sources_satellite import NO2
 from tests.test_harness_specialists import Model, call_on_area, choice_of, final, input_handle
 from tests.test_harness_workflow_packs_run import JUNE, PackRun
+from tta_backend.api import ChatAnswer
 from tta_backend.harness.context.ledger import EMPTY, HEADING
 from tta_backend.harness.knowledge import NoteCatalogue
 from tta_backend.harness.models import NO_BACKOFF, ModelChoice, NamedModel
@@ -36,21 +37,27 @@ from tta_backend.harness.supervisor import (
 )
 from tta_backend.harness.supervisor.answer import data_sources, unavailable_wording
 from tta_backend.harness.supervisor.supervisor import (
+    BLANK_WORDING,
     FAILED_WORDING,
     LIMIT_WORDING,
     MAX_FOLLOWUPS,
     NUMBERS_STEP,
     TOOL_LIMIT,
+    LEDGER_SOURCE,
     UNFINISHED_CALL,
+    WRITE_NOW,
 )
+from tta_backend.harness.supervisor.state import REMOVED, SHORT_ANSWER_CHARS, ConversationState
 from tta_backend.harness.supervisor.supervisor import ANSWER_GONE, AppAnswer
 from tta_backend.harness.supervisor.tools import (
     ANSWER_NEEDED,
+    ASKED_THIS_TURN,
     ASK_AGAIN,
     BAD_ANSWER,
     NOT_ASKING,
     NOT_CANCELLABLE,
     NOT_READY,
+    NO_SUCH_RUN,
     STOP_RETRYING,
     TOO_MANY_TASKS,
     UNKNOWN_WORKFLOW,
@@ -156,6 +163,10 @@ def walk(node: Any) -> list[Any]:
         for value in node:
             found.extend(walk(value))
     return found
+
+
+def state_reply(**lists: list[str]) -> AIMessage:
+    return answer(json.dumps(lists))
 
 
 class SupervisorCase(PackRun):
@@ -836,6 +847,163 @@ class PausedRunTests(SupervisorCase):
                       ledger_text(model.received[2]))
 
 
+class PausedExplorationTests(SupervisorCase):
+    """An exploration that stopped on a retrieval's size question, answered from chat and from the app."""
+
+    async def asked(self, model: Model) -> tuple[Supervisor, Result]:
+        self.service.estimated_bytes = LARGE
+        self.explorer.script = [
+            call_on_area("sources__satellite__get_data", quantity=NO2, dates=JUNE, date_role="range"),
+        ]
+        task = {"objective": "Retrieve NO2 over NJ.", "bundle": "analyse", "places": ["NJ"]}
+        model.script[:0] = [tool_call("explore", {"tasks": [task]}), answer("It is large.")]
+        supervisor = self.supervisor(model)
+        turn = await self.turn(supervisor)
+        [result] = turn.results
+        self.assertEqual(result.status, "needs_input", result.reason)
+        assert turn.variable_choice is not None
+        self.assertEqual(turn.variable_choice["run_id"], result.trace_id)
+        self.step = turn.variable_choice["step"]
+        # What the chat request accepts.
+        self.assertEqual(ChatAnswer(run_id=result.trace_id, step=self.step, value="confirm").step, self.step)
+        return supervisor, result
+
+    async def test_a_confirm_in_chat_resumes_the_same_exploration_and_retrieves_once(self):
+        model = Model(script=[])
+        supervisor, asked = await self.asked(model)
+        run = asked.trace_id
+        self.explorer.script.append(final("NO2 was retrieved."))
+        model.script.extend([tool_call("resume_run", {"run_id": run, "answer": "confirm"}), answer("It is ready.")])
+
+        turn = await self.turn(supervisor, "confirm")
+
+        self.assertIn(f"It waits on step {self.step} (pick_one): when the user answers, call resume_run({run}, answer)",
+                      ledger_text(model.received[2]))
+        [result] = turn.results
+        self.assertEqual((result.trace_id, result.status), (run, "done"), result.reason)
+        self.assertEqual(len(self.service.jobs), 1)
+        self.assertIsNone(turn.question)
+
+    async def test_an_answer_from_the_app_resumes_the_exploration_before_any_model_call(self):
+        model = Model(script=[])
+        supervisor, asked = await self.asked(model)
+        self.explorer.script.append(final("NO2 was retrieved."))
+        model.script.append(answer("It is ready."))
+        turn = await self.turn(
+            supervisor, "confirm", answer=AppAnswer(run_id=asked.trace_id, step=self.step, value="confirm"),
+        )
+        [result] = turn.results
+        self.assertEqual((result.trace_id, result.status), (asked.trace_id, "done"), result.reason)
+        self.assertEqual((turn.model_calls, len(self.service.jobs)), (1, 1))
+
+    async def test_the_model_cannot_answer_a_question_in_the_turn_that_asked_it(self):
+        model = Model(script=[])
+
+        def self_answer(messages: list[BaseMessage]) -> AIMessage:
+            [view] = json.loads(tool_messages(messages)[-1].text)["results"]
+            return tool_call("resume_run", {"run_id": view["run_id"], "answer": "confirm"})
+
+        model.script.append(self_answer)
+        self.service.estimated_bytes = LARGE
+        self.explorer.script = [
+            call_on_area("sources__satellite__get_data", quantity=NO2, dates=JUNE, date_role="range"),
+        ]
+        task = {"objective": "Retrieve NO2 over NJ.", "bundle": "analyse", "places": ["NJ"]}
+        model.script[:0] = [tool_call("explore", {"tasks": [task]})]
+        again = lambda messages: tool_call("resume_run", {  # noqa: E731
+            "run_id": json.loads(tool_messages(messages)[0].text)["results"][0]["run_id"], "answer": "confirm",
+        })
+        model.script.extend([run_map(), again, answer("Please confirm the size.")])
+        turn = await self.turn(self.supervisor(model))
+        self.assertEqual(last_tool(model), {"status": "refused", "reason": ASKED_THIS_TURN})
+        # Other work still ran after the first try; after the second only the answer can be written.
+        self.assertEqual([r.status for r in turn.results], ["needs_input", "needs_input"])
+        self.assertEqual([c == "none" for c in model.tool_choices], [False, False, False, False, True])
+        self.assertEqual(len(self.service.jobs), 0)
+
+    async def test_read_run_returns_saved_results_with_their_notes_and_sources_in_the_answer(self):
+        model = Model(script=[run_map(), answer("Mapped.")])
+        supervisor = self.supervisor(model)
+        [made] = (await self.turn(supervisor)).results
+        self.assertTrue(made.disclosures)
+        unknown = "run_" + "0" * 32
+        model.script.extend([tool_call("read_run", {"run_ids": [made.trace_id, unknown, made.trace_id]}), answer("As before.")])
+        turn = await self.turn(supervisor, "What was that?")
+
+        found, missing = last_tool(model)["results"]
+        self.assertEqual(missing, {"run_id": unknown, "status": "refused", "reason": NO_SUCH_RUN})
+        handles = found.pop("handles")
+        expected = json.loads(result_view(made))
+        self.assertEqual([h["id"] for h in handles], expected.pop("handles"))
+        self.assertTrue(all(h["kind"] and h["summary"] for h in handles), handles)
+        self.assertEqual(found, expected)
+        self.assertEqual((turn.results, turn.recalled, turn.run_ids), ((), (made,), ()))
+        self.assertTrue(turn.text.startswith("Data sources: TEMPO_NO2\n\nAs before."), turn.text)
+        for note in made.disclosures:
+            self.assertIn(note, turn.text)
+
+        other = self.context_for("user-b")
+        stranger = Model(script=[tool_call("read_run", {"run_ids": [made.trace_id]}), answer("No.")])
+        refused = await self.turn(self.supervisor(stranger), "Read it.", context=other)
+        self.assertEqual(last_tool(stranger)["results"][0]["reason"], NO_SUCH_RUN)
+        self.assertEqual(refused.recalled, ())
+
+    async def test_a_question_read_back_is_not_asked_again_by_code(self):
+        model = Model(script=[])
+        supervisor, asked = await self.asked(model)
+        model.script.extend([tool_call("read_run", {"run_ids": [asked.trace_id]}), answer("It still waits.")])
+        turn = await self.turn(supervisor, "What is that run?")
+        self.assertIsNone(turn.question)
+        self.assertNotIn("Options:", turn.text)
+        self.assertNotIn("Not finished:", turn.text)
+
+    async def test_a_waiting_exploration_still_cannot_be_resumed(self):
+        self.service.statuses = list(STILL_RUNNING)
+        self.explorer.script = [
+            call_on_area("sources__satellite__get_data", quantity=NO2, dates=JUNE, date_role="range"),
+        ]
+        task = {"objective": "Retrieve NO2 over NJ.", "bundle": "analyse", "places": ["NJ"]}
+        model = Model(script=[tool_call("explore", {"tasks": [task]}), answer("Waiting.")])
+        supervisor = self.supervisor(model)
+        [waiting] = (await self.turn(supervisor)).results
+        self.assertEqual(waiting.status, "waiting")
+        model.script.extend([tool_call("resume_run", {"run_id": waiting.trace_id}), answer("Not yet.")])
+        await self.turn(supervisor, "Go on.")
+        self.assertEqual(last_tool(model), {"status": "refused", "reason": NOT_READY})
+
+
+class BlankAnswerTests(SupervisorCase):
+    async def test_a_blank_answer_is_asked_for_once_more_and_the_nudge_is_never_saved(self):
+        model = Model(script=[answer(""), answer("Here is the answer.")])
+        turn = await self.turn(self.supervisor(model), "Hello")
+        self.assertEqual((turn.text, turn.model_calls), ("Here is the answer.", 2))
+        self.assertEqual(model.received[1][-1].text, WRITE_NOW)
+        # The ledger still sits before the user's own message.
+        sent = [m.text for m in model.received[1] if isinstance(m, HumanMessage)]
+        self.assertEqual(sent[-2:], ["Hello", WRITE_NOW])
+        self.assertEqual([m.text for m in await self.checkpoint()], ["Hello", "Here is the answer."])
+
+    async def test_a_blank_answer_on_the_last_allowed_call_is_not_asked_for_again(self):
+        model = Model(script=[answer(""), answer("Too late.")])
+        turn = await self.turn(self.supervisor(model, limits=SupervisorLimits(model_calls=1)), "Hello")
+        self.assertEqual((turn.text, turn.model_calls), (BLANK_WORDING, 1))
+
+    async def test_a_turn_still_blank_says_so_in_the_answer_and_the_stream(self):
+        model = Model(script=[
+            tool_call("resume_run", {"run_id": "run_" + "0" * 32, "answer": "confirm"}), answer(""), answer("  \n"),
+        ])
+        turn = await self.turn(self.supervisor(model), "confirm")
+        self.assertEqual(turn.text, BLANK_WORDING)
+        self.assertIn(BLANK_WORDING, "".join(self.f.events.texts))
+
+    async def test_a_blank_answer_beside_a_question_shows_the_question_alone(self):
+        self.service.estimated_bytes = LARGE
+        model = Model(script=[run_map(), answer(""), answer("")])
+        turn = await self.turn(self.supervisor(model))
+        self.assertNotIn(BLANK_WORDING, turn.text)
+        self.assertIn(f"Options: {CONFIRM_OPTIONS}", turn.text)
+
+
 class DoneExtrasTests(SupervisorCase):
     async def test_followups_from_several_results_merge_in_order_without_repeats(self):
         self.explorer.script = [
@@ -1128,8 +1296,8 @@ class HistoryTests(SupervisorCase):
     async def test_long_history_is_summarised_and_the_ledger_still_comes_last(self):
         long = "A long answer about ozone. " * 20
         model = Model(script=[answer(long), answer("Short.")])
-        summary = Model(script=[answer("Earlier the user asked about ozone.")])
-        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=50, keep_tokens=20))
+        summary = Model(script=[state_reply(findings=["Earlier the user asked about ozone."])])
+        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=150, keep_tokens=20))
 
         await self.turn(supervisor, "Tell me about ozone.")
         self.assertEqual(summary.calls, 0)
@@ -1151,8 +1319,8 @@ class HistoryTests(SupervisorCase):
     async def test_what_a_summary_keeps_leaves_room_so_the_next_turn_is_not_summarised_again(self):
         long = "A long answer about ozone. " * 20
         model = Model(script=[answer(long), answer("Short."), answer("Still short.")])
-        summary = Model(script=[answer("Earlier the user asked about ozone.")])
-        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=50, keep_tokens=20))
+        summary = Model(script=[state_reply(findings=["Earlier the user asked about ozone."])])
+        supervisor = self.supervisor(model, summary=summary, limits=SupervisorLimits(summarise_above_tokens=150, keep_tokens=20))
 
         await self.turn(supervisor, "Tell me about ozone.")
         await self.turn(supervisor, "And now?")
@@ -1162,23 +1330,108 @@ class HistoryTests(SupervisorCase):
         self.assertEqual(summary.calls, 1)
         self.assertNotIn(long, [m.text for m in model.received[2]])
 
+    async def test_the_next_summary_updates_the_state_and_replaces_it(self):
+        long = "A long answer about ozone. " * 20
+        model = Model(script=[answer(long), answer(long), answer("Done.")])
+        summary = Model(script=[
+            state_reply(requirements=["Use ppb."], unfinished=["Compare Newark."]),
+            state_reply(requirements=["Use ppb."], decisions=["Newark compared."]),
+        ])
+        limits = SupervisorLimits(summarise_above_tokens=150, keep_tokens=20)
+        supervisor = self.supervisor(model, summary=summary, limits=limits)
+        for message in ("Use ppb.", "Compare Newark.", "And then?"):
+            await self.turn(supervisor, message)
+
+        self.assertEqual(summary.calls, 2)
+        asked = summary.received[1][0].text
+        self.assertIn("Compare Newark.", asked.split("</current_state>")[0])
+        states = [m for m in await self.checkpoint() if m.additional_kwargs.get("lc_source") == "summarization"]
+        self.assertEqual([s.text for s in states], [ConversationState(
+            requirements=["Use ppb."], decisions=["Newark compared."],
+        ).render()])
+
+    async def test_everything_replaced_reaches_the_model_and_the_newest_message_is_never_replaced(self):
+        model = Model(script=[answer("word " * 3_000), answer("word " * 3_000), answer("Done.")])
+        summary = Model(script=[state_reply(requirements=["Use ppb."])])
+        limits = SupervisorLimits(summarise_above_tokens=10_000, keep_tokens=20)
+        supervisor = self.supervisor(model, summary=summary, limits=limits)
+        await self.turn(supervisor, "FIRST: always use ppb.")
+        await self.turn(supervisor, "Go on.")
+        last = "LAST " + "detail " * 200
+        await self.turn(supervisor, last)
+        asked = summary.received[0][0].text
+        self.assertIn("FIRST: always use ppb.", asked)
+        self.assertNotIn("LAST", asked)
+        self.assertEqual(model.received[2][-1].text, last)
+
+    async def test_a_reply_that_is_no_state_or_a_model_that_fails_leaves_the_history_whole(self):
+        long = "A long answer about ozone. " * 20
+        invented = state_reply(references=["run_" + "9" * 32 + ": made up"])
+        for reply in (answer("I cannot do that."), state_reply(), invented, rate_limited()):
+            with self.subTest(reply=type(reply).__name__):
+                model = Model(script=[answer(long), answer("Short.")])
+                summary = Model(script=[reply] * 6)
+                saver = InMemorySaver()
+                limits = SupervisorLimits(summarise_above_tokens=200, keep_tokens=20)
+                supervisor = self.supervisor(model, summary=summary, limits=limits, saver=saver)
+                await self.turn(supervisor, "Tell me about ozone.")
+                turn = await self.turn(supervisor, "And now?")
+                self.assertEqual((turn.status, turn.text), ("answered", "Short."))
+                self.assertEqual(
+                    [m.text for m in await self.checkpoint(saver=saver)],
+                    ["Tell me about ozone.", long, "And now?", "Short."],
+                )
+
+    async def test_past_the_hard_size_a_failed_update_shortens_old_results_and_answers_only(self):
+        asked = "Use ppb. " * 200
+        model = Model(script=[run_map(), answer("word " * 2_000), answer("Done.")])
+        summary = Model(script=[answer("No.")] * 6)
+        limits = SupervisorLimits(summarise_above_tokens=2_000, keep_tokens=20)
+        supervisor = self.supervisor(model, summary=summary, limits=limits)
+        await self.turn(supervisor, asked)
+        await self.turn(supervisor, "And now?")
+        user, call, result, said, newest, done = await self.checkpoint()
+        self.assertEqual((user.text, newest.text, done.text), (asked, "And now?", "Done."))
+        self.assertEqual((len(call.tool_calls), result.text), (1, REMOVED))
+        self.assertEqual(len(said.text), SHORT_ANSWER_CHARS)
+
+    async def test_the_size_of_the_system_prompt_and_ledger_never_starts_a_summary(self):
+        reported = {"input_tokens": 90_000, "output_tokens": 10, "total_tokens": 90_010}
+        first = AIMessage("Hi.", usage_metadata=reported, response_metadata={"model_provider": "openai"})
+        model = Model(script=[first, answer("Hi again.")])
+        summary = Model(script=[])
+        supervisor = self.supervisor(model, summary=summary)
+        await self.turn(supervisor, "Hello")
+        await self.turn(supervisor, "Hello again")
+        self.assertEqual(summary.calls, 0)
+
     def test_a_summary_keeps_less_than_starts_one(self):
         with self.assertRaises(ValueError):
             SupervisorLimits(summarise_above_tokens=6_000, keep_tokens=6_000)
 
-    async def test_old_tool_results_are_cleared_from_what_the_model_sees_but_kept_in_the_checkpoint(self):
-        model = Model(script=[tool_call("resolve_area", {"place": "NJ"}), answer("Done.")])
-        limits = SupervisorLimits(clear_tool_results_above_tokens=1, keep_tool_results=0)
-        await self.turn(self.supervisor(model, limits=limits), "Resolve NJ.")
+    async def test_until_a_summary_each_request_only_adds_to_the_one_before(self):
+        # The prompt cache reads a request's opening only while it is the same as an earlier request's.
+        model = Model(script=[])
+        supervisor = self.supervisor(model, summary=Model(script=[]))
+        for number in range(5):
+            model.script.extend([tool_call("resolve_area", {"place": "NJ"}), answer(f"{number} " + "word " * 1_500)])
+            await self.turn(supervisor, f"Resolve NJ, time {number}.")
+        saved = await self.checkpoint()
+        self.assertGreater(sum(len(m.text) for m in saved), 32_000)
 
-        [cleared] = tool_messages(model.received[1])
-        self.assertEqual(cleared.text, "[cleared]")
-        [kept] = tool_messages(await self.checkpoint())
-        self.assertEqual(json.loads(kept.text)["kind"], "polygons")
+        def ledger_at(messages: list[BaseMessage]) -> int:
+            [index] = [i for i, m in enumerate(messages) if m.additional_kwargs.get("lc_source") == LEDGER_SOURCE]
+            return index
+
+        for turn in range(5):
+            first, second = model.received[2 * turn], model.received[2 * turn + 1]
+            self.assertEqual(second[:len(first)], first)
+            # Before the ledger is the whole saved history of the earlier turns, as it was said.
+            self.assertEqual([m.text for m in first[1:ledger_at(first)]], [m.text for m in saved[:4 * turn]])
 
 
 class ToolSetTests(SupervisorCase):
-    async def test_exactly_the_nine_tools_are_offered(self):
+    async def test_exactly_the_ten_tools_are_offered(self):
         model = Model(script=[answer("Hi.")])
         await self.turn(self.supervisor(model), "Hello")
         self.assertEqual(model.tools_offered, [list(TOOL_NAMES)])

@@ -46,7 +46,7 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
+        "w": 3,
         "x": 0,
         "y": 1
       },
@@ -97,6 +97,68 @@
       }
     },
     {
+      "id": 22,
+      "type": "stat",
+      "title": "Estimated cost",
+      "description": "What the range's model calls cost. Estimated from Anthropic list prices, not the bill; a model without a price adds nothing, and cache writes the gateway does not report are priced as plain input.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "harness-trace"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 3,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "harness-trace"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "WITH prices (rank, name, input, output, cache_read, cache_write) AS (VALUES\n  (1, 'claude-sonnet-5-5', 2.00, 10.00, 0.10, 2.50),\n  (2, 'claude-sonnet-5', 2.00, 10.00, 0.20, 2.50),\n  (3, 'claude-haiku-4-5', 1.00, 5.00, 0.10, 1.25)\n), costed AS (\n  SELECT feature, step, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,\n    (greatest(coalesce(input_tokens, 0) - coalesce(cache_read_tokens, 0) - coalesce(cache_creation_tokens, 0), 0) * p.input\n    + coalesce(cache_read_tokens, 0) * p.cache_read + coalesce(cache_creation_tokens, 0) * p.cache_write\n    + coalesce(output_tokens, 0) * p.output) / 1000000 AS cost\n  FROM llm_usage u LEFT JOIN LATERAL (\n    SELECT * FROM prices WHERE strpos(u.model, prices.name) > 0 ORDER BY rank LIMIT 1\n  ) p ON true\n  WHERE $__timeFilter(at)\n)\nSELECT sum(cost) AS \"cost\" FROM costed"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "mappings": [],
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      }
+    },
+    {
       "id": 3,
       "type": "stat",
       "title": "Input tokens",
@@ -107,8 +169,8 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
-        "x": 4,
+        "w": 3,
+        "x": 6,
         "y": 1
       },
       "targets": [
@@ -168,8 +230,8 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
-        "x": 8,
+        "w": 3,
+        "x": 9,
         "y": 1
       },
       "targets": [
@@ -229,7 +291,7 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
+        "w": 3,
         "x": 12,
         "y": 1
       },
@@ -290,8 +352,8 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
-        "x": 16,
+        "w": 3,
+        "x": 15,
         "y": 1
       },
       "targets": [
@@ -351,8 +413,8 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 18,
         "y": 1
       },
       "targets": [
@@ -579,7 +641,7 @@
       "id": 12,
       "type": "table",
       "title": "Feature and step",
-      "description": "Every feature and step pair in the range.",
+      "description": "Every feature and step pair in the range. Estimated from Anthropic list prices, not the bill; a model without a price adds nothing, and cache writes the gateway does not report are priced as plain input.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "harness-trace"
@@ -600,7 +662,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT feature, step, count(*) AS \"calls\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY feature, step\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
+          "rawSql": "WITH prices (rank, name, input, output, cache_read, cache_write) AS (VALUES\n  (1, 'claude-sonnet-5-5', 2.00, 10.00, 0.10, 2.50),\n  (2, 'claude-sonnet-5', 2.00, 10.00, 0.20, 2.50),\n  (3, 'claude-haiku-4-5', 1.00, 5.00, 0.10, 1.25)\n), costed AS (\n  SELECT feature, step, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,\n    (greatest(coalesce(input_tokens, 0) - coalesce(cache_read_tokens, 0) - coalesce(cache_creation_tokens, 0), 0) * p.input\n    + coalesce(cache_read_tokens, 0) * p.cache_read + coalesce(cache_creation_tokens, 0) * p.cache_write\n    + coalesce(output_tokens, 0) * p.output) / 1000000 AS cost\n  FROM llm_usage u LEFT JOIN LATERAL (\n    SELECT * FROM prices WHERE strpos(u.model, prices.name) > 0 ORDER BY rank LIMIT 1\n  ) p ON true\n  WHERE $__timeFilter(at)\n)\nSELECT feature, step, count(*) AS \"calls\", sum(cost) AS \"est. cost\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM costed\nGROUP BY feature, step\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
         }
       ],
       "fieldConfig": {
@@ -619,6 +681,22 @@
                 "value": "percentunit"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "est. cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
           }
         ]
       },
@@ -631,7 +709,7 @@
       "id": 13,
       "type": "table",
       "title": "By model",
-      "description": "Every model called in the range.",
+      "description": "Every model called in the range. Estimated from Anthropic list prices, not the bill; a model without a price adds nothing, and cache writes the gateway does not report are priced as plain input.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "harness-trace"
@@ -652,7 +730,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT model, count(*) AS \"calls\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM llm_usage WHERE $__timeFilter(at)\nGROUP BY model\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
+          "rawSql": "WITH prices (rank, name, input, output, cache_read, cache_write) AS (VALUES\n  (1, 'claude-sonnet-5-5', 2.00, 10.00, 0.10, 2.50),\n  (2, 'claude-sonnet-5', 2.00, 10.00, 0.20, 2.50),\n  (3, 'claude-haiku-4-5', 1.00, 5.00, 0.10, 1.25)\n), costed AS (\n  SELECT feature, step, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,\n    (greatest(coalesce(input_tokens, 0) - coalesce(cache_read_tokens, 0) - coalesce(cache_creation_tokens, 0), 0) * p.input\n    + coalesce(cache_read_tokens, 0) * p.cache_read + coalesce(cache_creation_tokens, 0) * p.cache_write\n    + coalesce(output_tokens, 0) * p.output) / 1000000 AS cost\n  FROM llm_usage u LEFT JOIN LATERAL (\n    SELECT * FROM prices WHERE strpos(u.model, prices.name) > 0 ORDER BY rank LIMIT 1\n  ) p ON true\n  WHERE $__timeFilter(at)\n)\nSELECT model, count(*) AS \"calls\", sum(cost) AS \"est. cost\", sum(input_tokens) AS \"input\", sum(output_tokens) AS \"output\",\n       sum(cache_read_tokens) AS \"cache read\", sum(cache_creation_tokens) AS \"cache write\",\n       sum(cache_read_tokens)::float / nullif(sum(input_tokens), 0) AS \"cache read share\"\nFROM costed\nGROUP BY model\nORDER BY sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) DESC"
         }
       ],
       "fieldConfig": {
@@ -669,6 +747,22 @@
               {
                 "id": "unit",
                 "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "est. cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 2
               }
             ]
           }
