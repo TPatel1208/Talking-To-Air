@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 from prometheus_client import REGISTRY
 
+from benchmark.pricing import PRICES_PER_MILLION
 import tta_backend.infrastructure.metrics  # noqa: F401  (registers every backend metric)
 from tta_backend.harness.trace import FailureCategory
 
@@ -247,6 +248,21 @@ class DashboardTests(unittest.TestCase):
                 with self.subTest(dashboard=file, panel=panel["title"]):
                     pos = panel["gridPos"]
                     self.assertLessEqual(pos["x"] + pos["w"], 24)
+
+    def test_the_cost_panels_use_the_benchmarks_prices(self) -> None:
+        priced = [
+            target["rawSql"] for panel in _dashboards()["llm-cost.json"]["panels"] for target in panel.get("targets", [])
+            if "WITH prices" in target.get("rawSql", "")
+        ]
+        self.assertEqual(len(priced), 3)
+        expected = [
+            (name, price.input, price.output, price.cache_read, price.cache_creation)
+            for name, price in PRICES_PER_MILLION
+        ]
+        for query in priced:
+            rows = re.findall(r"\((\d+), '([^']+)', ([\d.]+), ([\d.]+), ([\d.]+), ([\d.]+)\)", query)
+            self.assertEqual([(name, *map(float, prices)) for _, name, *prices in rows], expected)
+            self.assertEqual([int(rank) for rank, *_ in rows], list(range(1, len(rows) + 1)))
 
     def test_the_exporter_fixture_covers_each_exporter(self) -> None:
         names = exporter_series()

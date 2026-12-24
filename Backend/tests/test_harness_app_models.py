@@ -5,10 +5,11 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGenerationChunk
 
 from tta_backend.config.model_factory import _portkey_chat_class, build_chat_model
-from tta_backend.harness.models import ModelChoice, NamedModel, system_message
+from tta_backend.harness.models import CACHE_BOUNDARY, ModelChoice, NamedModel, system_message
 from tta_backend.infrastructure.settings import Settings
 from tta_backend.services.harness_models import (
     AppModels,
@@ -171,6 +172,16 @@ class FinalMessageMarkTests(unittest.TestCase):
                 self.assertEqual(sent["extra_body"], {"cache_control": MARK})
                 self.assertLessEqual(len(marks(sent)) + 1, 4)
 
+    def test_the_history_before_a_boundary_is_marked_too_within_the_limit(self):
+        ledger = HumanMessage("Ledger.", additional_kwargs={CACHE_BOUNDARY: True})
+        history = [HumanMessage("Find NO2."), self.call, ToolMessage("{}", tool_call_id="call_1"), AIMessage("Found.")]
+        sent = payload(self.model, [self.system, *history, ledger, HumanMessage("And ozone?")])
+        # The system prompt, the last tool message of the history and the newest message.
+        self.assertEqual(marks(sent), [0, 3, 6])
+        self.assertLessEqual(len(marks(sent)) + 1, 4)
+        first = payload(self.model, [self.system, ledger, HumanMessage("Find NO2.")])
+        self.assertEqual(marks(first), [0, 2])
+
     def test_the_messages_given_are_left_unmarked(self):
         human = HumanMessage(content=[{"type": "text", "text": "Find NO2."}])
         payload(self.model, [self.system, human])
@@ -212,6 +223,28 @@ class FinalMessageMarkTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": "call_2",
              "content": [{"type": "text", "text": '{"value":2.5}', "cache_control": MARK}]},
         ])
+
+
+class StreamedUsageTests(unittest.TestCase):
+    def total(self, *usages):  # type: ignore[no-untyped-def]
+        chunks = [ChatGenerationChunk(message=AIMessageChunk("a", usage_metadata=usage)) for usage in usages]
+        model = build_chat_model("portkey", CLAUDE, SETTINGS, agent_type="satellite")
+        with patch("langchain_openai.ChatOpenAI._stream", return_value=iter(chunks)):
+            whole = None
+            for chunk in model._stream([]):
+                whole = chunk if whole is None else whole + chunk
+        assert whole is not None
+        return whole.message.usage_metadata
+
+    def test_usage_repeated_on_every_chunk_is_counted_once(self):
+        usage = {"input_tokens": 758, "output_tokens": 206, "total_tokens": 964}
+        self.assertEqual({k: self.total(usage, usage, usage)[k] for k in usage}, usage)
+
+    def test_running_totals_and_a_single_report_give_the_last_total(self):
+        start = {"input_tokens": 100, "output_tokens": 1, "total_tokens": 101, "input_token_details": {"cache_read": 60}}
+        end = {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150, "input_token_details": {"cache_read": 60}}
+        self.assertEqual(self.total(start, None, end), end)
+        self.assertEqual(self.total(None, end), end)
 
 
 if __name__ == "__main__":

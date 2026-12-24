@@ -49,7 +49,7 @@ Prometheus keeps 15 days in the `prometheus_data` volume, or less once it reache
 | --- | --- |
 | Backend overview | Is the app up and healthy? Requests, 5xx, run duration, admission control, retrieval and stores. |
 | Harness | Are the tools working, and how fast? Success and system error rate per capability, failure mix, tool latency, run outcomes, MCP calls, pipeline phases, and tables of recent failed steps and runs from the trace. |
-| LLM cost | Where do tokens go? Totals for the selected range (14 days by default) and tokens by feature, step and model from the `llm_usage` table; live token rates, cache-read share, tokens per run and model latency from Prometheus. |
+| LLM cost | Where do tokens go? Totals for the selected range (14 days by default) and tokens by feature, step and model from the `llm_usage` table, with a cost estimated from list prices (keep the prices in its queries the same as `Backend/benchmark/pricing.py`; a test checks); live token rates, cache-read share, tokens per run and model latency from Prometheus. |
 | Infrastructure | Are the containers, Postgres and Redis healthy? Memory against each container's limit, CPU, OOM kills, Postgres connections, size and transactions, Redis memory against maxmemory, clients and keys. |
 | Logs | What are the containers saying? Lines and errors per container, and the lines themselves, filtered by container, level and a search. |
 

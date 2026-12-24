@@ -209,17 +209,23 @@ class SectionTests(LedgerCase):
 
 
 class CollapseTests(LedgerCase):
-    async def test_past_max_handles_older_handles_are_one_short_line_and_none_is_dropped(self):
+    async def test_past_max_handles_older_handles_are_one_short_line_for_each_run(self):
         await self.start("map", MAP)
         await self.start("timeseries", {"quantity": NO2, "area": "New Jersey", "dates": JULY})
         handles = (await self.ledger()).handles
         self.assertGreaterEqual(len(handles), 4)
         text = await self.text(max_handles=2)
         lines = self.section(text, "Handles")
-        self.assertIn(f"Handles ({len(handles) - 2} oldest shown as id and kind only):", text)
-        self.assertEqual(len(lines), len(handles))
-        for line, handle in zip(lines[:-2], handles[:-2], strict=True):
-            self.assertEqual(line, f"- {handle.id} {handle.kind}")
+        self.assertIn(f"Handles ({len(handles) - 2} oldest shown in short; read_run lists a run's):", text)
+        older = handles[:-2]
+        runs = list(dict.fromkeys(h.run_id for h in older))
+        self.assertEqual(len(lines), len(runs) + 2)
+        for line, run in zip(lines[:-2], runs, strict=True):
+            self.assertTrue(line.startswith(f"- run {run}: "), line)
+            for handle in (h for h in older if h.run_id == run):
+                self.assertEqual(f"{handle.id} {handle.kind}" in line, handle.kind not in ("scalar", "table"))
+                if handle.kind in ("scalar", "table"):
+                    self.assertRegex(line, rf"\d+ {handle.kind}")
         for line, handle in zip(lines[-2:], handles[-2:], strict=True):
             self.assertTrue(line.startswith(f"- {handle.id} {handle.kind}: "), line)
         full = self.section(await self.text(), "Handles:")
@@ -235,7 +241,7 @@ class CollapseTests(LedgerCase):
         self.assertEqual(groups[-1].run_id, smoke.trace_id)
 
         text = render_ledger(ledger, max_finding_runs=1)
-        self.assertIn("Findings (2 oldest runs shown as a count only):", text)
+        self.assertIn("Findings (2 oldest runs shown as a count; read_run gives them in full):", text)
         lines = self.section(text, "Findings")
         self.assertEqual(lines[:2], [
             f"- {group.run_id}, {group.mode_label}: {len(group.findings)} findings" for group in groups[:2]
@@ -247,7 +253,7 @@ class CollapseTests(LedgerCase):
         with self.assertRaises(ValueError):
             render_ledger(ledger, max_finding_runs=-1)
 
-    async def test_charts_are_never_collapsed(self):
+    async def test_older_charts_keep_their_ref_kind_and_title(self):
         await self.start("map", MAP)
         await self.start("timeseries", {"quantity": NO2, "area": "New Jersey", "dates": JULY})
         await self.start("monitor-readings", GROUND)
@@ -259,6 +265,11 @@ class CollapseTests(LedgerCase):
         for line, chart in zip(charts, ledger.charts, strict=True):
             self.assertTrue(line.startswith(f"- {chart.ref}: {chart.kind} "), line)
             self.assertIn(" of " + ", ".join(chart.handles), line)
+        short = self.section(render_ledger(ledger, max_charts=1), "Charts (2 oldest")
+        self.assertEqual(short[-1], charts[-1])
+        for line, chart in zip(short[:-1], ledger.charts[:-1], strict=True):
+            self.assertTrue(line.startswith(f"- {chart.ref}: {chart.kind} "), line)
+            self.assertNotIn(chart.handles[0], line)
         with self.assertRaises(ValueError):
             render_ledger(ledger, max_handles=-1)
 
@@ -271,7 +282,7 @@ class CollapseTests(LedgerCase):
         self.assertEqual(evicted.id, series.id)
         full = render_ledger(ledger)
         self.assertIn(f"- {series.id} series, evicted: ", full)
-        self.assertIn(f"- {series.id} series, evicted\n", render_ledger(ledger, max_handles=0))
+        self.assertIn(f"{series.id} series, evicted ", render_ledger(ledger, max_handles=0))
         self.assertIn(result.trace_id, full)
 
     def test_a_handle_without_a_record_says_so(self):
@@ -396,9 +407,9 @@ class StabilityTests(LedgerCase):
         self.assertEqual(smoke.status, "done", smoke.reason)
         second = await self.text()
         self.assertNotEqual(second, first)
-        # Every earlier line is still there, in the same order.
+        # Every earlier line is still there, in the same order, but the area's: resolved again, it names the newest handle.
         later = second.splitlines()
-        positions = [later.index(line) for line in first.splitlines()]
+        positions = [later.index(line) for line in first.splitlines() if not line.startswith("- New Jersey (")]
         self.assertEqual(positions, sorted(positions))
 
 
@@ -486,6 +497,14 @@ class CarryOverTests(ExplorationLedgerCase):
             f'- New Jersey (asked as "NJ"): {ledger.areas[0].handle}, run {first.trace_id}',
             f"- Delaware Valley: {ledger.areas[1].handle}, run {second.trace_id}",
         ])
+
+    def test_a_place_resolved_again_is_listed_once_by_its_newest_handle(self):
+        def area(handle: str, wording: str) -> LedgerArea:
+            return LedgerArea(handle=handle, name="New Jersey", wording=wording, run_id="run_" + handle[-1] * 32)
+
+        ledger = Ledger(conversation_id="conv-1", areas=(area("p_1", "NJ"), area("p_2", "Jersey"), area("p_3", "NJ")))
+        lines = self.section(render_ledger(ledger), "Areas:")
+        self.assertEqual([line.split(": ")[1].split(",")[0] for line in lines], ["p_2", "p_3"])
 
     async def test_a_polygons_handle_with_no_recorded_place_is_a_handle_not_an_area(self):
         env = await self.f.build(self.f.context, "run_" + "0" * 32)
