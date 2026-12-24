@@ -65,7 +65,7 @@ jobs:
       # requires-python all say 3.12 too; keep all five in step. The uv version
       # matches the one the Dockerfile copies in.
       # Pinned by commit: setup-uv publishes exact tags only, no moving v10.
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.12.21"
           python-version: "3.12"
