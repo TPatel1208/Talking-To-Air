@@ -44,18 +44,46 @@
 # ── NO2 ─────────────────────────────────────────────────────────────────────
 
 OMI_NO2:
-  collection_id: C1266136111-GES_DISC
-  short_name: OMI_MINDS_NO2d
-  version: "1.1"
+  collection_id: C3333493715-GES_DISC
+  short_name: OMNO2d
+  version: "004"
   description: OMI NO2 tropospheric column
+  cadence: daily
+  quantity: no2_tropospheric_column
+  coverage: global
+  record_start: 2004-10-01
+  stream: standard
+  latency_days: 2
+  rank: 3
+  provider: NASA GES DISC
+  instrument: OMI/Aura
+  primary_var: ColumnAmountNO2TropCloudScreened
+  quality_flag_var: null
+  variables:
+    - ColumnAmountNO2
+    - ColumnAmountNO2CloudScreened
+    - ColumnAmountNO2TropCloudScreened
+    - Weight
+  supports_variable_subsetting: false
+  units: molecules/cm^2
+  fill_value: -1.267651e+30
+  valid_min: -1.0e+15
+  valid_max:  1.0e+18
+  groups: []
+
+# The version OMI_NO2 replaces; its last day of data is 2026-03-15.
+OMI_NO2_V003:
+  collection_id: C1266136111-GES_DISC
+  short_name: OMNO2d
+  version: "003"
+  description: OMI NO2 tropospheric column (V003)
   cadence: daily
   quantity: no2_tropospheric_column
   coverage: global
   record_start: 2004-10-01
   record_end: 2026-03-15
   stream: standard
-  latency_days: 2
-  rank: 3
+  rank: 8
   provider: NASA GES DISC
   instrument: OMI/Aura
   primary_var: ColumnAmountNO2TropCloudScreened

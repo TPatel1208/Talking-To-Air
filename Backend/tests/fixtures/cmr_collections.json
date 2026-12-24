@@ -1,0 +1,112 @@
+{
+  "OMI_NO2": {
+    "collection_id": "C3333493715-GES_DISC",
+    "short_name": "OMNO2d",
+    "version": "004"
+  },
+  "OMI_NO2_V003": {
+    "collection_id": "C1266136111-GES_DISC",
+    "short_name": "OMNO2d",
+    "version": "003"
+  },
+  "TROPOMI_NO2": {
+    "collection_id": "C3087325222-GES_DISC",
+    "short_name": "HAQ_TROPOMI_NO2_GLOBAL_M_L3",
+    "version": "2.4"
+  },
+  "TROPOMI_NO2_CONUS_ANNUAL": {
+    "collection_id": "C2839237129-GES_DISC",
+    "short_name": "HAQ_TROPOMI_NO2_CONUS_A_L3",
+    "version": "2.4"
+  },
+  "TROPOMI_NO2_ANNUAL": {
+    "collection_id": "C3087325001-GES_DISC",
+    "short_name": "HAQ_TROPOMI_NO2_GLOBAL_A_L3",
+    "version": "2.4"
+  },
+  "TROPOMI_NO2_CONUS_SEASONAL": {
+    "collection_id": "C2839237223-GES_DISC",
+    "short_name": "HAQ_TROPOMI_NO2_CONUS_S_L3",
+    "version": "2.4"
+  },
+  "TEMPO_NO2": {
+    "collection_id": "C3685896708-LARC_CLOUD",
+    "short_name": "TEMPO_NO2_L3",
+    "version": "V04"
+  },
+  "TEMPO_NO2_NRT": {
+    "collection_id": "C3685668637-LARC_CLOUD",
+    "short_name": "TEMPO_NO2_L3_NRT",
+    "version": "V02"
+  },
+  "TEMPO_O3TOT": {
+    "collection_id": "C3685896625-LARC_CLOUD",
+    "short_name": "TEMPO_O3TOT_L3",
+    "version": "V04"
+  },
+  "TEMPO_O3PROF": {
+    "collection_id": "C3685896402-LARC_CLOUD",
+    "short_name": "TEMPO_O3PROF_L3",
+    "version": "V04"
+  },
+  "OMI_O3": {
+    "collection_id": "C1266136037-GES_DISC",
+    "short_name": "OMDOAO3e",
+    "version": "003"
+  },
+  "TEMPO_HCHO": {
+    "collection_id": "C3685897141-LARC_CLOUD",
+    "short_name": "TEMPO_HCHO_L3",
+    "version": "V04"
+  },
+  "TEMPO_HCHO_V03": {
+    "collection_id": "C2930761273-LARC_CLOUD",
+    "short_name": "TEMPO_HCHO_L3",
+    "version": "V03"
+  },
+  "TEMPO_HCHO_NRT": {
+    "collection_id": "C3685668680-LARC_CLOUD",
+    "short_name": "TEMPO_HCHO_L3_NRT",
+    "version": "V02"
+  },
+  "OMI_HCHO": {
+    "collection_id": "C1626121562-GES_DISC",
+    "short_name": "OMHCHOd",
+    "version": "003"
+  },
+  "OMI_SO2": {
+    "collection_id": "C3756242136-GES_DISC",
+    "short_name": "OMSO2e",
+    "version": "004"
+  },
+  "MODIS_AOD_TERRA": {
+    "collection_id": "C3618500076-GES_DISC",
+    "short_name": "AER_DBDT_D10KM_L3_MODIS_TERRA",
+    "version": "001"
+  },
+  "VIIRS_AOD_SNPP": {
+    "collection_id": "C3616854935-GES_DISC",
+    "short_name": "AER_DBDT_D10KM_L3_VIIRS_SNPP",
+    "version": "001"
+  },
+  "VIIRS_AOD_NOAA20": {
+    "collection_id": "C3618498508-GES_DISC",
+    "short_name": "AER_DBDT_D10KM_L3_VIIRS_NOAA20",
+    "version": "001"
+  },
+  "AERDA_AOD_NRT": {
+    "collection_id": "C3573648328-ASIPS",
+    "short_name": "AERDA_D3_VIIRS_MODIS_NRT",
+    "version": "1"
+  },
+  "AERDA_AOD_NRT_3H": {
+    "collection_id": "C3573647939-ASIPS",
+    "short_name": "AERDA_L3_VIIRS_MODIS_NRT",
+    "version": "1"
+  },
+  "MODIS_AOD_AQUA": {
+    "collection_id": "C3618504061-GES_DISC",
+    "short_name": "AER_DBDT_D10KM_L3_MODIS_AQUA",
+    "version": "001"
+  }
+}
