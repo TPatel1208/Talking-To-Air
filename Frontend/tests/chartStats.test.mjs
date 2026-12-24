@@ -3,6 +3,11 @@ import assert from 'node:assert/strict'
 
 import { computeChartStats } from '../src/utils/chartStats.js'
 
+test('a wind direction chart has no mean, minimum or maximum', () => {
+  assert.equal(computeChartStats({ type: 'heatmap', angle: true, statistics: { count: 2 }, values: [[350, 10]] }), null)
+  assert.equal(computeChartStats({ type: 'timeseries', angle: true, values: [350, 10] }), null)
+})
+
 // Backend heatmap payloads serialize masked pixels (QA-flag drops, fill
 // values, out-of-region cells) as null in the 2D `values` grid
 // (plot_tools._da_to_heatmap_payload). The "Valid values" stat must count

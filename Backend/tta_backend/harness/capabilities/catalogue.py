@@ -2,12 +2,23 @@
 from __future__ import annotations
 
 from tta_backend.harness.capabilities import explain
-from tta_backend.harness.capabilities.operations import compare, days, events, pair, profile, reduce
+from tta_backend.harness.capabilities.operations import compare, days, events, pair, profile, reduce, wind
 from tta_backend.harness.capabilities.operations import group as operations_group
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
 from tta_backend.harness.capabilities.render import maps, monitor_map, polygon_map, profiles, tables, timeseries
 from tta_backend.harness.capabilities.render import group as render_group
-from tta_backend.harness.capabilities.sources import airnow, areas, monitors, satellite, smoke
+from tta_backend.harness.capabilities.sources import (
+    airnow,
+    airnow_weather,
+    areas,
+    hrrr,
+    merra2,
+    monitors,
+    noaa_stations,
+    satellite,
+    smoke,
+    weather,
+)
 
 
 def build_registry() -> CapabilityRegistry:
@@ -18,6 +29,11 @@ def build_registry() -> CapabilityRegistry:
         monitors.GROUP,
         airnow.GROUP,
         smoke.GROUP,
+        weather.GROUP,
+        noaa_stations.GROUP,
+        airnow_weather.GROUP,
+        merra2.GROUP,
+        hrrr.GROUP,
         operations_group.GROUP,
         render_group.GROUP,
         explain.GROUP,
@@ -29,12 +45,18 @@ def build_registry() -> CapabilityRegistry:
         monitors.CAPABILITIES,
         airnow.CAPABILITIES,
         smoke.CAPABILITIES,
+        weather.CAPABILITIES,
+        noaa_stations.CAPABILITIES,
+        airnow_weather.CAPABILITIES,
+        merra2.CAPABILITIES,
+        hrrr.CAPABILITIES,
         reduce.CAPABILITIES,
         compare.CAPABILITIES,
         days.CAPABILITIES,
         events.CAPABILITIES,
         pair.CAPABILITIES,
         profile.CAPABILITIES,
+        wind.CAPABILITIES,
         maps.CAPABILITIES,
         monitor_map.CAPABILITIES,
         polygon_map.CAPABILITIES,

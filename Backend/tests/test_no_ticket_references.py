@@ -19,7 +19,7 @@ ROOTS = [
 SKIP = {REPO / "Backend" / "tta_backend" / "services" / "subagent_dispatch.py"}
 
 PATTERN = re.compile(
-    r"\bT\d{1,3}\b(?!:\d)"  # T52, but not ISO times like T00:00
+    r"\b(?!T850\b)T\d{1,3}\b(?!:\d)"  # T52, but not ISO times like T00:00 or MERRA-2's T850
     r"|\bD\d{1,2}[a-z]?\b"  # D14, D6a
     r"|\bPRD\b|\bPhase \d+|\bstory #\d+|\bFinding #\d+"
 )

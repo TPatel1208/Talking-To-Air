@@ -1,0 +1,22 @@
+{
+    "chunks": [
+        150,
+        150
+    ],
+    "compressor": {
+        "blocksize": 0,
+        "clevel": 9,
+        "cname": "lz4",
+        "id": "blosc",
+        "shuffle": 1
+    },
+    "dtype": "<f4",
+    "fill_value": -9999.0,
+    "filters": null,
+    "order": "C",
+    "shape": [
+        1059,
+        1799
+    ],
+    "zarr_format": 2
+}

@@ -126,6 +126,7 @@ class QuantityTextTests(unittest.TestCase):
         self.assertEqual(quantity_text("Ozone daily maximum 8-hour average, truncated to 3 decimals in ppm"),
                          "Ozone daily maximum 8-hour average")
         self.assertEqual(quantity_text("PM2.5 daily mean"), "PM2.5 daily mean")
+        self.assertEqual(quantity_text("temperature_850hpa"), "Temperature at 850 hPa")
 
     def test_a_snake_case_quantity_starts_its_sentence_in_capitals(self):
         chart = {"type": "heatmap", "provenance": {"sources": [source(quantity="smoke_extent")]}}

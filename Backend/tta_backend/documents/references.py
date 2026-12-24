@@ -28,6 +28,18 @@ FIXED_REFERENCES: Mapping[str, str] = {
         "Federal, state, local, and tribal air quality agencies and the U.S. EPA AirNow program. AirNow air quality "
         "data (preliminary). https://www.airnow.gov."
     ),
+    "AirNow weather": (
+        "Federal, state, local, and tribal air quality agencies and the U.S. EPA AirNow program. AirNow meteorological "
+        "data (preliminary). https://www.airnow.gov."
+    ),
+    "NOAA NCEI hourly stations": (
+        "NOAA National Centers for Environmental Information. Global Historical Climatology Network hourly (GHCNh). "
+        "https://www.ncei.noaa.gov/products/global-historical-climatology-network-hourly."
+    ),
+    "NOAA HRRR": (
+        "NOAA National Centers for Environmental Prediction. High-Resolution Rapid Refresh (HRRR) model analyses. "
+        "https://registry.opendata.aws/noaa-hrrr-pds/."
+    ),
     "NOAA HMS smoke": (
         "National Oceanic and Atmospheric Administration (NOAA). Hazard Mapping System Fire and Smoke Product. "
         "https://www.ospo.noaa.gov/products/land/hms.html."

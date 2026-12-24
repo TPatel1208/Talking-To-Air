@@ -1,5 +1,6 @@
-"""AirNow's public file products: the site list, the daily values and the
-reporting-area forecasts, kept in a shared on-disk store, and their parsers.
+"""AirNow's public file products: the site list, the daily values, the
+reporting-area forecasts and the hourly values, kept in a shared on-disk store,
+and their parsers.
 
 The files are public and fetched without a key, so the store is shared by every
 user. Each file is kept as AirNow served it, with a ``.json`` record beside it.
@@ -19,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, NamedTuple, TypeVar
 
 import httpx
 
@@ -42,6 +43,10 @@ SITE_LIST_HEADER = (
 )
 DAILY_COLUMNS = 13
 REPORTING_AREA_COLUMNS = 17
+HOURLY_COLUMNS = 9
+
+# The weather parameters read from the hourly files; other rows are not kept.
+WEATHER_PARAMETERS = frozenset({"TEMP", "DEWPOINT", "RHUM", "WS", "WD", "RWS", "RWD", "PRECIP", "SRAD"})
 
 # The daily statistic each pollutant's standard uses, upper-cased; the file's
 # labels are mixed case. The file has no NO2 value, and its SO2 value is a
@@ -76,6 +81,14 @@ _FORECAST_REFRESH = timedelta(minutes=30)
 _FORECAST_STALE_LIMIT = timedelta(hours=6)
 _PARSED_DAILY_KEPT = 8
 
+# AirNow rewrites an hour's file for the following 48 hours; a copy checked
+# this long after its hour is final.
+_HOURLY_FINAL_AFTER = timedelta(days=3)
+_HOURLY_RECHECK = timedelta(minutes=30)
+_HOURLY_NOT_PUBLISHED_FOR = timedelta(minutes=5)
+# Enough for the longest period one weather request reads.
+_PARSED_HOURLY_KEPT = 72
+
 # A file with more lines of the wrong column count than this share, and more
 # than one, is refused; fewer are skipped and counted.
 _MAX_MALFORMED_SHARE = 0.01
@@ -90,6 +103,11 @@ _STAGING_DIR = "staging"
 
 def daily_url(day: date) -> str:
     return f"{FILES_BASE_URL}/{day:%Y}/{day:%Y%m%d}/daily_data_v2.dat"
+
+
+def hourly_url(hour: datetime) -> str:
+    """The file of the hour beginning at ``hour``, which is in UTC."""
+    return f"{FILES_BASE_URL}/{hour:%Y}/{hour:%Y%m%d}/HourlyData_{hour:%Y%m%d%H}.dat"
 
 
 def pollutant_for(parameter: str) -> str | None:
@@ -118,6 +136,16 @@ class AirNowDailyNotPublished(RuntimeError):
     def __init__(self, day: date) -> None:
         super().__init__(f"AirNow has not published daily values for {day.isoformat()} yet")
         self.day = day
+
+
+class AirNowHourlyNotPublished(RuntimeError):
+    """AirNow has no hourly file for this hour (HTTP 404)."""
+
+    category = "no_data"
+
+    def __init__(self, hour: datetime) -> None:
+        super().__init__(f"AirNow has no hourly file for {hour:%Y-%m-%d %H:00} UTC")
+        self.hour = hour
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +239,17 @@ class ReportingAreaRow:
     action_day: bool | None
     discussion: str
     agency: str
+
+
+class HourlyRow(NamedTuple):
+    """One weather value from an hourly file. ``time`` is UTC and marks the
+    beginning of the measured hour; ``unit`` is the file's own label."""
+
+    time: datetime
+    aqsid: str
+    parameter: str
+    unit: str
+    value: float
 
 
 def _float(value: str) -> float | None:
@@ -341,6 +380,31 @@ def parse_reporting_areas(text: str) -> Parsed[ReportingAreaRow]:
             state=f[8], lat=lat, lon=lon, parameter=f[11], pollutant=pollutant_for(f[11]),
             aqi=_int(f[12]), category=f[13], action_day=_yes_no(f[14]), discussion=f[15], agency=f[16],
         ))
+    return Parsed(rows, skipped)
+
+
+def parse_hourly(text: str) -> Parsed[HourlyRow]:
+    """The weather rows of one hourly file, which has no header. Raises
+    AirNowFileInvalid when too many lines have the wrong column count. Rows of
+    other parameters and missing (-999) values are left out; rows without a
+    readable time or value are skipped."""
+    fields, skipped = _fields(_lines(text), HOURLY_COLUMNS)
+    rows: list[HourlyRow] = []
+    times: dict[tuple[str, str], datetime] = {}
+    for f in fields:
+        if f[5] not in WEATHER_PARAMETERS:
+            continue
+        try:
+            when = times.get((f[0], f[1]))
+            if when is None:
+                when = datetime.strptime(f"{f[0]} {f[1]}", "%m/%d/%y %H:%M").replace(tzinfo=timezone.utc)
+                times[(f[0], f[1])] = when
+            value = float(f[7])
+        except ValueError:
+            skipped += 1
+            continue
+        if value != _MISSING:
+            rows.append(HourlyRow(when, f[2], f[5], f[6], value))
     return Parsed(rows, skipped)
 
 
@@ -488,6 +552,10 @@ def _daily_spec(day: date) -> _FileSpec:
     return _FileSpec(f"daily/{day:%Y}/{day:%Y%m%d}.dat", daily_url(day), parse_daily)
 
 
+def _hourly_spec(hour: datetime) -> _FileSpec:
+    return _FileSpec(f"hourly/{hour:%Y}/{hour:%Y%m%d%H}.dat", hourly_url(hour), parse_hourly)
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -498,7 +566,7 @@ def _parse(spec: _FileSpec, content: bytes) -> _Rows:
 
 
 class AirNowFileStore:
-    """The three AirNow files under ``root``, capped at ``max_bytes``.
+    """The AirNow files under ``root``, capped at ``max_bytes``.
 
     One download per file runs at a time, under a per-file lock; requests that
     waited then find the fresh copy. Nothing is fetched on a schedule.
@@ -523,6 +591,8 @@ class AirNowFileStore:
         self._parsed: dict[str, _Rows] = {}
         self._parsed_daily: OrderedDict[str, _Rows] = OrderedDict()
         self._not_published_until: dict[date, datetime] = {}
+        self._parsed_hourly: OrderedDict[str, _Rows] = OrderedDict()
+        self._hour_not_published_until: dict[datetime, datetime] = {}
         # Rows the disk does not have, by relpath; at most _PARSED_DAILY_KEPT daily files.
         self._held: OrderedDict[str, _Held] = OrderedDict()
         self._layout_ready = False
@@ -584,6 +654,43 @@ class AirNowFileStore:
                     f"AirNow daily values for {day.isoformat()} could not be fetched: {exc.reason}"
                 ) from None
             self._not_published_until.pop(day, None)
+            return result
+
+    async def hourly(self, hour: datetime) -> FileResult[HourlyRow]:
+        """The weather rows of the hour beginning at ``hour`` (UTC). A copy
+        checked three or more days after its hour is final; a newer one is
+        checked again after 30 minutes. A failed refresh of a newer copy is
+        reported unavailable rather than served."""
+        hour = hour.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        spec = _hourly_spec(hour)
+        now = self._now()
+        if hour > now:
+            raise AirNowHourlyNotPublished(hour)
+        async with self._lock(spec.relpath):
+            now = self._now()
+            current = self._current(spec)
+            if current is not None and (
+                current.checked_at - hour >= _HOURLY_FINAL_AFTER or now - current.checked_at < _HOURLY_RECHECK
+            ):
+                served = await self._serve_current(spec, current)
+                if served is not None:
+                    return served
+                current = None
+            until = self._hour_not_published_until.get(hour)
+            if current is None and until is not None and now < until:
+                raise AirNowHourlyNotPublished(hour)
+            try:
+                result = await self._refresh(spec, self._copy(spec), now)
+            except _NotFound:
+                if current is None:
+                    self._hour_not_published_until[hour] = now + _HOURLY_NOT_PUBLISHED_FOR
+                    raise AirNowHourlyNotPublished(hour) from None
+                raise AirNowFileUnavailable(f"AirNow no longer serves the hourly file for {hour:%Y-%m-%d %H:00}") from None
+            except _RefreshFailed as exc:
+                raise AirNowFileUnavailable(
+                    f"AirNow's hourly file for {hour:%Y-%m-%d %H:00} could not be fetched: {exc.reason}"
+                ) from None
+            self._hour_not_published_until.pop(hour, None)
             return result
 
     async def reporting_areas(self) -> FileResult[ReportingAreaRow]:
@@ -692,26 +799,38 @@ class AirNowFileStore:
             raise AirNowFileInvalid("the kept copy does not match its recorded SHA-256")
         return _parse(spec, content)
 
-    def _remembered(self, relpath: str) -> _Rows | None:
+    def _series(self, relpath: str) -> tuple[OrderedDict[str, _Rows], int] | None:
+        """The bounded memory of a per-period file, or None for the others."""
         if relpath.startswith("daily/"):
-            entry = self._parsed_daily.get(relpath)
-            if entry is not None:
-                self._parsed_daily.move_to_end(relpath)
-            return entry
-        return self._parsed.get(relpath)
+            return self._parsed_daily, _PARSED_DAILY_KEPT
+        if relpath.startswith("hourly/"):
+            return self._parsed_hourly, _PARSED_HOURLY_KEPT
+        return None
+
+    def _remembered(self, relpath: str) -> _Rows | None:
+        series = self._series(relpath)
+        if series is None:
+            return self._parsed.get(relpath)
+        entry = series[0].get(relpath)
+        if entry is not None:
+            series[0].move_to_end(relpath)
+        return entry
 
     def _remember(self, relpath: str, rows: _Rows) -> None:
-        if relpath.startswith("daily/"):
-            self._parsed_daily[relpath] = rows
-            self._parsed_daily.move_to_end(relpath)
-            while len(self._parsed_daily) > _PARSED_DAILY_KEPT:
-                self._parsed_daily.popitem(last=False)
-        else:
+        series = self._series(relpath)
+        if series is None:
             self._parsed[relpath] = rows
+            return
+        kept, limit = series
+        kept[relpath] = rows
+        kept.move_to_end(relpath)
+        while len(kept) > limit:
+            kept.popitem(last=False)
 
     def _forget(self, relpath: str) -> None:
         self._parsed.pop(relpath, None)
         self._parsed_daily.pop(relpath, None)
+        self._parsed_hourly.pop(relpath, None)
 
     def _current(self, spec: _FileSpec) -> Provenance | None:
         """The file's newest provenance: rows held in memory, or the kept copy's record."""
@@ -733,9 +852,10 @@ class AirNowFileStore:
     def _hold(self, relpath: str, held: _Held) -> None:
         self._held[relpath] = held
         self._held.move_to_end(relpath)
-        daily = [key for key in self._held if key.startswith("daily/")]
-        for key in daily[: max(0, len(daily) - _PARSED_DAILY_KEPT)]:
-            del self._held[key]
+        for prefix, limit in (("daily/", _PARSED_DAILY_KEPT), ("hourly/", _PARSED_HOURLY_KEPT)):
+            same = [key for key in self._held if key.startswith(prefix)]
+            for key in same[: max(0, len(same) - limit)]:
+                del self._held[key]
 
     def _remove_copy_files(self, relpath: str) -> None:
         with self._disk_lock:
@@ -953,21 +1073,21 @@ class AirNowFileStore:
         return out
 
     def _make_room(self, relpath: str, incoming: int) -> tuple[bool, tuple[str, ...]]:
-        """Evict the least recently read daily files until ``incoming`` bytes
+        """Evict the least recently read daily and hourly files until ``incoming`` bytes
         fit under the cap beside everything else. The file being replaced is
         not counted and not evicted. Nothing is evicted when even evicting
-        every daily file would not make room. Returns whether it fits, and
+        every one of them would not make room. Returns whether it fits, and
         what was evicted; a file that could not be deleted is not counted."""
         replacing = {self._path(relpath), self._record_path(relpath)}
         kept = self._kept_files()
         total = sum(size for path, size in kept if path not in replacing)
         if total + incoming <= self._max_bytes:
             return True, ()
-        daily_root = self._root / "daily"
+        evictable = {self._root / "daily", self._root / "hourly"}
         sizes = dict(kept)
         candidates: list[tuple[int, str, int]] = []
         for path, size in kept:
-            if path.suffix != ".dat" or daily_root not in path.parents or path in replacing:
+            if path.suffix != ".dat" or evictable.isdisjoint(path.parents) or path in replacing:
                 continue
             try:
                 accessed = path.stat().st_mtime_ns
@@ -986,7 +1106,7 @@ class AirNowFileStore:
                 continue
             evicted.append(victim)
             total -= freed
-            logger.info("airnow_daily_evicted file=%s bytes=%s", victim, freed)
+            logger.info("airnow_file_evicted file=%s bytes=%s", victim, freed)
         return total + incoming <= self._max_bytes, tuple(evicted)
 
 
