@@ -6,6 +6,7 @@ provider class.
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Callable, Iterator
 from functools import cache
 from typing import Any
 
@@ -77,9 +78,44 @@ def build_chat_model(
 def _portkey_chat_class() -> Any:
     """The chat class portkey models are built with. Imported lazily so
     importing this module never imports a provider SDK."""
+    from langchain_core.outputs import ChatGenerationChunk
     from langchain_openai import ChatOpenAI
 
-    return ChatOpenAI
+    class PortkeyChat(ChatOpenAI):
+        """ChatOpenAI for the gateway, which may repeat a reply's usage on every streamed chunk."""
+
+        def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+            count = _usage_once()
+            for chunk in super()._stream(*args, **kwargs):
+                count(chunk)
+                yield chunk
+
+        async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+            count = _usage_once()
+            async for chunk in super()._astream(*args, **kwargs):
+                count(chunk)
+                yield chunk
+
+    return PortkeyChat
+
+
+def _usage_once() -> Callable[[Any], None]:
+    """Rewrites each chunk's usage of one stream to what it adds to the usage already seen, since
+    langchain sums the chunks and the gateway's counts are running totals."""
+    from langchain_core.messages.ai import add_usage, subtract_usage
+
+    seen: Any = None
+
+    def count(chunk: Any) -> None:
+        nonlocal seen
+        usage = getattr(chunk.message, "usage_metadata", None)
+        if not usage:
+            return
+        if seen is not None:
+            chunk.message.usage_metadata = subtract_usage(usage, seen)
+        seen = add_usage(seen, chunk.message.usage_metadata)
+
+    return count
 
 
 def _portkey_headers(settings: Settings, agent_type: str) -> dict[str, str]:

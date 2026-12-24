@@ -26,10 +26,11 @@ Each turn:
 
 Middleware, outermost first::
 
-    [summarisation, *resilience_middleware(choice), blank answers, meter, guard, context editing, unfinished calls, ledger]
+    [state keeper, *resilience_middleware(choice), blank answers, meter, guard, unfinished calls, ledger]
 
 The guard counts one model call per model turn. The last call the limit
-allows, and any call once the tool-call limit is spent, is made with
+allows, any call once the tool-call limit is spent, and any call after the
+model tried twice to answer a question only the user can, is made with
 tool_choice "none"; further tool calls are refused. It sits inside retry and
 fallback, so the error it records last is the one that leaves the agent
 when every model failed. Blank answers asks the model once more, in the
@@ -50,9 +51,6 @@ from urllib.parse import quote
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ClearToolUsesEdit,
-    ContextEditingMiddleware,
-    SummarizationMiddleware,
     hook_config,
 )
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
@@ -70,6 +68,7 @@ from tta_backend.harness.specialists.prompt import date_preamble
 from tta_backend.harness.jobs import JobState, check_waiting
 from tta_backend.harness.knowledge import NoteCatalogue
 from tta_backend.harness.models import (
+    CACHE_BOUNDARY,
     DEFAULT_BACKOFF,
     Backoff,
     ModelChoice,
@@ -92,6 +91,7 @@ from tta_backend.harness.supervisor.answer import (
 )
 from tta_backend.harness.supervisor.index import supervisor_index
 from tta_backend.harness.supervisor.prompt import supervisor_prompt
+from tta_backend.harness.supervisor.state import SUMMARY_SOURCE, StateKeeper
 from tta_backend.harness.supervisor.tools import TurnTools, latest_runnable, tool_schemas
 from tta_backend.harness.trace import RunNotFound
 from tta_backend.harness.workflows.loader import WorkflowCatalogue
@@ -113,8 +113,9 @@ logger = logging.getLogger(__name__)
 AGENT_NAME = "supervisor"
 # Marks the injected ledger message, which is never part of the saved state.
 LEDGER_SOURCE = "ledger"
-SUMMARY_SOURCE = "summarization"
 NUDGE_SOURCE = "blank_answer"
+# Tries at answering a question only the user can, after which the turn gets no more tools.
+MAX_SELF_ANSWERS = 2
 # The trace step of the numbers check, an ``agent`` entry on the turn's lookup run.
 NUMBERS_STEP = "supervisor.numbers_check"
 
@@ -147,24 +148,20 @@ class SupervisorLimits:
 
     model_calls: int = 6
     tool_calls: int = 4
-    # The trigger also reads the prompt size the provider reported, which
-    # includes the system prompt and tools (about 6k tokens), so it sits well
-    # above what a summary keeps: one summary then lasts several turns instead
-    # of running again before the next call and resetting the prompt cache.
+    # Nothing else edits older messages: any change to them makes the prompt cache miss from there on.
+    # Sizes of the saved messages alone. The gap between the two is what the
+    # conversation can grow by before older messages are replaced again, which
+    # resets the prompt cache.
     summarise_above_tokens: int = 20_000
     keep_tokens: int = 6_000
-    clear_tool_results_above_tokens: int = 8_000
-    keep_tool_results: int = 3
 
     def __post_init__(self) -> None:
         if self.model_calls < 1 or self.tool_calls < 1:
             raise ValueError("model_calls and tool_calls are at least 1")
-        if min(self.summarise_above_tokens, self.keep_tokens, self.clear_tool_results_above_tokens) < 1:
+        if min(self.summarise_above_tokens, self.keep_tokens) < 1:
             raise ValueError("token thresholds and keep_tokens are at least 1")
         if self.keep_tokens >= self.summarise_above_tokens:
             raise ValueError("keep_tokens is below summarise_above_tokens")
-        if self.keep_tool_results < 0:
-            raise ValueError("keep_tool_results is at least 0")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -177,6 +174,8 @@ class Turn:
     results: tuple[Result, ...]
     # Those results' runs, then the turn's lookup run, if any.
     run_ids: tuple[str, ...]
+    # Results of earlier runs the model read back, which the turn did not produce.
+    recalled: tuple[Result, ...] = ()
     followups: tuple[str, ...]
     # Connectors whose service was down when work needing them was refused.
     unavailable: tuple[str, ...] = ()
@@ -266,30 +265,14 @@ def _with_ledger(messages: Sequence[AnyMessage], ledger: HumanMessage) -> list[A
     return [*messages, ledger]
 
 
-class ChargedSummarization(SummarizationMiddleware):
-    """Summarisation whose model calls are charged to the summary step."""
-
-    @property
-    def name(self) -> str:
-        # The graph node keeps the parent's name, so saved checkpoints still resume.
-        return SummarizationMiddleware.__name__
-
-    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        with llm_step("summary"):
-            return super().before_model(state, runtime)
-
-    async def abefore_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        with llm_step("summary"):
-            return await super().abefore_model(state, runtime)
-
-
 class LedgerMiddleware(AgentMiddleware[Any, Any, Any]):
     """Puts the rendered ledger before the newest user message of each model
-    call. It changes only the request, so the saved state never holds it."""
+    call. It changes only the request, so the saved state never holds it, and
+    marks where the part of the prompt that stays the same between turns ends."""
 
     def __init__(self, rendered: str) -> None:
         super().__init__()
-        self._message = HumanMessage(content=rendered, additional_kwargs={"lc_source": LEDGER_SOURCE})
+        self._message = HumanMessage(content=rendered, additional_kwargs={"lc_source": LEDGER_SOURCE, CACHE_BOUNDARY: True})
 
     def wrap_model_call(
         self, request: ModelRequest[Any], handler: Callable[[ModelRequest[Any]], ModelResponse[Any]]
@@ -330,12 +313,14 @@ class TurnGuard(AgentMiddleware[Any, Any, Any]):
 
     The last model call the limit allows, and any call once the tool calls
     are spent, is made with tool_choice "none" and answered from its text
-    alone. ``limited`` is set when the last allowed call still wanted tools.
+    alone, and so is any call once ``answer_now`` says so. ``limited`` is set
+    when the last allowed call still wanted tools.
     """
 
-    def __init__(self, limits: SupervisorLimits) -> None:
+    def __init__(self, limits: SupervisorLimits, answer_now: Callable[[], bool] = lambda: False) -> None:
         super().__init__()
         self._limits = limits
+        self._answer_now = answer_now
         self.model_turns = 0
         self.tool_calls = 0
         self.limited = False
@@ -353,7 +338,7 @@ class TurnGuard(AgentMiddleware[Any, Any, Any]):
         self, request: ModelRequest[Any], handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]]
     ) -> ModelResponse[Any]:
         last_call = self.model_turns >= self._limits.model_calls
-        answer_now = last_call or self.tool_calls >= self._limits.tool_calls
+        answer_now = last_call or self.tool_calls >= self._limits.tool_calls or self._answer_now()
         if answer_now:
             request = request.override(tool_choice="none")
         try:
@@ -662,18 +647,13 @@ class Supervisor:
         summary = self._models.for_role("agent_step") or choice
         limits = self._limits
         middleware: list[AgentMiddleware[Any, Any, Any]] = [
-            ChargedSummarization(
-                summary.model,
-                trigger=("tokens", limits.summarise_above_tokens),
-                keep=("tokens", limits.keep_tokens),
+            StateKeeper(
+                summary.model, above_tokens=limits.summarise_above_tokens, keep_tokens=limits.keep_tokens,
             ),
             *resilience_middleware(choice, backoff=self._backoff),
             BlankAnswers(guard, limits.model_calls),
             meter,
             guard,
-            ContextEditingMiddleware(edits=[ClearToolUsesEdit(
-                trigger=limits.clear_tool_results_above_tokens, keep=limits.keep_tool_results,
-            )]),
             UnfinishedCalls(),
             LedgerMiddleware(ledger),
         ]
@@ -735,10 +715,10 @@ class Supervisor:
         user_id = context.identity.user_id
 
         async def sources() -> list[str]:
-            return await data_sources(context.storage.handles, user_id, tools.results)
+            return await data_sources(context.storage.handles, user_id, [*tools.results, *tools.recalled])
 
-        stream = AnswerStream(context, sources, lambda: bool(tools.results))
-        guard = TurnGuard(self._limits)
+        stream = AnswerStream(context, sources, lambda: bool(tools.results or tools.recalled))
+        guard = TurnGuard(self._limits, lambda: tools.self_answers >= MAX_SELF_ANSWERS)
         choice = self._models.for_role("supervisor")
         meter = UsageMeter(choice) if choice is not None else None
         status: TurnStatus = "answered"
@@ -758,11 +738,13 @@ class Supervisor:
             raise
         if wording is None and not clean_prose(prose).strip() and not any(r.question for r in tools.results):
             wording = BLANK_WORDING
-        unmatched = unmatched_numbers(prose, tools.results, message)
+        unmatched = unmatched_numbers(prose, [*tools.results, *tools.recalled], message)
         if unmatched:
             await self._record_numbers(tools, unmatched)
         lookup = await tools.close()
-        shown = [*tools.results, *([lookup] if lookup is not None else [])]
+        # An earlier run's notes and gaps belong with its values; its question or failure was told in its own turn.
+        recalled = [r.model_copy(update={"question": None, "reason": None}) for r in tools.recalled]
+        shown = [*tools.results, *recalled, *([lookup] if lookup is not None else [])]
         tail = "\n\n".join(part for part in (wording, appended(shown, tools.unavailable)) if part)
         await stream.finish(tail)
         text = turn_text(await sources(), prose, wording, shown, tools.unavailable)
@@ -939,6 +921,7 @@ class Supervisor:
         return Turn(
             text=text,
             results=results,
+            recalled=tuple(tools.recalled),
             run_ids=tuple(dict.fromkeys(run_ids)),
             followups=tuple(dict.fromkeys(f for r in results for f in r.followups))[:MAX_FOLLOWUPS],
             unavailable=tuple(tools.unavailable),

@@ -355,7 +355,9 @@ class RewriteJobs:
             turn = await supervisor.turn(
                 context, build_env, earthdata, message, thread=f"rewrite/{job.id}", gathering=True,
             )
-            run_ids = list(dict.fromkeys(result.trace_id for result in turn.results))
+            # A finished run it only read back holds data for the section as much as one it started.
+            read = [result for result in turn.recalled if result.status == "done"]
+            run_ids = list(dict.fromkeys(result.trace_id for result in (*turn.results, *read)))
             if turn.status != "answered":
                 notes.append(NOTHING_FETCHED)
             job = await store.update_rewrite(user_id, job.id, "fetching", run_ids=run_ids)

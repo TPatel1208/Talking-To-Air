@@ -38,6 +38,9 @@ TRANSIENT_HTTP_ERRORS = {
     "httpcore": frozenset({"TimeoutException", "NetworkError", "RemoteProtocolError"}),
 }
 CACHE_CONTROL = {"type": "ephemeral"}
+# Set in a message's ``additional_kwargs`` when its text changes from turn to turn: a host that marks
+# the conversation for the prompt cache also marks it just before this message.
+CACHE_BOUNDARY = "cache_boundary"
 
 
 @dataclass(frozen=True)

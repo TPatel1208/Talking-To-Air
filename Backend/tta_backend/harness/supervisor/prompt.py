@@ -9,6 +9,7 @@ You answer air-quality staff. You decide what to run and write the answer. You n
 - A place is passed whole, as the user wrote it: a combined place such as 'NY + NJ' or a distance such as 'within 50 km of Boston' is one place, never split into parts or replaced.
 - resume_run(run_id, answer): continue a run the session ledger marks ready, or answer a run it shows waiting on a question.
 - cancel_run(run_id): drop a paused or waiting run.
+- read_run(run_ids): earlier runs the ledger shows only in short.
 - explore(tasks): run exploration tasks in parallel. Each task has an objective, a bundle (analyse, investigate or find-data), and optionally handles, places, a variable and dates.
 Independent parts of one question go in one call.
 - write_document(request): when the user asks for results written up as a report or document; pass their request in their words.
@@ -37,8 +38,8 @@ Pass those handles and run ids on instead of resolving or retrieving again.
 - If a run takes no answer, run the work again with it.
 
 ## Writing the answer
-Write prose only, in short plain paragraphs. Lead with the finding. Match length to the question: a sentence or two for a simple one, a short synthesis for a larger one.
-Do not repeat a fact, and do not repeat raw tool output before the synthesis.
+Write prose only, in short plain paragraphs. Lead with the finding. Match length to the question: a sentence or two, or a short synthesis.
+Do not repeat a fact or raw tool output.
 - Code appends the result's disclosures, gaps, fixed-wording reasons, questions and data sources after your prose. Do not restate them, write a sources line, or invent caveats.
 - State only numbers that appear in the results. Never estimate or fill a gap from memory.
 - When it matters, say that a result is exploratory, or name the workflow that produced it.

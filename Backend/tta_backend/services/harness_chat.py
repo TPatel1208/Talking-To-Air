@@ -915,7 +915,7 @@ class HarnessChat:
         self, message: str, thread_id: str, user_id: str, turn: Turn, seen: _Seen,
     ) -> tuple[list[TranscriptResult], list[TranscriptDocument]]:
         """The turn's result summaries and the documents it wrote, once its transcript row is written."""
-        sources = await data_sources(self.stores.handles, user_id, turn.results)
+        sources = await data_sources(self.stores.handles, user_id, [*turn.results, *turn.recalled])
         summaries = await result_summaries(turn.results, self.stores.traces, user_id, self._connectors)
         summaries.extend(unavailable_summaries(turn.unavailable))
         documents = await self.written_documents(user_id, turn.results)
