@@ -26,13 +26,15 @@ Each turn:
 
 Middleware, outermost first::
 
-    [summarisation, *resilience_middleware(choice), meter, guard, context editing, unfinished calls, ledger]
+    [summarisation, *resilience_middleware(choice), blank answers, meter, guard, context editing, unfinished calls, ledger]
 
 The guard counts one model call per model turn. The last call the limit
 allows, and any call once the tool-call limit is spent, is made with
 tool_choice "none"; further tool calls are refused. It sits inside retry and
 fallback, so the error it records last is the one that leaves the agent
-when every model failed. Unfinished calls answers, in the request only, a
+when every model failed. Blank answers asks the model once more, in the
+request only, when it answered with neither text nor a tool call; a turn
+still without prose says so in fixed wording. Unfinished calls answers, in the request only, a
 tool call an interrupted turn left without a result.
 """
 from __future__ import annotations
@@ -63,6 +65,7 @@ from langgraph.types import Command
 
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
 from tta_backend.harness.context.ledger import Ledger, build_ledger, render_ledger
+from tta_backend.harness.specialists.explore import resume_exploration
 from tta_backend.harness.specialists.prompt import date_preamble
 from tta_backend.harness.jobs import JobState, check_waiting
 from tta_backend.harness.knowledge import NoteCatalogue
@@ -111,12 +114,15 @@ AGENT_NAME = "supervisor"
 # Marks the injected ledger message, which is never part of the saved state.
 LEDGER_SOURCE = "ledger"
 SUMMARY_SOURCE = "summarization"
+NUDGE_SOURCE = "blank_answer"
 # The trace step of the numbers check, an ``agent`` entry on the turn's lookup run.
 NUMBERS_STEP = "supervisor.numbers_check"
 
 LIMIT_WORDING = "This answer stopped at the limit of {limit} model calls for one turn; it reports only what had finished."
 FAILED_WORDING = "The language model could not be reached, so this answer was not finished; what had already run is kept."
 INTERNAL_WORDING = "The answer stopped on an internal error; what had already run is kept."
+BLANK_WORDING = "No answer was written for this message. Send it again, or ask it another way."
+WRITE_NOW = "Your last reply was empty. Write the answer to the user's message now, saying plainly what could not be done."
 UNFINISHED_CALL = "This call did not finish."
 TOOL_LIMIT = "The limit of {limit} tool calls for this turn is reached, so this call was not run. Answer from what you have."
 # An answer from the app's question control for a question no longer waiting.
@@ -247,11 +253,15 @@ def turn_context(context: RunContext, ledger: Ledger) -> str:
     return f"{date_preamble(context.clock.today())}\n\n{render_ledger(ledger)}"
 
 
+# Human messages the app wrote, not the user.
+_NOT_THE_USER = frozenset({SUMMARY_SOURCE, NUDGE_SOURCE})
+
+
 def _with_ledger(messages: Sequence[AnyMessage], ledger: HumanMessage) -> list[AnyMessage]:
     """``messages`` with ``ledger`` just before the newest user message."""
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") != SUMMARY_SOURCE:
+        if isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") not in _NOT_THE_USER:
             return [*messages[:index], ledger, *messages[index:]]
     return [*messages, ledger]
 
@@ -374,11 +384,39 @@ class TurnGuard(AgentMiddleware[Any, Any, Any]):
         return await handler(request)
 
 
-def _wants_tools(response: Any) -> bool:
+def _response_messages(response: Any) -> list[Any]:
     if isinstance(response, ExtendedModelResponse):
         response = response.model_response
-    messages = response.result if isinstance(response, ModelResponse) else [response]
-    return any(isinstance(m, AIMessage) and m.tool_calls for m in messages)
+    return list(response.result) if isinstance(response, ModelResponse) else [response]
+
+
+def _wants_tools(response: Any) -> bool:
+    return any(isinstance(m, AIMessage) and m.tool_calls for m in _response_messages(response))
+
+
+def _blank(response: Any) -> bool:
+    return not any(isinstance(m, AIMessage) and (m.tool_calls or m.text.strip()) for m in _response_messages(response))
+
+
+class BlankAnswers(AgentMiddleware[Any, Any, Any]):
+    """Asks the model once more when it answered with neither text nor a tool call,
+    unless the turn is at its model-call limit."""
+
+    def __init__(self, guard: TurnGuard, limit: int) -> None:
+        super().__init__()
+        self._guard = guard
+        self._limit = limit
+
+    async def awrap_model_call(
+        self, request: ModelRequest[Any], handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]]
+    ) -> ModelResponse[Any]:
+        response = await handler(request)
+        if self._guard.model_turns >= self._limit or not _blank(response):
+            return response
+        self._guard.model_turns += 1
+        logger.warning("the supervisor model answered with nothing; asking once more")
+        nudge = HumanMessage(content=WRITE_NOW, additional_kwargs={"lc_source": NUDGE_SOURCE})
+        return await handler(request.override(messages=[*request.messages, nudge]))
 
 
 def _answered(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
@@ -630,6 +668,7 @@ class Supervisor:
                 keep=("tokens", limits.keep_tokens),
             ),
             *resilience_middleware(choice, backoff=self._backoff),
+            BlankAnswers(guard, limits.model_calls),
             meter,
             guard,
             ContextEditingMiddleware(edits=[ClearToolUsesEdit(
@@ -717,6 +756,8 @@ class Supervisor:
         except asyncio.CancelledError:
             await asyncio.shield(tools.close())
             raise
+        if wording is None and not clean_prose(prose).strip() and not any(r.question for r in tools.results):
+            wording = BLANK_WORDING
         unmatched = unmatched_numbers(prose, tools.results, message)
         if unmatched:
             await self._record_numbers(tools, unmatched)
@@ -833,6 +874,11 @@ class Supervisor:
             if await is_document_run(context, run.id):
                 return await resume_document(
                     context, build_env, run.id, answer.value, step=answer.step, backoff=self._backoff,
+                )
+            if run.mode.workflow is None:
+                return await resume_exploration(
+                    context, build_env, run.id, answer.value, step=answer.step, registry=self._capabilities,
+                    notes=self._notes, limits=self._explore_limits, backoff=self._backoff,
                 )
             return await self._runner.resume(await build_env(context, run.id), answer.value, step=answer.step)
         except BadAnswer as bad:

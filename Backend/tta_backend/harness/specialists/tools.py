@@ -8,7 +8,8 @@ task instead of returning to the model: a question for the user
 raise ``TaskStop``.
 
 Some calls are refused before ``invoke`` with a fixed result: one naming a
-handle outside the task, one setting a workflow-only parameter, and one
+handle outside the task, one setting a parameter only a workflow or the
+user's answer sets, and one
 repeating a call that already failed, came back insufficient_evidence or was
 refused for a foreign handle in the task, until a success of that call. A
 refused call writes no trace entry.
@@ -16,6 +17,7 @@ refused call writes no trace entry.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -29,13 +31,14 @@ from tta_backend.harness.capabilities.definition import Capability
 from tta_backend.harness.capabilities.failures import JobStillRunning
 from tta_backend.harness.capabilities.instruments import explore_refusal
 from tta_backend.harness.capabilities.invoke import invoke
-from tta_backend.harness.capabilities.result import CapabilityResult
+from tta_backend.harness.capabilities.result import CapabilityResult, Question
 from tta_backend.harness.handles.model import is_handle_id
 from tta_backend.harness.knowledge import Note, NoteCatalogue
 from tta_backend.harness.run_context import RunEnv
 from tta_backend.harness.specialists.prompt import note_text, notes_in_play
 from tta_backend.harness.specialists.state import TaskState
 from tta_backend.harness.trace import FailureCategory, StepFailure
+from tta_backend.harness.workflows.answers import CONFIRMED, capability_rule, question_payload
 
 # What providers accept as a tool name.
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -43,6 +46,9 @@ TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 RESERVED_PARAMS = frozenset({"config", "run_manager"})
 # Parameters only the workflow runner sets; specialists never see or set them.
 WORKFLOW_ONLY_PARAMS = frozenset({"approved"})
+# Parameters only the user's answer to a question sets, applied by code; specialists never see or set them.
+USER_ONLY_PARAMS = frozenset({CONFIRMED})
+HIDDEN_PARAMS = WORKFLOW_ONLY_PARAMS | USER_ONLY_PARAMS
 
 _F = FailureCategory
 # Whether retrying can help after a failure of each category. For
@@ -71,6 +77,7 @@ FOREIGN_CATEGORY = "foreign_handle"
 FOREIGN_HANDLE = "Handle {handle} isn't part of this task; use a handle the task gave you or one a call returned."
 FOREIGN_VALUE = "A value given for {param} isn't a handle of this task; use a handle the task gave you or one a call returned."
 WORKFLOW_PARAM = "{param} is set only by validated workflows; call {tool} again without it."
+USER_PARAM = "{param} is set only by the user's own answer; call {tool} without it and the user is asked when needed."
 REPEATED_CALL = (
     "This exact call already failed in this task with {category}; it will fail the same way. "
     "Change the request or answer with what you have."
@@ -137,7 +144,7 @@ def tool_name(capability: Capability[Any]) -> str:
 
 
 def tool_schema(capability: Capability[Any]) -> dict[str, Any]:
-    """The capability's JSON schema without its workflow-only parameters, with
+    """The capability's JSON schema without the parameters only a workflow or the user sets, with
     each handle parameter's kinds said in its description.
 
     ``x-handle-kinds`` is moved into the description, since some providers
@@ -145,10 +152,10 @@ def tool_schema(capability: Capability[Any]) -> dict[str, Any]:
     """
     schema = copy.deepcopy(capability.schema())
     properties = schema.get("properties", {})
-    for name in WORKFLOW_ONLY_PARAMS & set(properties):
+    for name in HIDDEN_PARAMS & set(properties):
         del properties[name]
     if "required" in schema:
-        schema["required"] = [name for name in schema["required"] if name not in WORKFLOW_ONLY_PARAMS]
+        schema["required"] = [name for name in schema["required"] if name not in HIDDEN_PARAMS]
     for name, kinds in capability.handle_params.items():
         prop = properties[name]
         prop.pop("x-handle-kinds", None)
@@ -223,7 +230,7 @@ class Caller:
         if result.status == "needs_input":
             # As for a job still running, calls made in the same turn may still finish and keep their handles.
             assert result.question is not None
-            question = result.question.model_dump(mode="json")
+            question = _question(self._env.run_id, capability, params, result.question)
             raise TaskStop("needs_input", QUESTION_REASON.format(name=capability.name), question)
         pollutant = params.get("pollutant") if "pollutant" in capability.params.model_fields else None
         found = notes_in_play(
@@ -271,9 +278,16 @@ class Caller:
         workflow_only = sorted(WORKFLOW_ONLY_PARAMS & set(params))
         if workflow_only:
             return self._refused(WORKFLOW_PARAM.format(param=workflow_only[0], tool=tool_name(capability)))
+        user_only = sorted(USER_ONLY_PARAMS & set(params))
+        if user_only:
+            return self._refused(USER_PARAM.format(param=user_only[0], tool=tool_name(capability)))
         other = explore_refusal(capability.name, params, self._instruments)
         if other is not None:
             return self._refused(other)
+        return await self.shown(capability, params)
+
+    async def shown(self, capability: Capability[Any], params: Mapping[str, Any]) -> str:
+        """The JSON the model sees for a call code already allowed; ``TaskStop`` ends the task instead."""
         key = call_key(capability, params)
         repeat = self._repeat(capability, key)
         if repeat is not None:
@@ -296,6 +310,24 @@ class Caller:
         return _dumps(view)
 
 
+def question_step(capability: Capability[Any], params: Mapping[str, Any]) -> str:
+    """The step a question of this call is answered under. It differs for each call, so an
+    answer to one question never answers a later one of the same capability."""
+    return f"{capability.name}.q{hashlib.sha256(call_key(capability, params).encode()).hexdigest()[:8]}"
+
+
+def _question(
+    run_id: str, capability: Capability[Any], params: Mapping[str, Any], question: Question
+) -> dict[str, Any]:
+    """The question as the result carries it; one whose answer code can pass back to the
+    capability also names the run and the step it is answered under."""
+    if capability_rule(capability, question) is None:
+        return question.model_dump(mode="json")
+    return question_payload(
+        run_id, question_step(capability, params), question.kind, question.prompt, options=question.options, items=question.items,
+    )
+
+
 def _names(value: Any, handle: str) -> bool:
     return value == handle or (isinstance(value, list | tuple) and handle in value)
 
@@ -308,9 +340,9 @@ def capability_tool(capability: Capability[Any], caller: Caller) -> BaseTool:
     reserved = RESERVED_PARAMS & set(fields)
     if reserved:
         raise ValueError(f"{capability.name} has parameters a tool cannot receive: {sorted(reserved)}")
-    hidden = sorted(name for name in WORKFLOW_ONLY_PARAMS & set(fields) if fields[name].is_required())
+    hidden = sorted(name for name in HIDDEN_PARAMS & set(fields) if fields[name].is_required())
     if hidden:
-        raise ValueError(f"{capability.name} requires workflow-only parameters: {hidden}")
+        raise ValueError(f"{capability.name} requires workflow-only or user-only parameters: {hidden}")
 
     async def run(**params: Any) -> str:
         return await caller.tool_result(capability, params)

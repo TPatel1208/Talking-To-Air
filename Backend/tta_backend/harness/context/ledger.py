@@ -155,7 +155,8 @@ class LedgerOpenRun:
     """A run that is not done, with what its result says it is waiting for.
 
     ``job_state`` is set for a waiting run only. ``workflow`` says whether it
-    is a workflow run, which can be resumed, or an exploration, which cannot.
+    is a workflow run, which can be resumed once its jobs are ready, or an
+    exploration, which can be resumed only with the answer to its question.
     ``document`` marks a document run, which is resumed with the reply to its outline.
     """
 
@@ -578,10 +579,9 @@ def _outline_text(question: dict[str, Any]) -> list[str]:
 
 
 def _answer_advice(run: LedgerOpenRun) -> str | None:
-    """How to answer a workflow or document run paused on a question; None for any other run."""
+    """How to answer a run paused on a question that takes an answer; None for any other run."""
     question = run.question
-    resumable = run.workflow or run.document
-    if run.status != "needs_input" or not resumable or question is None or not answerable(question, run.run_id):
+    if run.status != "needs_input" or question is None or not answerable(question, run.run_id):
         return None
     if run.document:
         return DOCUMENT_ADVICE.format(run_id=run.run_id, write=_write_option(question))

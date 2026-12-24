@@ -20,6 +20,11 @@ For one task:
 
 A task that fails never fails another.
 
+A task that ended ``needs_input`` on a question whose answer code can pass
+back is continued by ``resume_exploration``, under the same run: the paused
+call runs again with the answer before the model is called, and the model
+starts from that call's result and the handles the run already had.
+
 Each task's result is saved to the results store before its run is finished,
 so a reader never sees a finished run without one. A result that cannot be
 saved is logged as an error and still returned, and the run still finished.
@@ -41,19 +46,21 @@ from langgraph.errors import GraphBubbleUp
 
 from tta_backend.harness.capabilities import failures
 from tta_backend.harness.capabilities.definition import Capability
-from tta_backend.harness.capabilities.registry import CapabilityRegistry, Group
+from tta_backend.harness.capabilities.registry import CapabilityRegistry, Group, UnknownCapability
+from tta_backend.harness.capabilities.result import Question
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.knowledge import NoteCatalogue
 from tta_backend.harness.models import DEFAULT_BACKOFF, Backoff, ModelChoice, Usage
 from tta_backend.harness.results import Finding, Mode, Result, ResultStatus
+from tta_backend.harness.results_store import ResultNotFound
 from tta_backend.harness.run_context import RunContext, RunEnv, report_finished, source_name
 from tta_backend.harness.specialists.answer import Answer, AnswerGuard, accepted, salvage, to_finding
 from tta_backend.harness.specialists.builder import build_specialist
 from tta_backend.harness.specialists.bundles import get_bundle
-from tta_backend.harness.specialists.prompt import notes_in_play, system_prompt, task_message
+from tta_backend.harness.specialists.prompt import answered_message, notes_in_play, system_prompt, task_message
 from tta_backend.harness.specialists.state import TaskState, scalar_value
 from tta_backend.harness.specialists.task import ExploreLimits, ExploreTask
-from tta_backend.harness.specialists.tools import Caller, TaskStop, capability_tools
+from tta_backend.harness.specialists.tools import Caller, TaskStop, capability_tools, question_step, tool_name
 from tta_backend.harness.trace import (
     EXPLORE_ENTRY_STATUS,
     FailureCategory,
@@ -61,7 +68,23 @@ from tta_backend.harness.trace import (
     Run,
     RunClosed,
     StepFailure,
+    TraceEntry,
     new_run_id,
+)
+from tta_backend.harness.workflows.answers import (
+    AnswerRejected,
+    answerable,
+    apply_rule,
+    capability_rule,
+    check_answer,
+)
+from tta_backend.harness.workflows.runner import (
+    ANSWER_REQUIRED,
+    NOT_ASKING_STEP,
+    AnswerRequired,
+    BadAnswer,
+    NotAsking,
+    RunNotResumable,
 )
 from tta_backend.infrastructure.llm_usage import llm_step
 
@@ -73,6 +96,8 @@ RESOLVE = "sources.areas.resolve"
 # The stage of a task's progress lines that name its objective and bundle: first
 # queued, then again when it starts.
 EXPLORE_STAGE = "explore"
+# The entry input naming the instruments the user's message named.
+INSTRUMENTS = "instruments"
 # Bundles whose tasks carry on with a place that could not be resolved.
 PLACES_AS_TEXT = frozenset({"find-data"})
 UNRESOLVED_DISCLOSURE = "'{place}' could not be resolved to an area, so it was not used as one."
@@ -92,6 +117,7 @@ UNKNOWN_HANDLE = "This exploration was given a handle that does not exist."
 INPUTS_UNRECORDABLE = "This exploration's inputs are too large to record."
 INTERNAL_REASON = "The exploration stopped on an internal error."
 CANCELLED_REASON = "The exploration was cancelled."
+ANSWER_STOPPED = "The request was not confirmed, so the exploration stopped; ask for a smaller area or fewer dates."
 NO_SUMMARY = "The specialist reported findings but no summary of them."
 
 
@@ -111,6 +137,20 @@ class _Outcome:
     @classmethod
     def failed(cls, category: FailureCategory, reason: str, **kw: Any) -> _Outcome:
         return cls(status="failed", reason=reason, category=category, **kw)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Answered:
+    """The call a task paused on, the user's checked answer, and what the run had when it paused."""
+
+    capability: Capability[Any]
+    params: dict[str, Any]
+    kind: str
+    prompt: str
+    answer: Any
+    # The parameters the answer sets; None when the answer stops the task.
+    applied: dict[str, Any] | None
+    saved: Result
 
 
 class _TaskFailed(StepFailure):
@@ -171,8 +211,12 @@ class _Task:
         limits: ExploreLimits,
         backoff: Backoff,
         instruments: tuple[str, ...] = (),
+        answered: _Answered | None = None,
     ) -> None:
         self.env = env
+        self.answered = answered
+        # What the paused call returned once it ran again, as the model reads it.
+        self.answer_note: str | None = None
         self.task = task
         # Instruments the user's message names; the task's satellite calls must use one of them.
         self.instruments = instruments
@@ -186,7 +230,11 @@ class _Task:
 
     async def run(self) -> _Outcome:
         """The task's outcome, with its explore entry recorded."""
-        params = {"objective": self.task.objective, "bundle": self.task.bundle, "inputs": self.task.inputs()}
+        inputs = self.task.inputs()
+        if self.instruments:
+            # Kept so the run is still held to them when it is resumed.
+            inputs[INSTRUMENTS] = list(self.instruments)
+        params = {"objective": self.task.objective, "bundle": self.task.bundle, "inputs": inputs}
         self.env.context.events.progress(
             f"Exploring: {self.task.objective}", stage=EXPLORE_STAGE,
             detail={"objective": self.task.objective, "bundle": self.task.bundle}, run_id=self.env.run_id,
@@ -198,7 +246,7 @@ class _Task:
                 entered = True
                 outcome = await self._work(scope.seq)
                 result = _entry_result(outcome)
-                if outcome.status == "failed":
+                if outcome.status in ("failed", "cancelled"):
                     assert outcome.category is not None and outcome.reason is not None
                     raise _TaskFailed(outcome.category, outcome.reason, result=result)
                 scope.status = EXPLORE_ENTRY_STATUS[outcome.status]
@@ -221,7 +269,10 @@ class _Task:
             return _Outcome.failed(missing.category, missing.reason)
         caller = Caller(self.env, self.state, self.notes, seq, instruments=self.instruments)
         with llm_step("explore"):
-            stopped = await self._prepare(caller, choice)
+            stopped = await (
+                self._prepare(caller, choice) if self.answered is None
+                else self._take_answer(caller, choice, self.answered, seq)
+            )
             if stopped is not None:
                 return stopped
             return await self._explore(caller, choice)
@@ -251,6 +302,35 @@ class _Task:
                 record = self.state.record(called.result.handle)
                 assert record is not None
                 self.state.add_input(record)
+        return None
+
+    async def _take_answer(
+        self, caller: Caller, choice: ModelChoice, answered: _Answered, seq: int
+    ) -> _Outcome | None:
+        """Restore what the run had, record the answer and run the paused call with it; an outcome when that ends the task."""
+        saved, capability = answered.saved, answered.capability
+        user = self.env.context.identity.user_id
+        for handle in saved.handles:
+            try:
+                self.state.add_input(await self.env.resolver.get(user, handle))
+            except HandleError:
+                continue
+        self.state.restore(saved.disclosures, saved.charts)
+        self.unresolved = [p for p in self.task.places if UNRESOLVED_DISCLOSURE.format(place=p) in saved.disclosures]
+        async with self.env.recorder.step(
+            kind="ask", capability=capability.name, params={"kind": answered.kind, "question": answered.prompt},
+            step=capability.name, parent_seq=seq,
+        ) as scope:
+            scope.result = {"answer": answered.answer, "applied": answered.applied}
+        if answered.applied is None:
+            return _Outcome(
+                status="cancelled", reason=ANSWER_STOPPED, category=FailureCategory.CANCELLED, model=choice.name,
+            )
+        try:
+            shown = await caller.shown(capability, {**answered.params, **answered.applied})
+        except TaskStop as stop:
+            return _Outcome(status=stop.status, reason=stop.reason, question=stop.question, model=choice.name)
+        self.answer_note = answered_message(answered.prompt, answered.answer, tool_name(capability), shown)
         return None
 
     def _offered(self) -> tuple[tuple[Capability[Any], ...], tuple[Group, ...]]:
@@ -283,7 +363,8 @@ class _Task:
             backoff=self.backoff,
         )
         today = self.env.context.clock.now().astimezone(datetime.UTC).date()
-        message = HumanMessage(task_message(self.task, today, inputs, self.unresolved))
+        text = task_message(self.task, today, inputs, self.unresolved)
+        message = HumanMessage(text if self.answer_note is None else f"{text}\n\n{self.answer_note}")
 
         def outcome(status: ResultStatus, **kw: Any) -> _Outcome:
             return _Outcome(status=status, usage=specialist.meter.usage(), model=choice.name, **kw)
@@ -375,21 +456,28 @@ async def _one(
     backoff: Backoff,
     run_id: str,
     instruments: tuple[str, ...] = (),
+    answered: _Answered | None = None,
 ) -> Result:
     identity = context.identity
-    await context.storage.traces.start_run(Run(
-        id=run_id, user_id=identity.user_id, conversation_id=identity.conversation_id,
-        mode=Mode.exploratory(), started=context.clock.now(),
-    ))
+    if answered is None:
+        await context.storage.traces.start_run(Run(
+            id=run_id, user_id=identity.user_id, conversation_id=identity.conversation_id,
+            mode=Mode.exploratory(), started=context.clock.now(),
+        ))
     state = TaskState()
+
+    def ended(outcome: _Outcome) -> Result:
+        result = _result(run_id, outcome, state)
+        return result if answered is None else _with_saved(result, answered.saved)
+
     try:
         env = with_wait(await build_env(context, run_id), limits)
-        work = _Task(env, task, registry, notes, limits, backoff, instruments)
+        work = _Task(env, task, registry, notes, limits, backoff, instruments, answered)
         state = work.state
         outcome = await work.run()
     except asyncio.CancelledError:
         try:
-            await _close(context, _result(run_id, _Outcome(status="cancelled", reason=CANCELLED_REASON), state))
+            await _close(context, ended(_Outcome(status="cancelled", reason=CANCELLED_REASON)))
         except RunClosed:
             pass
         raise
@@ -397,13 +485,13 @@ async def _one(
         # The type name only: an exception's text can carry values or secrets.
         logger.error("exploration run %s hit an internal error: %s", run_id, type(exc).__name__)
         outcome = _Outcome.failed(FailureCategory.INTERNAL_ERROR, INTERNAL_REASON)
-    result = _result(run_id, outcome, state)
+    result = ended(outcome)
     try:
         await _close(context, result)
     except RunClosed as closed:
         if closed.status != "cancelled":
             raise
-        cancelled = _result(run_id, _Outcome(status="cancelled", reason=CANCELLED_REASON), state)
+        cancelled = ended(_Outcome(status="cancelled", reason=CANCELLED_REASON))
         await _save(context, cancelled)
         return cancelled
     return result
@@ -419,11 +507,12 @@ async def _guarded(
     backoff: Backoff,
     run_id: str,
     instruments: tuple[str, ...] = (),
+    answered: _Answered | None = None,
 ) -> Result:
     """One task's result whatever happens, so a task that fails never fails
     another; the task's ``finished`` progress line goes out as it ends."""
     try:
-        result = await _one(context, build_env, task, registry, notes, limits, backoff, run_id, instruments)
+        result = await _one(context, build_env, task, registry, notes, limits, backoff, run_id, instruments, answered)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -472,3 +561,100 @@ async def explore(
             return await _guarded(context, build_env, task, registry, notes, limits, backoff, run_id, instruments)
 
     return list(await asyncio.gather(*(bounded(task, run_id) for task, run_id in zip(tasks, run_ids, strict=True))))
+
+
+def _paused_call(
+    entries: Sequence[TraceEntry], step: str, registry: CapabilityRegistry
+) -> tuple[Capability[Any], dict[str, Any], Question] | None:
+    """The call whose question is answered under ``step``, with its parameters and question."""
+    for entry in reversed(entries):
+        asked = entry.result.get("question") if isinstance(entry.result, dict) else None
+        if entry.kind != "use" or entry.capability is None or not isinstance(asked, dict):
+            continue
+        try:
+            capability = registry.get(entry.capability)
+        except UnknownCapability:
+            continue
+        if question_step(capability, entry.params) == step:
+            return capability, dict(entry.params), Question.model_validate(asked)
+    return None
+
+
+def _with_saved(result: Result, saved: Result) -> Result:
+    """``result`` still listing what the run had when it paused, however the rest of it ended."""
+    def both(before: tuple[str, ...], after: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys([*before, *after]))
+
+    return result.model_copy(update={
+        "handles": both(saved.handles, result.handles), "charts": both(saved.charts, result.charts),
+        "disclosures": both(saved.disclosures, result.disclosures),
+    })
+
+
+async def resume_exploration(
+    context: RunContext,
+    build_env: EnvFactory,
+    run_id: str,
+    answer: Any,
+    *,
+    step: str | None = None,
+    registry: CapabilityRegistry,
+    notes: NoteCatalogue,
+    limits: ExploreLimits | None = None,
+    backoff: Backoff = DEFAULT_BACKOFF,
+) -> Result:
+    """Continue the exploration ``run_id``, paused on a question, with ``answer`` to it.
+
+    The answer is checked before anything runs, and applied by code to the
+    call that asked, never by the model. ``step``, when given, is the
+    question's. The task's budgets start afresh.
+
+    Raises RunNotFound for a run that is not this user's, AnswerNotTaken
+    (BadAnswer, NotAsking, AnswerRequired) for an answer the run does not
+    take, and RunNotResumable for a run that is not paused on a question
+    that takes one.
+    """
+    user_id, traces = context.identity.user_id, context.storage.traces
+    run = await traces.get_run(user_id, run_id)
+    try:
+        saved = await context.storage.results.get(user_id, run_id)
+    except ResultNotFound:
+        raise RunNotResumable(run_id, run.status) from None
+    question = saved.question
+    if run.status != "needs_input" or saved.status != run.status or question is None or not answerable(question, run_id):
+        raise RunNotResumable(run_id, run.status)
+    asked = str(question["step"])
+    if step is not None and step != asked:
+        raise NotAsking(run_id, step, NOT_ASKING_STEP.format(run_id=run_id, step=step, asked=asked))
+    if answer is None:
+        raise AnswerRequired(run_id, asked, ANSWER_REQUIRED.format(run_id=run_id, step=asked))
+    try:
+        checked = check_answer(question, answer)
+    except AnswerRejected as rejected:
+        raise BadAnswer(run_id, asked, rejected.reason) from None
+
+    entries = await traces.entries(user_id, run_id)
+    started = next((entry for entry in entries if entry.kind == "explore"), None)
+    paused = _paused_call(entries, asked, registry)
+    if started is None or paused is None:
+        raise RunNotResumable(run_id, run.status)
+    capability, called, asking = paused
+    rule = capability_rule(capability, asking)
+    if rule is None:
+        raise RunNotResumable(run_id, run.status)
+    inputs = dict(started.params["inputs"])
+    instruments = tuple(inputs.pop(INSTRUMENTS, ()))
+    task = ExploreTask.model_validate({
+        "objective": started.params["objective"], "bundle": started.params["bundle"], **inputs,
+    })
+    answered = _Answered(
+        capability=capability, params=called, kind=str(question["kind"]), prompt=str(question["prompt"]),
+        answer=checked, applied=apply_rule(rule, checked), saved=saved,
+    )
+    try:
+        await traces.resume_run(user_id, run_id)
+    except RunClosed as closed:
+        raise RunNotResumable(run_id, closed.status) from None
+    return await _guarded(
+        context, build_env, task, registry, notes, limits or ExploreLimits(), backoff, run_id, instruments, answered,
+    )

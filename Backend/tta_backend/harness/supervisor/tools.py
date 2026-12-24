@@ -5,8 +5,8 @@
   second such failure for the same workflow in a turn is answered with a
   fixed message saying not to retry it.
 - ``resume_run(run_id, answer)``: a waiting workflow run whose jobs the
-  turn's ledger shows as ready, failed or unchecked, with no answer; or a
-  workflow or document run the ledger shows waiting on a question, with the
+  turn's ledger shows as ready, failed or unchecked, with no answer; or any
+  run the ledger shows waiting on a question it takes an answer to, with the
   answer. Each run is resumed at most once per turn. An answer that does not
   fit comes back with the fixed reason once per run in a turn; after that the
   model is told to ask the user again.
@@ -57,12 +57,12 @@ from tta_backend.harness.capabilities.definition import Capability
 from tta_backend.harness.capabilities.instruments import instrument_refusal, mentioned
 from tta_backend.harness.capabilities.invoke import invoke
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
-from tta_backend.harness.context.ledger import Ledger
+from tta_backend.harness.context.ledger import Ledger, LedgerOpenRun
 from tta_backend.harness.knowledge import NoteCatalogue
 from tta_backend.harness.models import Backoff
 from tta_backend.harness.results import Mode, Result
 from tta_backend.harness.run_context import RunContext, RunEnv, report_finished
-from tta_backend.harness.specialists.explore import explore
+from tta_backend.harness.specialists.explore import explore, resume_exploration
 from tta_backend.harness.specialists.task import ExploreLimits, ExploreTask
 from tta_backend.harness.specialists.tools import failure_view, retry_helps, tool_schema
 from tta_backend.harness.specialists.tools import result_view as capability_view
@@ -110,12 +110,16 @@ NOT_READY = (
     "Only a workflow run the session ledger shows as waiting, with its retrieval jobs not still running, "
     "can be resumed; this one cannot be resumed now."
 )
+ASKED_THIS_TURN = (
+    "This run asked its question just now, and only the user can answer it, in their next message. "
+    "Do not answer for them or call resume_run again this turn: end with a short lead-in to the question."
+)
 ANSWER_NEEDED = (
     "This run is waiting for the user's answer to its question: call resume_run with their answer, "
     "or ask the user if they have not answered."
 )
 NOT_ASKING = (
-    "resume_run takes an answer only for a workflow run the session ledger shows waiting on a question; "
+    "resume_run takes an answer only for a run the session ledger shows waiting on a question; "
     "this one is not."
 )
 BAD_ANSWER = "{reason} Give the user's answer in that form, or ask the user."
@@ -164,8 +168,9 @@ RUN_WORKFLOW_DESCRIPTION = (
     "or normalise a place. An area input takes a handle from the session ledger or the place in the user's words."
 )
 RESUME_DESCRIPTION = (
-    "Continue a workflow or document run the session ledger shows as waiting, as its advice for that run says; "
-    "not one whose jobs are still running. For a run waiting on a question, give the user's answer as answer."
+    "Continue a run the session ledger shows as waiting, as its advice for that run says; "
+    "not one whose jobs are still running. For a run waiting on a question, give the user's answer as answer; "
+    "a run that asked in this turn waits for the user's next message."
 )
 CANCEL_DESCRIPTION = (
     "Cancel a run the session ledger shows waiting on the user or on its data, when the user says to drop it."
@@ -532,10 +537,14 @@ class TurnTools:
 
     async def resume_run(self, run_id: Any = None, answer: Any = None, **extra: Any) -> str:
         open_run = next((run for run in self._ledger.open_runs if run.run_id == run_id), None)
-        if extra or open_run is None or not (open_run.workflow or open_run.document) or open_run.run_id in self._resumed:
+        if any(r.trace_id == run_id and r.status == "needs_input" for r in self.results):
+            return _refused(ASKED_THIS_TURN)
+        if extra or open_run is None or open_run.run_id in self._resumed:
             return _refused(NOT_READY)
         if open_run.status == "needs_input" and answerable(open_run.question, open_run.run_id):
-            return await self._answer(open_run.run_id, answer, document=open_run.document)
+            return await self._answer(open_run, answer)
+        if not (open_run.workflow or open_run.document):
+            return _refused(NOT_READY)
         if answer is not None:
             return _refused(NOT_ASKING)
         if open_run.status != "waiting" or open_run.job_state not in RESUMABLE:
@@ -549,15 +558,21 @@ class TurnTools:
         self._produced(result)
         return result_view(result)
 
-    async def _answer(self, run_id: str, answer: Any, *, document: bool = False) -> str:
+    async def _answer(self, open_run: LedgerOpenRun, answer: Any) -> str:
         """Resume a run waiting on a question with the model's reading of the user's answer, checked in code."""
+        run_id = open_run.run_id
         if answer is None:
             return _refused(ANSWER_NEEDED)
         if self._bad_answers[run_id] >= 2:
             return _refused(ASK_AGAIN)
         try:
-            if document:
+            if open_run.document:
                 result = await resume_document(self.context, self._build_env, run_id, answer, backoff=self._backoff)
+            elif not open_run.workflow:
+                result = await resume_exploration(
+                    self.context, self._build_env, run_id, answer, registry=self._capabilities, notes=self._notes,
+                    limits=self._explore_limits, backoff=self._backoff,
+                )
             else:
                 result = await self._runner.resume(await self._build_env(self.context, run_id), answer)
         except BadAnswer as bad:

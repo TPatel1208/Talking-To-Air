@@ -1,5 +1,6 @@
 """Exploration in memory: tools, the allowlist, places, questions, notes, budgets, waiting, the answer and the trace."""
 import asyncio
+import dataclasses
 import datetime
 import json
 import re
@@ -36,11 +37,13 @@ from tta_backend.harness.specialists import (
     ExploreLimits,
     ExploreTask,
     explore,
+    resume_exploration,
     get_bundle,
     tool_name,
     tool_schema,
 )
 from tta_backend.harness.specialists.explore import (
+    ANSWER_STOPPED,
     INTERNAL_REASON,
     MODEL_BUDGET,
     NO_SUMMARY,
@@ -68,7 +71,8 @@ from tta_backend.harness.testing import (
     rate_limited,
     tool_call,
 )
-from tta_backend.harness.trace import FailureCategory
+from tta_backend.harness.trace import FailureCategory, RunNotFound
+from tta_backend.harness.workflows.runner import AnswerRequired, BadAnswer, NotAsking, RunNotResumable
 
 HANDLE_ID = re.compile(r"\b(?:grid|series|points|polygons|table|scalar)_[0-9a-f]{32}\b")
 TOMORROW_NOTE = "TEMPO note body: hourly and North America only."
@@ -100,6 +104,12 @@ class DrawParams(Params):
 
 class LabelParams(Params):
     label: str = "x"
+
+
+class SizedParams(Params):
+    area: Annotated[str, handle_param("polygons")]
+    product: str | None = None
+    confirmed: bool = False
 
 
 class MonitorParams(Params):
@@ -151,6 +161,17 @@ def fake_registry(fakes: Fakes, *, workflow_only: bool = False) -> CapabilityReg
         fakes.ran.append("ask")
         return needs_choice("Which level should be used?", ["surface", "column"])
 
+    async def sized(call: Call[SizedParams]) -> CapabilityResult:
+        """Asks for the product when none is given, then for the size, as a satellite retrieval does."""
+        p = call.params
+        fakes.ran.append(f"sized {p.product} {p.confirmed}")
+        if p.product is None:
+            return needs_choice("Which product?", ["A", "B"], param="product")
+        if not p.confirmed:
+            return needs_choice(f"{p.product} is of unknown size. Confirm?", ["confirm", "narrow"])
+        record = await call.mint("scalar", ScalarInput(value=4.0), Descriptor(summary=f"Retrieved {p.product}"))
+        return call.done(record, summary={"value": 4.0}, disclosures=("Size was not checked.",))
+
     async def monitors(call: Call[MonitorParams]) -> CapabilityResult:
         fakes.ran.append("monitors")
         return CapabilityResult(status="done", summary={"monitors": 2})
@@ -193,6 +214,7 @@ def fake_registry(fakes: Fakes, *, workflow_only: bool = False) -> CapabilityReg
     registry.register(capability("sources.fake.measure", AreaParams, "scalar", run=measure, retrieves=True))
     registry.register(capability("sources.fake.lookup", LabelParams, run=lookup))
     registry.register(capability("sources.fake.ask", LabelParams, run=ask))
+    registry.register(capability("sources.fake.sized", SizedParams, "scalar", run=sized, retrieves=True))
     registry.register(capability("sources.fake.monitors", MonitorParams, run=monitors, retrieves=True))
     registry.register(capability("sources.fake.meet", LabelParams, run=meet))
     registry.register(capability("sources.fake.hold", LabelParams, run=hold))
@@ -284,6 +306,15 @@ def on_last_scalar(name: str = "mean", value: Any = None, **extra: Any) -> Calla
         last = [r for r in results(m) if r.get("kind") == "scalar"][-1]
         return [{"name": name, "value": last["summary"]["value"] if value is None else value,
                  "handle": last["handle"], **extra}]
+    return findings
+
+
+def on_last_input(summary: str, value: Any) -> Callable[[list[BaseMessage]], list[dict[str, Any]]]:
+    """A finding from the handle an answered call returned, which the task message carries."""
+    def findings(m: list[BaseMessage]) -> list[dict[str, Any]]:
+        shown = re.search(r"Its result: (\{.*\})", human(m))
+        assert shown is not None
+        return [{"name": summary, "value": value, "handle": json.loads(shown.group(1))["handle"]}]
     return findings
 
 
@@ -616,6 +647,142 @@ class QuestionTests(ExploreCase):
         self.assertIn("atlantis", result.question["prompt"])
         self.assertIsNone(result.interpretation)
         self.assertEqual(self.places.asked, ["NJ + atlantis"])
+
+
+class ResumeTests(ExploreCase):
+    """An exploration paused on a question, continued with the user's answer."""
+
+    async def paused(self, *before: Turn, **params: Any) -> Result:
+        [result] = await self.go(task(places=("NJ",)), script=[
+            *before, call_on_area("sources__fake__sized", **params), final("Never reached."),
+        ])
+        self.assertEqual(result.status, "needs_input", result.reason)
+        return result
+
+    async def resume(self, asked: Result, answer: Any, script: list[Turn] | None = None, **kw: Any) -> Result:
+        self.model = Model(script=list(script or []))
+        models = ScriptedModels({"explore": choice_of(self.model)})
+        return await resume_exploration(
+            kw.pop("context", self.context), self.build_env(models), asked.trace_id, answer, registry=self.registry,
+            notes=NOTES, backoff=NO_BACKOFF, **kw,
+        )
+
+    async def test_a_question_that_takes_an_answer_names_its_run_and_the_call_that_asked(self):
+        asked = await self.paused(product="A")
+        step = asked.question["step"]
+        self.assertRegex(step, r"^sources\.fake\.sized\.q[0-9a-f]{8}$")
+        self.assertEqual(asked.question, {
+            "run_id": asked.trace_id, "step": step, "kind": "pick_one",
+            "question": "A is of unknown size. Confirm?", "prompt": "A is of unknown size. Confirm?",
+            "options": ["confirm", "narrow"],
+        })
+
+    async def test_confirm_runs_the_paused_call_again_and_the_model_starts_from_its_result(self):
+        asked = await self.paused(call_on_area("sources__fake__measure"), product="A")
+        result = await self.resume(asked, "Confirm", [final("Retrieved.", on_last_input("Retrieved A", 4.0))])
+
+        self.assertEqual((result.trace_id, result.status), (asked.trace_id, "done"), result.reason)
+        self.assertEqual(self.fakes.ran, ["measure", "sized A False", "sized A True"])
+        self.assertEqual(self.model.calls, 1)
+        sent = human(self.model.received[0])
+        self.assertIn("Objective: Find the mean NO2 over the area.", sent)
+        self.assertIn("The user answered: confirm", sent)
+        self.assertIn("sources__fake__sized has now run with that answer", sent)
+        # What the run had before the question is still there.
+        self.assertTrue(set(asked.handles) < set(result.handles))
+        for handle in asked.handles:
+            self.assertIn(handle, sent)
+        self.assertIn("Measured over the area.", result.disclosures)
+        self.assertIn("Size was not checked.", result.disclosures)
+        self.assertEqual([f.value for f in result.findings], [4.0])
+        self.assertEqual(self.places.asked, ["NJ"])
+        self.assertEqual(await self.run_status(result), "done")
+        self.assertEqual(await self.stores.results.get("user-a", result.trace_id), result)
+        [ask] = [e for e in await self.entries(result) if e.kind == "ask"]
+        self.assertEqual(ask.result, {"answer": "confirm", "applied": {"confirmed": True}})
+
+    async def test_a_second_question_after_the_first_keeps_the_first_answer(self):
+        asked = await self.paused()
+        again = await self.resume(asked, "B")
+        self.assertEqual((again.trace_id, again.status, self.model.calls), (asked.trace_id, "needs_input", 0))
+        result = await self.resume(again, "confirm", [final()])
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(self.fakes.ran, ["sized None False", "sized B False", "sized B True"])
+
+    async def test_narrow_ends_the_run_without_calling_the_model_or_the_source(self):
+        asked = await self.paused(product="A")
+        result = await self.resume(asked, "narrow")
+        self.assertEqual((result.status, result.reason, self.model.calls), ("cancelled", ANSWER_STOPPED, 0))
+        self.assertEqual(self.fakes.ran, ["sized A False"])
+        self.assertEqual(await self.run_status(result), "cancelled")
+
+    async def test_an_answer_that_is_not_taken_leaves_the_run_paused(self):
+        asked = await self.paused(product="A")
+        other = dataclasses.replace(
+            self.context, identity=dataclasses.replace(self.context.identity, user_id="user-b"),
+        )
+        for error, answered, kw in (
+            (BadAnswer, "maybe", {}), (AnswerRequired, None, {}), (NotAsking, "confirm", {"step": "data"}),
+            (RunNotFound, "confirm", {"context": other}),
+        ):
+            with self.subTest(error=error.__name__), self.assertRaises(error):
+                await self.resume(asked, answered, **kw)
+        self.assertEqual(await self.run_status(asked), "needs_input")
+        self.assertEqual(self.fakes.ran, ["sized A False"])
+
+    async def test_an_old_answer_does_not_approve_a_later_question_of_the_same_capability(self):
+        asked = await self.paused(product="A")
+        again = await self.resume(asked, "confirm", [call_on_area("sources__fake__sized", product="B")])
+        self.assertEqual((again.trace_id, again.status), (asked.trace_id, "needs_input"))
+        with self.assertRaises(NotAsking):
+            await self.resume(again, "confirm", step=asked.question["step"])
+        self.assertNotIn("sized B True", self.fakes.ran)
+        done = await self.resume(again, "confirm", [final()], step=again.question["step"])
+        self.assertEqual((done.status, self.fakes.ran[-1]), ("done", "sized B True"))
+
+    async def test_a_resumed_run_is_still_held_to_the_instruments_the_user_named(self):
+        [asked] = await self.go(
+            task(places=("NJ",)), script=[call_on_area("sources__fake__sized", product="A")], instruments=("TEMPO",),
+        )
+        await self.resume(asked, "confirm", [final()])
+        entries = [e for e in await self.entries(asked) if e.kind == "explore"]
+        self.assertEqual([e.params["inputs"]["instruments"] for e in entries], [["TEMPO"], ["TEMPO"]])
+
+    async def test_an_internal_error_on_resuming_keeps_what_the_run_had(self):
+        asked = await self.paused(call_on_area("sources__fake__measure"), product="A")
+
+        async def broken(context: RunContext, run_id: str) -> RunEnv:
+            raise RuntimeError("no environment")
+
+        result = await resume_exploration(
+            self.context, broken, asked.trace_id, "confirm", registry=self.registry, notes=NOTES, backoff=NO_BACKOFF,
+        )
+        self.assertEqual((result.status, result.reason), ("failed", INTERNAL_REASON))
+        self.assertEqual((result.handles, result.disclosures), (asked.handles, asked.disclosures))
+        self.assertEqual(await self.stores.results.get("user-a", asked.trace_id), result)
+
+    async def test_confirming_one_retrieval_does_not_confirm_the_next(self):
+        asked = await self.paused(product="A")
+        again = await self.resume(asked, "confirm", [
+            call_on_area("sources__fake__sized", product="B", confirmed=True),
+            call_on_area("sources__fake__sized", product="B"),
+        ])
+        self.assertEqual((again.status, again.question["prompt"]), ("needs_input", "B is of unknown size. Confirm?"))
+        self.assertEqual(self.fakes.ran, ["sized A False", "sized A True", "sized B False"])
+        self.assertIn("The answer covers that call only", human(self.model.received[0]))
+
+    async def test_a_run_is_answered_once(self):
+        asked = await self.paused(product="A")
+        await self.resume(asked, "confirm", [final()])
+        with self.assertRaises(RunNotResumable):
+            await self.resume(asked, "confirm", [final()])
+        self.assertEqual(self.fakes.ran.count("sized A True"), 1)
+
+    async def test_a_question_code_cannot_pass_an_answer_to_is_not_resumed(self):
+        [asked] = await self.go(task(places=("NJ",)), script=[tool_call("sources__fake__ask", {}), final()])
+        with self.assertRaises(RunNotResumable):
+            await self.resume(asked, "surface")
+        self.assertEqual(await self.run_status(asked), "needs_input")
 
 
 class NoteTests(ExploreCase):
@@ -1411,6 +1578,20 @@ class WorkflowOnlyParamTests(ExploreCase):
         self.assertEqual(ran["status"], "done")
         self.assertEqual(used, ["registry_default"])
         self.assertEqual(await self.uses(result), ["sources.areas.resolve", "sources.fake.choose"])
+
+    async def test_only_the_users_answer_confirms_a_size(self):
+        for name in ("sources.satellite.get_data", "sources.satellite.get_point_series"):
+            capability = build_registry().get(name)
+            if "confirmed" in capability.schema()["properties"]:
+                self.assertNotIn("confirmed", json.dumps(tool_schema(capability)))
+        self.assertNotIn("confirmed", tool_schema(self.registry.get("sources.fake.sized"))["properties"])
+        [result] = await self.go(task(places=("NJ",)), script=[
+            call_on_area("sources__fake__sized", product="A", confirmed=True), final(),
+        ])
+        [refused] = results(self.model.received[1])
+        self.assertEqual(refused, {"status": "refused", "reason": tools_module.USER_PARAM.format(
+            param="confirmed", tool="sources__fake__sized")})
+        self.assertEqual((result.status, self.fakes.ran), ("done", []))
 
     async def test_a_satellite_call_must_use_the_instrument_the_user_named(self):
         from tta_backend.harness.capabilities.instruments import EXPLORE_OTHER, EXPLORE_UNNAMED
