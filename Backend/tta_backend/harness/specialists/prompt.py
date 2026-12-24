@@ -8,7 +8,9 @@ into play later is attached to the tool result that brought it.
 from __future__ import annotations
 
 import datetime
+import json
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 from tta_backend.harness.capabilities.registry import Group
 from tta_backend.harness.handles.model import HandleRecord
@@ -87,6 +89,18 @@ def task_message(
         lines.extend(f"- {place}" for place in unresolved)
         lines.append(UNRESOLVED_NOTE)
     return "\n".join(lines)
+
+
+def answered_message(question: str, answer: Any, tool: str, shown: str) -> str:
+    """What the user answered to the question the task paused on, and what the paused call then returned."""
+    said = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+    return (
+        f"This task paused to ask the user: {question}\n"
+        f"The user answered: {said}\n"
+        f"{tool} has now run with that answer; do not call it again for the same data. Its result: {shown}\n"
+        "The answer covers that call only; another large retrieval asks the user again.\n"
+        "Carry on with the objective from there, using the handles above."
+    )
 
 
 def keys_in_play(record: HandleRecord) -> tuple[set[str], set[str], set[str]]:

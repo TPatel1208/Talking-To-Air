@@ -1,7 +1,7 @@
 """What one exploration task holds as it runs: the handles it may use, and what its calls reported."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from tta_backend.harness.capabilities.definition import Capability
@@ -78,6 +78,11 @@ class TaskState:
 
     def disclose(self, line: str) -> None:
         self._disclosures.append(line)
+
+    def restore(self, disclosures: Sequence[str], charts: Sequence[str]) -> None:
+        """Keep what the run had reported before it paused."""
+        self._disclosures.extend(disclosures)
+        self._charts.extend(charts)
 
     def take(self, result: CapabilityResult) -> None:
         """Keep a call's disclosures and charts."""
