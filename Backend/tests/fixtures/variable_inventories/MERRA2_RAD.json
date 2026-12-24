@@ -1,0 +1,252 @@
+{
+  "registry_key": "MERRA2_RAD",
+  "collection_id": "C1276812851-GES_DISC",
+  "short_name": "M2T1NXRAD",
+  "source": "CMR UMM-Var records, 2026-12-24",
+  "primary_var": "SWGDN",
+  "quality_flag_var": null,
+  "groups": [],
+  "variables": [
+    {
+      "name": "ALBEDO",
+      "long_name": "Surface albedo, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "ALBNIRDF",
+      "long_name": "Surface albedo for near infrared diffuse, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "ALBNIRDR",
+      "long_name": "surface_albedo_for_near_infrared_beam",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "ALBVISDF",
+      "long_name": "Surface albedo for visible diffuse, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "ALBVISDR",
+      "long_name": "surface_albedo_for_visible_beam",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "CLDHGH",
+      "long_name": "Cloud area fraction for high clouds, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "CLDLOW",
+      "long_name": "Cloud area fraction for low clouds, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "CLDMID",
+      "long_name": "Cloud area fraction for middle clouds, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "CLDTOT",
+      "long_name": "Total cloud area fraction, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "EMIS",
+      "long_name": "Surface emissivity, time average",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "LWGAB",
+      "long_name": "surface_absorbed_longwave_radiation",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGABCLR",
+      "long_name": "surface_absorbed_longwave_radiation_assuming_clear_sky",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGABCLRCLN",
+      "long_name": "surface_absorbed_longwave_radiation_assuming_clear_sky_and_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGEM",
+      "long_name": "longwave_flux_emitted_from_surface",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGNT",
+      "long_name": "Surface net downward longwave flux, time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGNTCLR",
+      "long_name": "surface_net_downward_longwave_flux_assuming_clear_sky",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWGNTCLRCLN",
+      "long_name": "surface_net_downward_longwave_flux_assuming_clear_sky_and_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWTUP",
+      "long_name": "upwelling_longwave_flux_at_toa",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWTUPCLR",
+      "long_name": "upwelling_longwave_flux_at_toa_assuming_clear_sky",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "LWTUPCLRCLN",
+      "long_name": "upwelling_longwave_flux_at_toa_assuming_clear_sky_and_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGDN",
+      "long_name": "Surface incoming shortwave flux, time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGDNCLR",
+      "long_name": "Surface incoming shortwave flux (clear sky), time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGNT",
+      "long_name": "Surface net downward shortwave flux, time average",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGNTCLN",
+      "long_name": "surface_net_downward_shortwave_flux_assuming_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGNTCLR",
+      "long_name": "surface_net_downward_shortwave_flux_assuming_clear_sky",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWGNTCLRCLN",
+      "long_name": "surface_net_downward_shortwave_flux_assuming_clear_sky_and_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWTDN",
+      "long_name": "toa_incoming_shortwave_flux",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWTNT",
+      "long_name": "toa_net_downward_shortwave_flux",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWTNTCLN",
+      "long_name": "toa_net_downward_shortwave_flux_assuming_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWTNTCLR",
+      "long_name": "toa_net_downward_shortwave_flux_assuming_clear_sky",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "SWTNTCLRCLN",
+      "long_name": "toa_net_downward_shortwave_flux_assuming_clear_sky_and_no_aerosol",
+      "units": "W m-2",
+      "standard_name": null
+    },
+    {
+      "name": "TAUHGH",
+      "long_name": "in_cloud_optical_thickness_of_high_clouds(EXPORT)",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "TAULOW",
+      "long_name": "in_cloud_optical_thickness_of_low_clouds",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "TAUMID",
+      "long_name": "in_cloud_optical_thickness_of_middle_clouds",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "TAUTOT",
+      "long_name": "in_cloud_optical_thickness_of_all_clouds",
+      "units": "1",
+      "standard_name": null
+    },
+    {
+      "name": "TS",
+      "long_name": "surface_skin_temperature",
+      "units": "K",
+      "standard_name": null
+    },
+    {
+      "name": "lat",
+      "long_name": "latitude",
+      "units": "degrees_north",
+      "standard_name": null
+    },
+    {
+      "name": "lon",
+      "long_name": "longitude",
+      "units": "degrees_east",
+      "standard_name": null
+    },
+    {
+      "name": "time",
+      "long_name": "time",
+      "units": "minutes since 2024-06-01 00:30:00",
+      "standard_name": null
+    }
+  ],
+  "expected_roles": {
+    "SWGDN": "science",
+    "CLDTOT": "unclassified"
+  },
+  "classifier_gaps": {
+    "note": "Weather fields the classifier has no rule for; 'unclassified' is what it returns. sources.merra2 names its variables itself and does not use these roles."
+  }
+}

@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from tta_backend.datasets.registry import CollectionConfig
 from tta_backend.datasets.standards import load_standards
+from tta_backend.domain.weather.variables import VARIABLES
 
 INLINE = "<inline>"
 MAX_BODY_CHARS = 1000
@@ -37,7 +38,7 @@ _FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\
 _ERROR_PREFIX = "Value error, "
 # Products a source records on its results that are not in the dataset
 # registry; a note keyed to one applies to that source's results.
-SOURCE_PRODUCTS = frozenset({"AirNow"})
+SOURCE_PRODUCTS = frozenset({"AirNow", "AirNow weather", "NOAA HRRR", "NOAA NCEI hourly stations"})
 # Quantities an operation computes, which no registered dataset measures.
 DERIVED_QUANTITIES = frozenset({"hcho_no2_ratio"})
 
@@ -219,14 +220,14 @@ def load_note(
         add("the body is empty")
     elif len(body) > MAX_BODY_CHARS:
         add(f"the body is {len(body)} characters; the limit is {MAX_BODY_CHARS}")
-    known_quantities = {cfg.quantity for cfg in datasets.values() if cfg.quantity is not None}
+    known_quantities = {cfg.quantity for cfg in datasets.values() if cfg.quantity is not None} | set(VARIABLES)
     known_pollutants = set(load_standards()) if pollutants is None else set(pollutants)
     for key in front.datasets:
         if key not in datasets and key not in SOURCE_PRODUCTS:
             add(f"dataset {key} is not in the dataset registry")
     for key in front.quantities:
         if key not in known_quantities and key not in DERIVED_QUANTITIES:
-            add(f"quantity {key} is not measured by any registered dataset")
+            add(f"quantity {key} is not measured by any registered dataset or weather source")
     for key in front.pollutants:
         if key not in known_pollutants:
             add(f"pollutant {key} is not in the standards")

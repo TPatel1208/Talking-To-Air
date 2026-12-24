@@ -15,6 +15,7 @@ from pydantic import JsonValue
 
 from tta_backend.datasets.registry import load_registry
 from tta_backend.domain.analysis.checks import Mismatch, time_range
+from tta_backend.domain.weather.variables import CIRCULAR
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import fact, plain, refusal, short
 from tta_backend.harness.capabilities.grids import open_grid_param
@@ -44,6 +45,13 @@ REFUSALS: dict[str, str] = {
         "{name}: the two grids' cells do not line up (a has {spacing_a} cells, b has {spacing_b}); grids are not "
         "regridded, so they cannot be compared cell by cell."
     ),
+    "circular_quantity": (
+        "{name}: {param} is a wind direction, an angle, so it has no ordinary mean, extreme or difference; use "
+        "operations.mean_wind for a series, or average the eastward and northward wind and combine them."
+    ),
+    "wrong_wind_part": "{name} needs {wanted} here, and was given {found}.",
+    "two_wind_sources": "{name}: the two inputs come from different sources ({a} and {b}), so they are not one wind.",
+    "wind_times_differ": "{name}: the eastward and northward wind do not cover the same times.",
     "no_vertical_dim": "{name}: {param} has no vertical dimension to profile (dimensions: {dims}).",
     "ambiguous_vertical": (
         "{name}: {param} has more than one dimension besides time, latitude and longitude ({dims}), so which is "
@@ -102,8 +110,15 @@ def _load(da: xr.DataArray) -> xr.DataArray:
     return da.load()
 
 
+def _refuse_circular(call: Call[Any], param: str) -> None:
+    if call.handle(param).descriptor.quantity in CIRCULAR:
+        raise refuse(call, "circular_quantity", param=param)
+
+
 async def open_grid_input(call: Call[Any], param: str) -> GridInput:
-    """The masked grid behind ``param``, loaded, refused when it has dimensions besides time, lat and lon."""
+    """The masked grid behind ``param``, loaded, refused when it has dimensions besides time, lat and lon,
+    or holds an angle."""
+    _refuse_circular(call, param)
     grid = await open_grid_param(call, param)
     data = await call.compute(_load, grid.data)
     extra = [str(d) for d in data.dims if d not in GRID_DIMS]
@@ -154,8 +169,10 @@ class SeriesInput:
     unit: str | None
 
 
-async def open_series_input(call: Call[Any], param: str, line: str | None) -> SeriesInput:
-    """The series behind ``param``, narrowed to ``line`` when one is named."""
+async def open_series_input(call: Call[Any], param: str, line: str | None, *, circular: bool = False) -> SeriesInput:
+    """The series behind ``param``, narrowed to ``line`` when one is named. An angle is refused unless ``circular``."""
+    if not circular:
+        _refuse_circular(call, param)
     frame = series_frame(await call.open(param))
     if line is not None:
         if line not in set(frame["series"].astype(str)):

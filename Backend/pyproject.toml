@@ -40,6 +40,7 @@ dependencies = [
     "psycopg[binary]>=3.3.4",
     "psycopg_pool>=3.3.1",
     "zarr>=3.1.6",
+    "numcodecs>=0.16.0",
     "pyarrow>=24.0.0",
     "h5py>=3.16.0",
     "h5netcdf>=1.8.1",

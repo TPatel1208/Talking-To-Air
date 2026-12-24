@@ -5,7 +5,7 @@ from tta_backend.harness.capabilities.registry import Group
 
 GROUP = Group(
     name="operations",
-    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, HCHO/NO2 ratio, daily peaks, thresholds, satellite-monitor pairing.",
+    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, HCHO/NO2 ratio, peaks, thresholds, monitor pairing, mean wind.",
     notes=(
         "Every operation takes handle ids and returns a new handle with a small summary; it never retrieves data. "
         "aggregate_time turns a grid with a time axis into one map (mean, median, max, min or std per cell). "
@@ -31,6 +31,11 @@ GROUP = Group(
         "monitor's reading for that day, and gives the correlation r and paired days per monitor and pooled; "
         "only the pairs of satellite quantity and pollutant it lists are accepted, and the units differ, so there "
         "is no bias. "
+        "Wind: wind_from_components (grids) and wind_series_from_components (series) turn eastward and northward wind "
+        "into speed or direction. mean_wind averages a wind_speed and wind_direction series properly. Direction is an "
+        "angle, so every other operation refuses it. For a map of the average wind, run aggregate_time on each "
+        "component first, then wind_from_components; its speed is then that of the average wind, which is lower than "
+        "the average of the hourly speeds. "
         "A refusal names its reason (unit_mismatch, unit_missing, variable_mismatch, grid_mismatch, "
         "disjoint_periods, empty_overlap, no_time_axis): do not retry it with the same inputs. "
         "insufficient_evidence means too little valid data survived masking, or too few cells pair. "

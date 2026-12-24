@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tta_backend.datasets.registry import CoverageBox, load_registry
+from tta_backend.datasets.registry import CollectionConfig, CoverageBox, load_registry, satellite_registry
+from tta_backend.domain.weather.variables import VARIABLES
 from tta_backend.harness.capabilities.products import (
     REGISTRY_DEFAULT,
     BBox,
@@ -17,12 +18,15 @@ from tta_backend.harness.capabilities.products import (
 CMR_COLLECTIONS = Path(__file__).parent / "fixtures" / "cmr_collections.json"
 
 FACTS = ("quantity", "coverage", "record_start", "stream", "latency_days", "rank")
+WEATHER = {"MERRA2_SLV", "MERRA2_FLX", "MERRA2_RAD"}
 
 # Entries allowed to lack a fact, with the fact and why.
 MISSING_FACTS = {
     # Retired products: nothing is published any more, so a latency means nothing.
     "TEMPO_HCHO_V03": {"latency_days"},
     "OMI_NO2_V003": {"latency_days"},
+    # Weather collections: never chosen for a quantity.
+    **dict.fromkeys(WEATHER, {"quantity", "rank"}),
 }
 
 TODAY = date(2026, 11, 14)
@@ -92,9 +96,22 @@ def test_rank_without_quantity_is_a_mistake(registry):
 
 
 def test_quantity_vocabulary_is_the_expected_set(registry):
-    assert {c.quantity for c in registry.values()} == {
+    assert {c.quantity for c in satellite_registry().values()} == {
         NO2, HCHO, AOD, "o3_total_column", "o3_profile", "so2_total_column",
     }
+
+
+def test_weather_entries_are_left_out_of_product_choice(registry):
+    assert {k for k, c in registry.items() if c.weather} == WEATHER
+    assert set(registry) - set(satellite_registry()) == WEATHER
+    for quantity in VARIABLES:
+        assert _resolve(registry, quantity=quantity).unavailable == "no_registered_product"
+
+
+@pytest.mark.parametrize("fact", [{"quantity": "air_temperature"}, {"rank": 1}])
+def test_a_weather_entry_cannot_record_a_quantity_or_rank(registry, fact):
+    with pytest.raises(ValueError, match="no product choice can pick it"):
+        CollectionConfig(**{**registry["MERRA2_SLV"].model_dump(), **fact})
 
 
 def test_tempo_entries_cover_north_america_only(registry):

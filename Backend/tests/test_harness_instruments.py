@@ -29,6 +29,14 @@ class InstrumentTests(unittest.TestCase):
         self.assertEqual(mentioned("Aqua and Terra pass over Aura Lake."), ())
         self.assertEqual(mentioned("TEMPOrary NO2 over NJ"), ())
 
+    def test_a_weather_model_is_not_an_instrument(self):
+        self.assertFalse(any("MERRA-2" in names for names in instruments().values()))
+        self.assertEqual(mentioned("Map MERRA-2 wind with TEMPO NO2."), ("TEMPO",))
+        self.assertEqual(
+            instrument_refusal("MERRA-2", NO2, "Map NO2 over NJ."),
+            NOT_REGISTERED.format(named="MERRA-2", instruments="TEMPO, OMI, TROPOMI"),
+        )
+
     def test_a_missing_name_is_refused_with_the_instruments_for_the_quantity(self):
         for named in (None, "", "  ", 3):
             with self.subTest(named=named):

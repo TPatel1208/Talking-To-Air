@@ -37,6 +37,8 @@
 #   retention_days: null           # whole days of recent data a rolling archive keeps;
 #                                  # omit when everything since record_start is kept
 #   rank: null                     # order among entries sharing a quantity, 1 best, unique per quantity
+#   weather: false                 # a weather model collection: retrieved only by its own source, never
+#                                  # chosen for a quantity, so it records no quantity or rank
 # These product facts (coverage, record dates, latency, retention) come from the NASA CMR
 # catalogue and provider documentation as checked on 2026-11-14.
 # ---------------------------------------------------------------------------
@@ -804,4 +806,93 @@ MODIS_AOD_AQUA:
   fill_value: -999.0
   valid_min: -0.05
   valid_max:  5.0
+  groups: []
+
+# ── Weather (NASA MERRA-2 reanalysis) ────────────────────────────────────────
+# Checked in CMR on 2026-12-24. sources.merra2 names these collections itself and
+# holds each variable's unit: a collection holds variables in different units, so
+# units is empty here and the valid range only rejects the 1e15 fill value.
+# A month is published as a whole 2 to 4 weeks after it ends, so latency_days is
+# the wait for the first day of a 31-day month.
+
+MERRA2_SLV:
+  collection_id: C1276812863-GES_DISC
+  short_name: M2T1NXSLV
+  version: "5.12.4"
+  description: MERRA-2 hourly single-level diagnostics, 0.5 by 0.625 degree reanalysis
+  cadence: hourly
+  weather: true
+  coverage: global
+  record_start: 1980-01-01
+  stream: standard
+  latency_days: 56
+  provider: NASA GES DISC
+  instrument: MERRA-2
+  primary_var: T2M
+  quality_flag_var: null
+  variables:
+    - T2M
+    - T2MDEW
+    - QV2M
+    - PS
+    - U10M
+    - V10M
+    - SLP
+    - T850
+    - H500
+  supports_variable_subsetting: true
+  units: ""
+  fill_value: 999999986991104.0   # np.float32(1e15)
+  valid_min: -1.0e+14
+  valid_max:  1.0e+14
+  groups: []
+
+MERRA2_FLX:
+  collection_id: C1276812838-GES_DISC
+  short_name: M2T1NXFLX
+  version: "5.12.4"
+  description: MERRA-2 hourly surface flux diagnostics, 0.5 by 0.625 degree reanalysis
+  cadence: hourly
+  weather: true
+  coverage: global
+  record_start: 1980-01-01
+  stream: standard
+  latency_days: 56
+  provider: NASA GES DISC
+  instrument: MERRA-2
+  primary_var: PRECTOTCORR
+  quality_flag_var: null
+  variables:
+    - PRECTOTCORR
+    - PBLH
+  supports_variable_subsetting: true
+  units: ""
+  fill_value: 999999986991104.0   # np.float32(1e15)
+  valid_min: -1.0e+14
+  valid_max:  1.0e+14
+  groups: []
+
+MERRA2_RAD:
+  collection_id: C1276812851-GES_DISC
+  short_name: M2T1NXRAD
+  version: "5.12.4"
+  description: MERRA-2 hourly radiation diagnostics, 0.5 by 0.625 degree reanalysis
+  cadence: hourly
+  weather: true
+  coverage: global
+  record_start: 1980-01-01
+  stream: standard
+  latency_days: 56
+  provider: NASA GES DISC
+  instrument: MERRA-2
+  primary_var: SWGDN
+  quality_flag_var: null
+  variables:
+    - SWGDN
+    - CLDTOT
+  supports_variable_subsetting: true
+  units: ""
+  fill_value: 999999986991104.0   # np.float32(1e15)
+  valid_min: -1.0e+14
+  valid_max:  1.0e+14
   groups: []

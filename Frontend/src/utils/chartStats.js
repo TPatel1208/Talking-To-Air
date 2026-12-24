@@ -1,6 +1,8 @@
 // Real summary stats derived from a chart payload's own values — never invented.
 export function computeChartStats(chart) {
   if (!chart) return null
+  // An angle such as wind direction has no ordinary mean, minimum or maximum.
+  if (chart.angle || chart.panels?.[0]?.angle) return null
 
   if (chart.type === 'heatmap' || chart.type === 'heatmap_multi') {
     const payload = chart.type === 'heatmap_multi' ? chart.panels?.[0] : chart
