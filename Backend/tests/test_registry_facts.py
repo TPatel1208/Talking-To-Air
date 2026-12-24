@@ -1,6 +1,8 @@
 """The real registry records the product-choice facts, and the resolver chooses sensibly from them."""
+import json
 from collections import defaultdict
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -12,12 +14,15 @@ from tta_backend.harness.capabilities.products import (
     resolve_product,
 )
 
+CMR_COLLECTIONS = Path(__file__).parent / "fixtures" / "cmr_collections.json"
+
 FACTS = ("quantity", "coverage", "record_start", "stream", "latency_days", "rank")
 
 # Entries allowed to lack a fact, with the fact and why.
 MISSING_FACTS = {
-    # Retired product: nothing is published any more, so a latency means nothing.
+    # Retired products: nothing is published any more, so a latency means nothing.
     "TEMPO_HCHO_V03": {"latency_days"},
+    "OMI_NO2_V003": {"latency_days"},
 }
 
 TODAY = date(2026, 11, 14)
@@ -47,6 +52,14 @@ def _resolve(registry, **over):
         "approved": REGISTRY_DEFAULT,
     }
     return resolve_product(**{**args, **over})
+
+
+def test_every_entry_names_the_product_its_collection_id_belongs_to(registry):
+    """Data is fetched by collection id but captioned by name, so a mismatch credits the wrong product. The
+    fixture is NASA's CMR record of each collection; a new entry fails here until its record is added."""
+    entries = {k: {"collection_id": c.collection_id, "short_name": c.short_name, "version": c.version}
+               for k, c in registry.items()}
+    assert entries == json.loads(CMR_COLLECTIONS.read_text(encoding="utf-8"))
 
 
 def test_every_entry_records_its_facts(registry):
@@ -149,10 +162,19 @@ def test_date_before_every_record_is_outside_record(registry):
     assert all("outside_record" in c.reasons for c in result.considered)
 
 
-def test_no2_after_the_omi_record_ends_is_outside_record_outside_north_america(registry):
+def test_recent_daily_no2_outside_north_america_is_the_current_omi_version(registry):
     result = _resolve(registry, area=EUROPE, dates=date(2026, 9, 1), cadence_needed="daily")
-    assert result.product is None
-    assert result.no_data == "outside_record"
+    assert result.product == "OMI_NO2"
+    ruled_out = {c.key: c.reasons for c in result.considered if not c.fits}
+    assert ruled_out["OMI_NO2_V003"] == {"outside_record"}
+
+
+@pytest.mark.parametrize("named", [None, "OMI", "OMNO2d", "OMI_NO2"])
+def test_retired_omi_no2_version_is_used_only_when_named_by_its_key(registry, named):
+    assert _resolve(registry, area=EUROPE, named=named).product == "OMI_NO2"
+    assert _resolve(registry, area=EUROPE, named="OMI_NO2_V003").product == "OMI_NO2_V003"
+    late = _resolve(registry, area=EUROPE, named="OMI_NO2_V003", dates=date(2026, 9, 1))
+    assert (late.product, late.unavailable) == (None, "named_product_unsuitable")
 
 
 def test_aod_recent_dates_go_to_the_near_real_time_product(registry):
@@ -246,8 +268,8 @@ def test_the_conus_annual_product_ranks_ahead_of_the_global_one(registry):
     assert registry["TROPOMI_NO2_CONUS_ANNUAL"].rank < registry["TROPOMI_NO2_ANNUAL"].rank
 
 
-def test_with_no_product_named_no2_in_europe_after_omi_ends_stays_monthly(registry):
-    result = _period(registry, area=EUROPE, dates=date(2026, 4, 15))
+def test_with_no_product_named_monthly_no2_ranks_ahead_of_the_period_products(registry):
+    result = _period(registry, area=EUROPE, approved=[k for k in registry if not k.startswith("OMI")])
     assert result.product == "TROPOMI_NO2"
     order = [c.key for c in result.considered]
     assert order.index("TROPOMI_NO2") < min(order.index(k) for k in TROPOMI_PERIODS)
@@ -257,7 +279,9 @@ def test_with_no_product_named_the_period_products_rank_last(registry):
     result = _period(registry, area=EUROPE)
     assert result.product == "OMI_NO2"
     order = [c.key for c in result.considered]
-    assert order[-3:] == ["TROPOMI_NO2_CONUS_ANNUAL", "TROPOMI_NO2_ANNUAL", "TROPOMI_NO2_CONUS_SEASONAL"]
+    assert order[-4:] == [
+        "TROPOMI_NO2_CONUS_ANNUAL", "TROPOMI_NO2_ANNUAL", "TROPOMI_NO2_CONUS_SEASONAL", "OMI_NO2_V003",
+    ]
 
 
 def test_the_instrument_alone_still_means_the_monthly_product(registry):

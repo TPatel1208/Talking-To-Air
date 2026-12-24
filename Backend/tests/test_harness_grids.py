@@ -289,6 +289,7 @@ def _value(cfg: Any) -> float:
 # registry entry fails here until its tier is stated.
 EXPECTED_TIERS = {
     "OMI_NO2": QA_NO_FLAG_VARIABLE,
+    "OMI_NO2_V003": QA_NO_FLAG_VARIABLE,
     "TROPOMI_NO2": QA_NO_FLAG_VARIABLE,
     "TROPOMI_NO2_ANNUAL": QA_NO_FLAG_VARIABLE,
     "TROPOMI_NO2_CONUS_ANNUAL": QA_NO_FLAG_VARIABLE,

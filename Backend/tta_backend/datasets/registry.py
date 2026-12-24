@@ -270,7 +270,11 @@ COLLECTIONS_WITHOUT_QUALITY_FLAG: dict[str, str] = {
         "inventory-verified (describe_dataset): L3 AOD is quality-screened at L2 "
         "before gridding, so the grid publishes no per-pixel flag band"
     ),
-    "OMI_NO2": "inventory-verified (describe_dataset): no flag band in the L3 grid",
+    "OMI_NO2": (
+        "granule-verified 2026-12-23 (OMI-Aura_L3-OMNO2d_2026m1218_v004): four NO2 columns and Weight, "
+        "no flag band"
+    ),
+    "OMI_NO2_V003": "inventory-verified (describe_dataset): no flag band in the L3 grid",
     "OMI_O3": "inventory-verified (describe_dataset): no flag band in the L3 grid",
     "TROPOMI_NO2": (
         "inventory-verified (describe_dataset): no flag band. The registered product is "
