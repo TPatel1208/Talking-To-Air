@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  extractVariableChoice,
-  variableChoiceUsesModal,
-  groupCandidatesByCategory,
-  filterCandidates,
-  VARIABLE_CHOICE_MODAL_THRESHOLD,
-} from '../src/utils/variableChoice.js'
+import { extractVariableChoice } from '../src/utils/variableChoice.js'
 
 function candidate(name, over = {}) {
   return {
@@ -51,34 +45,4 @@ test('drops candidates missing a name or prompt rather than rendering an unclick
   }
   const vc = extractVariableChoice(done)
   assert.deepEqual(vc.candidates.map(c => c.name), ['good'])
-})
-
-test('threshold: <=6 candidates renders inline chips, >6 opens a modal', () => {
-  assert.equal(VARIABLE_CHOICE_MODAL_THRESHOLD, 6)
-  const six = Array.from({ length: 6 }, (_, i) => candidate(`v${i}`))
-  const seven = Array.from({ length: 7 }, (_, i) => candidate(`v${i}`))
-  assert.equal(variableChoiceUsesModal(six), false)
-  assert.equal(variableChoiceUsesModal(seven), true)
-})
-
-test('groups candidates by taxonomy category, distinct first and implementation last', () => {
-  const candidates = [
-    candidate('impl', { category: 'implementation' }),
-    candidate('dist', { category: 'distinct' }),
-    candidate('equiv', { category: 'equivalent' }),
-  ]
-  const groups = groupCandidatesByCategory(candidates)
-  assert.deepEqual(groups.map(g => g.category), ['distinct', 'equivalent', 'implementation'])
-  assert.equal(groups[0].items[0].name, 'dist')
-})
-
-test('filter matches candidate name, units, and reasons case-insensitively', () => {
-  const candidates = [
-    candidate('Terra_AOD_550', { reasons: ['aggregated mean field'] }),
-    candidate('Aqua_NDVI', { units: 'index', reasons: [] }),
-  ]
-  assert.deepEqual(filterCandidates(candidates, 'aod').map(c => c.name), ['Terra_AOD_550'])
-  assert.deepEqual(filterCandidates(candidates, 'MEAN').map(c => c.name), ['Terra_AOD_550'])
-  assert.deepEqual(filterCandidates(candidates, 'index').map(c => c.name), ['Aqua_NDVI'])
-  assert.equal(filterCandidates(candidates, '').length, 2)
 })

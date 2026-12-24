@@ -587,6 +587,7 @@ export function AuthenticatedApp({ user, onLogout }) {
       }}>
         <Chat
           messages={messages}
+          runs={runs}
           loading={loading}
           error={error}
           historyError={historyError}

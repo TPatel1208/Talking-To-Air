@@ -1,5 +1,5 @@
 import { Fragment, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
-import QuestionPicker from './QuestionPicker'
+import QuestionCard from './QuestionCard'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
 import { useDocumentDownload } from '../hooks/useDocumentDownload.js'
@@ -419,7 +419,7 @@ function RewritePanel({ documentId, section, rewrite, comment, onChanged }) {
         <div style={{ marginTop: '8px' }}>
           {busy === 'answer'
             ? <div style={{ color: '#57606a' }}>Sending…</div>
-            : <QuestionPicker key={`${rewrite.question.runId}:${rewrite.question.step}`} question={rewrite.question} onAnswer={request => act('answer', request.answer)} />}
+            : <QuestionCard key={`${rewrite.question.runId}:${rewrite.question.step}`} question={rewrite.question} onAnswer={request => act('answer', request.answer)} />}
         </div>
       )}
       {rewrite.status === 'asking' && !rewrite.question && (

@@ -287,7 +287,7 @@ test('a section keeps its latest rewrite; the page reloads itself only while one
     ],
   })
   const [asking, done, unknown] = view.sections.map(s => s.rewrite)
-  assert.deepEqual(asking.question, { runId: 'run_1', step: 'pick', kind: 'pick_one', text: 'Which monitors?', options: ['All', 'Urban'], items: [] })
+  assert.deepEqual(asking.question, { runId: 'run_1', step: 'pick', kind: 'pick_one', text: 'Which monitors?', options: ['All', 'Urban'], items: [], outline: null })
   assert.equal(asking.active, true)
   assert.deepEqual([done.active, done.question, done.reason, done.suggestionId], [false, null, 'Still downloading.', 'rev_1'])
   assert.equal(unknown, null)
