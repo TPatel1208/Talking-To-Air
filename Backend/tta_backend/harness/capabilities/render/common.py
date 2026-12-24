@@ -38,6 +38,9 @@ REFUSALS: dict[str, str] = {
         "{name}: {param} is a wind direction at {count} times, and an angle has no ordinary mean to map; average the eastward "
         "and northward wind with operations.aggregate_time, combine them with operations.wind_from_components, and map that."
     ),
+    "palette_style": "{name}: the palette {palette} does not suit a {style} map; use one of {choices}.",
+    "bad_range": "{name}: vmin and vmax must be given together as finite numbers, with vmin below vmax.",
+    "off_centre_range": "{name}: a diverging map is centred on zero, so vmin must be minus vmax.",
     "no_days": "{name}: {param} has no dated time axis or date column, so it cannot be drawn one map per day.",
     "too_many_days": "{name}: {param} covers {count} days; one map per day draws at most {limit}.",
 }

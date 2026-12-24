@@ -2,6 +2,7 @@
 import unittest
 from pathlib import Path
 
+from tta_backend.domain.charts.colormaps import SEQUENTIAL_PALETTES
 from tta_backend.datasets.registry import load_registry
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.result import CapabilityResult
@@ -161,7 +162,7 @@ RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 
 # Latest version of each workflow. Version 2 of the three below adds the optional cadence input.
 LATEST: dict[str, int] = {name: 1 for name in ORDERS} | {
-    "map": 3, "timeseries": 2, "period-comparison": 2, "monitor-readings": 6,
+    "map": 4, "timeseries": 2, "period-comparison": 2, "monitor-readings": 6,
 }
 # Step orders that differ in a later version, by (name, version).
 VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
@@ -184,6 +185,8 @@ VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
     ),
     # Version 3 can draw one map per day.
     ("map", 3): ("data", "figure", "daily_figure"),
+    # Version 4 takes a palette and a colour range.
+    ("map", 4): ("data", "figure", "daily_figure"),
     # Version 5 makes its table one row per monitor from the readings, on either network, and can draw one
     # monitor map per day.
     ("monitor-readings", 5): (
@@ -339,6 +342,14 @@ class CadenceTests(unittest.TestCase):
         self.assertTrue(spec.inputs["title"].nullable)
         self.assertEqual((spec.step("figure").when, spec.step("daily_figure").when), ('maps == "period"', 'maps == "daily"'))
         self.assertEqual(spec.step("daily_figure").with_["by_day"], True)
+
+    def test_map_version_four_passes_the_palette_and_range_to_both_figures(self):
+        spec = CATALOGUE.get("map", 4)
+        self.assertEqual(tuple(spec.inputs["palette"].options or ()), SEQUENTIAL_PALETTES)
+        for name in ("palette", "vmin", "vmax"):
+            self.assertTrue(spec.inputs[name].nullable)
+            for step in ("figure", "daily_figure"):
+                self.assertEqual(spec.step(step).with_[name], f"${name}")
 
     def test_version_two_passes_the_cadence_to_every_retrieval(self):
         for name, step_ids in CADENCE_STEPS.items():

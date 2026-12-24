@@ -31,6 +31,10 @@ test('outside scrubber mode the Map tab keeps its own scale, untouched', () => {
   assert.equal(resolveScrubberScale(chart, false), null)
 })
 
+test('a range someone chose is kept while scrubbing', () => {
+  assert.equal(resolveScrubberScale({ ...chart, scale: { method: 'custom' } }, true), null)
+})
+
 test('entering scrubber mode swaps in the pooled range and says what it is', () => {
   const scale = resolveScrubberScale(chart, true)
 

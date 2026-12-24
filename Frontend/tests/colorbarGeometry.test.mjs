@@ -47,6 +47,10 @@ test('an explicit (caller-imposed) scale has no clip to disclose', () => {
   assert.equal(scaleClipNote({ method: 'explicit' }), null)
 })
 
+test('a range someone chose is labelled as set manually', () => {
+  assert.match(scaleClipNote({ method: 'custom' }), /set manually/)
+})
+
 test('a payload with no scale field (older charts) discloses nothing', () => {
   assert.equal(scaleClipNote(undefined), null)
   assert.equal(scaleClipNote(null), null)

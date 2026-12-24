@@ -41,6 +41,8 @@ export function scaleClipNote(scale) {
     const p = Number.isFinite(scale.p) ? scale.p : 98
     return `Color scale clipped at ${ordinal(p)} percentile magnitude`
   }
+  // A range someone chose rather than one fitted to the data.
+  if (scale.method === 'custom') return 'Color range set manually'
   return null
 }
 

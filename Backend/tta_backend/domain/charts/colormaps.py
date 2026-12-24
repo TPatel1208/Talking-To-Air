@@ -1,4 +1,4 @@
-"""The colormap a chart payload ships, by variable.
+"""The colormap a chart payload ships, by quantity or by the palette asked for.
 
 The same table as ``utils.colormaps``, which the overlay renderer and the
 export read; a test keeps the two identical.
@@ -6,6 +6,7 @@ export read; a test keeps the two identical.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 import matplotlib as mpl
 import numpy as np
@@ -13,9 +14,32 @@ from matplotlib.colors import ListedColormap
 
 _LUT_SAMPLES = 256
 
-# Sequential variable -> matplotlib (or custom-registered) colormap name.
+# The palettes a map can ask for: matplotlib names, and no2_omi registered below.
+SequentialPalette = Literal[
+    "viridis", "cividis", "plasma", "magma", "inferno", "no2_omi",
+    "YlOrBr", "YlOrRd", "YlGnBu", "Blues", "RdYlBu_r", "twilight",
+]
+DivergingPalette = Literal["RdBu_r", "PuOr_r", "BrBG"]
+Palette = Literal[SequentialPalette, DivergingPalette]
+SEQUENTIAL_PALETTES: tuple[str, ...] = get_args(SequentialPalette)
+DIVERGING_PALETTES: tuple[str, ...] = get_args(DivergingPalette)
+
+# Quantity, in lower case -> its default palette; any other quantity is drawn in viridis.
 _SEQUENTIAL_COLORMAPS = {
-    "NO2": "no2_omi",
+    "no2": "no2_omi",
+    "no2_tropospheric_column": "no2_omi",
+    "hcho_total_column": "plasma",
+    "so2_total_column": "magma",
+    "aod_550nm": "YlOrBr",
+    "air_temperature": "RdYlBu_r",
+    "dew_point": "RdYlBu_r",
+    "temperature_850hpa": "RdYlBu_r",
+    "relative_humidity": "YlGnBu",
+    "precipitation": "YlGnBu",
+    "wind_speed": "cividis",
+    "solar_radiation": "YlOrRd",
+    # Cyclic, so 0 and 360 degrees share a color.
+    "wind_direction": "twilight",
 }
 _DEFAULT_SEQUENTIAL = "viridis"
 _DIVERGING_COLORMAP = "RdBu_r"
@@ -39,11 +63,11 @@ class ColormapResolution:
     lut: list[list[int]]  # [N][4] RGBA, 0-255
 
 
-def resolve(variable: str | None, *, diverging: bool = False) -> ColormapResolution:
+def resolve(quantity: str | None, *, diverging: bool = False) -> ColormapResolution:
     if diverging:
         return _resolve_named(_DIVERGING_COLORMAP)
 
-    name = _SEQUENTIAL_COLORMAPS.get((variable or "").upper(), _DEFAULT_SEQUENTIAL)
+    name = _SEQUENTIAL_COLORMAPS.get((quantity or "").lower(), _DEFAULT_SEQUENTIAL)
     return _resolve_named(name)
 
 
@@ -51,8 +75,7 @@ def by_name(name: str) -> ColormapResolution | None:
     """A colormap this module hands out, looked up by the name a payload
     records. None for any other name, so a request can't pick an arbitrary
     matplotlib colormap."""
-    known = {*_SEQUENTIAL_COLORMAPS.values(), _DEFAULT_SEQUENTIAL, _DIVERGING_COLORMAP}
-    return _resolve_named(name) if name in known else None
+    return _resolve_named(name) if name in SEQUENTIAL_PALETTES or name in DIVERGING_PALETTES else None
 
 
 def _resolve_named(name: str) -> ColormapResolution:
