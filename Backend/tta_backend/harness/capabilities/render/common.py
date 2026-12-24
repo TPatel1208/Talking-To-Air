@@ -88,6 +88,8 @@ def sources(records: tuple[HandleRecord, ...]) -> list[dict[str, Any]]:
                 "handle": record.id,
                 "kind": record.kind,
                 "product": record.descriptor.product,
+                # A grid computed from two products records them as a parameter.
+                "products": record.parameters.get("products"),
                 "quantity": record.descriptor.quantity,
                 "unit": record.descriptor.unit,
                 "summary": record.descriptor.summary,

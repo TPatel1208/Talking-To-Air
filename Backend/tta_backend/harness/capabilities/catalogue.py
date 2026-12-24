@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from tta_backend.harness.capabilities import explain
-from tta_backend.harness.capabilities.operations import compare, days, events, pair, profile, reduce, wind
+from tta_backend.harness.capabilities.operations import compare, days, events, pair, profile, ratio, reduce, wind
 from tta_backend.harness.capabilities.operations import group as operations_group
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
 from tta_backend.harness.capabilities.render import maps, monitor_map, polygon_map, profiles, tables, timeseries
@@ -52,6 +52,7 @@ def build_registry() -> CapabilityRegistry:
         hrrr.CAPABILITIES,
         reduce.CAPABILITIES,
         compare.CAPABILITIES,
+        ratio.CAPABILITIES,
         days.CAPABILITIES,
         events.CAPABILITIES,
         pair.CAPABILITIES,

@@ -25,6 +25,7 @@ import pandas as pd
 import xarray as xr
 from pydantic import Field, JsonValue
 
+from tta_backend.datasets.printing import quantity_name
 from tta_backend.domain.aggregation.aggregation_service import AggregationService
 from tta_backend.domain.charts import media
 from tta_backend.domain.charts.heatmap import (
@@ -114,12 +115,13 @@ def _build(
     if units:
         field = field.assign_attrs(units=units)
     is_aggregated = agg_meta["n_granules"] > 1
+    named = weather_name(quantity_name(variable))
     if title:
         resolved_title = title
     elif is_aggregated:
-        resolved_title = f"{weather_name(variable)} {agg_meta['title_suffix']} over {title_place}"
+        resolved_title = f"{named} {agg_meta['title_suffix']} over {title_place}"
     else:
-        resolved_title = f"{weather_name(variable)} over {title_place}"
+        resolved_title = f"{named} over {title_place}"
 
     diverging = style == "diverging"
     payload = heatmap_payload(

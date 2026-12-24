@@ -5,7 +5,7 @@ from tta_backend.harness.capabilities.registry import Group
 
 GROUP = Group(
     name="operations",
-    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, daily peaks, thresholds, satellite-to-monitor pairing, wind averages.",
+    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, HCHO/NO2 ratio, peaks, thresholds, monitor pairing, mean wind.",
     notes=(
         "Every operation takes handle ids and returns a new handle with a small summary; it never retrieves data. "
         "aggregate_time turns a grid with a time axis into one map (mean, median, max, min or std per cell). "
@@ -16,6 +16,11 @@ GROUP = Group(
         "mean, min, max, where the max is, and the fraction of cells paired in its summary; grids are not "
         "regridded, and two products are compared only with a disclosure naming both; use over=one_period when "
         "both should cover the same dates. "
+        "ratio maps HCHO/NO2, a screening indicator of whether ozone formation is NOx- or VOC-sensitive; use it when "
+        "that question comes up. Get both inputs with sources.satellite.get_data (quantity hcho_total_column, then "
+        "no2_tropospheric_column) for the same area handle and the same dates, ideally several warm-season weeks, and "
+        "pass them as retrieved, not averaged, so scans are paired. TEMPO works; OMI's two grids do not line up. "
+        "hours=midday keeps early-afternoon scans; classes are given only for a threshold set you name. "
         "line_summary gives a table of one row per line of a series, such as one per monitor: its minimum, mean "
         "and maximum, with each day's value as a column for a daily series of up to a month. "
         "daily_peak lists each day's highest value, when and where. threshold lists what is above a level you give "

@@ -29,6 +29,22 @@ _AREA_VOLUME = re.compile(r"\b(k?m|cm|mm)([23])\b")
 _SUPERSCRIPTS = {"2": "²", "3": "³"}
 
 
+# Computed quantities whose id does not read as words.
+_QUANTITY_NAMES = {"hcho_no2_ratio": "HCHO/NO2 ratio"}
+# One of them, or its change between two grids, as a quantity or as a variable name.
+_COMPUTED = re.compile(rf"({'|'.join(_QUANTITY_NAMES)})(?:[ _](difference|percent[ _]change))?")
+
+
+def quantity_name(quantity: str) -> str:
+    """A computed quantity, or its difference or percent change, as titles, legends and captions print it;
+    any other name as it is."""
+    match = _COMPUTED.fullmatch(quantity)
+    if match is None:
+        return quantity
+    change = f" {match[2].replace('_', ' ')}" if match[2] else ""
+    return f"{_QUANTITY_NAMES[match[1]]}{change}"
+
+
 def unit_key(unit: str) -> str:
     """A unit compared loosely: case, spaces, micro signs and superscripts 2 and 3 ignored."""
     return (
@@ -187,6 +203,7 @@ __all__ = [
     "printed_unit",
     "prose_date",
     "prose_dates",
+    "quantity_name",
     "short_date",
     "shown_unit",
     "table_date",

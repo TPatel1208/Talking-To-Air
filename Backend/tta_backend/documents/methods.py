@@ -28,7 +28,7 @@ from typing import Any, Protocol
 from tta_backend.datasets.printing import prose_date
 from tta_backend.datasets.qa_flags import QA_CF_DETERMINISTIC, QA_INFERRED, QA_VERIFIED
 from tta_backend.datasets.registry import load_registry
-from tta_backend.documents.captions import NAMES, date_span, product_name, quantity_text, recorded_sources
+from tta_backend.documents.captions import NAMES, date_span, product_name, quantity_text, recorded_sources, source_products
 from tta_backend.documents.model import Revision, Section
 from tta_backend.documents.nodes import FindingRef, figure_refs, inline_nodes, table_refs
 from tta_backend.documents.references import has_doi, is_catalogued, reference_text
@@ -181,7 +181,7 @@ class Uses:
         run_id = (payload.get("metadata") or {}).get("run_id")
         if isinstance(run_id, str):
             self.add(run_id, label)
-        self.products.extend(str(s["product"]) for s in recorded_sources(payload) if s.get("product"))
+        self.products.extend(p for s in recorded_sources(payload) for p in source_products(s))
 
 
 def printed_uses(

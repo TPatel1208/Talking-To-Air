@@ -3,7 +3,8 @@
 On disk a pack holds ``<root>/<pack>/notes/<id>.md``: YAML frontmatter, then a
 short markdown body. The frontmatter has ``id`` (the file stem), ``title`` and
 at least one of ``datasets`` (dataset registry keys, or a ``SOURCE_PRODUCTS``
-name), ``quantities`` (the registry's canonical quantities) and ``pollutants``
+name), ``quantities`` (the registry's canonical
+quantities, or one of ``DERIVED_QUANTITIES``) and ``pollutants``
 (keys of ``standards.yaml``).
 A note applies when any of its keys is in play.
 
@@ -38,6 +39,8 @@ _ERROR_PREFIX = "Value error, "
 # Products a source records on its results that are not in the dataset
 # registry; a note keyed to one applies to that source's results.
 SOURCE_PRODUCTS = frozenset({"AirNow", "AirNow weather", "NOAA HRRR", "NOAA NCEI hourly stations"})
+# Quantities an operation computes, which no registered dataset measures.
+DERIVED_QUANTITIES = frozenset({"hcho_no2_ratio"})
 
 
 class NoteError(Exception):
@@ -223,7 +226,7 @@ def load_note(
         if key not in datasets and key not in SOURCE_PRODUCTS:
             add(f"dataset {key} is not in the dataset registry")
     for key in front.quantities:
-        if key not in known_quantities:
+        if key not in known_quantities and key not in DERIVED_QUANTITIES:
             add(f"quantity {key} is not measured by any registered dataset or weather source")
     for key in front.pollutants:
         if key not in known_pollutants:

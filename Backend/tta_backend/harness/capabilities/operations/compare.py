@@ -13,10 +13,10 @@ import numpy as np
 import xarray as xr
 from pydantic import Field, JsonValue
 
+from tta_backend.datasets.printing import quantity_name
 from tta_backend.domain.analysis.checks import (
     disjoint_periods,
     grid_mismatch,
-    time_range,
     units_mismatch,
     variable_mismatch,
 )
@@ -34,12 +34,16 @@ from tta_backend.harness.capabilities.common import period_json, plain
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.operations.common import (
     GridInput,
+    agreed,
     derived,
     grid_dataset,
+    input_products,
     insufficient,
     open_grid_input,
+    period_range,
     refuse,
     refuse_mismatch,
+    shared_masking,
 )
 from tta_backend.harness.capabilities.operations.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
@@ -75,14 +79,6 @@ class DifferenceParams(Params):
     threshold: float | None = Field(default=None, gt=0, description="A change magnitude; the summary reports the area reaching it.")
 
 
-def _period_range(grid: GridInput) -> tuple[str | None, str | None]:
-    start, end = time_range(grid.data)
-    if start is not None:
-        return start, end
-    period = grid.record.descriptor.period
-    return (period.start, period.end) if period is not None else (None, None)
-
-
 def _quantities(a: GridInput, b: GridInput) -> tuple[str | None, str | None]:
     return a.record.descriptor.quantity, b.record.descriptor.quantity
 
@@ -99,7 +95,7 @@ def _check(call: Call[DifferenceParams], a: GridInput, b: GridInput) -> None:
     if mismatch is not None:
         raise refuse_mismatch(call, mismatch)
     if call.params.over == "one_period":
-        mismatch = disjoint_periods(_period_range(a), _period_range(b))
+        mismatch = disjoint_periods(period_range(a), period_range(b))
         if mismatch is not None:
             raise refuse_mismatch(call, mismatch)
 
@@ -108,18 +104,8 @@ def _time_mean(grid: GridInput) -> xr.DataArray:
     return reduce_over_time(grid.data, "mean", grid.cadence)[0].transpose("lat", "lon")
 
 
-def _agreed(a: Any, b: Any) -> Any:
-    return a if a == b else None
-
-
-def _masking(a: GridInput, b: GridInput) -> dict[str, JsonValue]:
-    """The keys both inputs agree on, A's region cells, and each input's full provenance."""
-    agreed: dict[str, JsonValue] = {k: v for k, v in a.masking.items() if k != "region_cells" and b.masking.get(k) == v}
-    return {**agreed, "region_cells": a.masking.get("region_cells"), "inputs": [a.masking, b.masking]}
-
-
 def _period(a: GridInput, b: GridInput) -> Period | None:
-    return _agreed(a.record.descriptor.period, b.record.descriptor.period)  # type: ignore[no-any-return]
+    return agreed(a.record.descriptor.period, b.record.descriptor.period)  # type: ignore[no-any-return]
 
 
 def _period_text(period: Period | None) -> str:
@@ -189,12 +175,19 @@ async def _difference(call: Call[DifferenceParams]) -> CapabilityResult:
     parameters: dict[str, JsonValue] = {**call.recorded}
     if da.period != db.period:
         parameters["periods"] = {"a": period_json(da.period), "b": period_json(db.period)}
+    products = input_products(a, b)
+    if products is not None:
+        parameters["products"] = products
+    field = out["field"]
+    if quantity_name(quantity) != quantity:
+        # A map of it is titled from the variable, which must not read as the quantity itself.
+        field = field.rename(quantity.replace(" ", "_"))
     record = await call.mint(
-        "grid", grid_dataset(out["field"], unit),
+        "grid", grid_dataset(field, unit),
         derived(
             a.record, f"{what}{_periods_note(a, b)} of {db.summary} minus {da.summary}",
-            quantity=quantity, unit=unit, product=_agreed(da.product, db.product),
-            region=region, period=_period(a, b), masking=_masking(a, b),
+            quantity=quantity, unit=unit, product=agreed(da.product, db.product),
+            region=region, period=_period(a, b), masking=shared_masking(a, b),
         ),
         parameters=parameters,
     )

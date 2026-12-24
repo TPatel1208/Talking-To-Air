@@ -14,7 +14,7 @@ import xarray as xr
 from pydantic import JsonValue
 
 from tta_backend.datasets.registry import load_registry
-from tta_backend.domain.analysis.checks import Mismatch
+from tta_backend.domain.analysis.checks import Mismatch, time_range
 from tta_backend.domain.weather.variables import CIRCULAR
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import fact, plain, refusal, short
@@ -129,6 +129,37 @@ async def open_grid_input(call: Call[Any], param: str) -> GridInput:
     masking: dict[str, JsonValue] = {str(k): plain(v) for k, v in grid.masking.items()}
     masking["region_cells"] = grid.region_cells
     return GridInput(record=record, data=data, unit=str(unit) if unit else None, masking=masking)
+
+
+def period_range(grid: GridInput) -> tuple[str | None, str | None]:
+    """A grid's first and last time, or its recorded period when it has no time axis."""
+    start, end = time_range(grid.data)
+    if start is not None:
+        return start, end
+    period = grid.record.descriptor.period
+    return (period.start, period.end) if period is not None else (None, None)
+
+
+def agreed(a: Any, b: Any) -> Any:
+    """The value both inputs hold, or None."""
+    return a if a == b else None
+
+
+def input_products(*inputs: GridInput) -> list[JsonValue] | None:
+    """Every product behind the inputs, when one of them was itself computed from several; None otherwise."""
+    if not any(isinstance(grid.record.parameters.get("products"), list) for grid in inputs):
+        return None
+    found: list[JsonValue] = []
+    for grid in inputs:
+        several = grid.record.parameters.get("products")
+        found.extend(several if isinstance(several, list) else [grid.record.descriptor.product])
+    return [p for p in dict.fromkeys(str(p) for p in found if p)]
+
+
+def shared_masking(a: GridInput, b: GridInput) -> dict[str, JsonValue]:
+    """The keys both inputs agree on, A's region cells, and each input's full provenance."""
+    same: dict[str, JsonValue] = {k: v for k, v in a.masking.items() if k != "region_cells" and b.masking.get(k) == v}
+    return {**same, "region_cells": a.masking.get("region_cells"), "inputs": [a.masking, b.masking]}
 
 
 @dataclass(frozen=True)

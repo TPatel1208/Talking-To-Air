@@ -220,6 +220,23 @@ def cos_lat_weights(da: xr.DataArray) -> xr.DataArray | None:
     return cast(xr.DataArray, np.cos(np.deg2rad(da[lat_name].astype("float64"))))
 
 
+def cadence_buckets(times: Any, cadence: str) -> np.ndarray | None:
+    """The cadence bucket each time falls in, as labels; None when the cadence
+    is unknown or the times cannot be bucketed, so every step weighs the same."""
+    if cadence not in CADENCES:
+        return None
+    try:
+        stamps = pd.to_datetime(np.asarray(times))
+        if cadence in PANDAS_PERIOD:
+            buckets = stamps.to_period(PANDAS_PERIOD[cadence])
+        else:
+            buckets = stamps.floor(PANDAS_FLOOR[cadence])
+        return np.asarray([str(b) for b in buckets])
+    except Exception:
+        # Non-datetime or otherwise unbucketable time axis -- never fatal.
+        return None
+
+
 def area_weighted_mean(da: xr.DataArray) -> float:
     """Cosine-latitude area-weighted mean over a (lat, lon) field — the ONE
     definition of a regional mean, shared by the statistics tool and the
@@ -1258,17 +1275,8 @@ class AggregationService:
         weight rather than a ``groupby(...).mean().mean("bucket")`` so the
         reduction keeps its shape: same laziness, same dim order, same attrs.
         """
-        if cadence not in CADENCES:
-            return da.reduce(np.nanmean, dim=time_dim)
-        try:
-            stamps = pd.to_datetime(np.asarray(da[time_dim].values))
-            if cadence in PANDAS_PERIOD:
-                buckets = stamps.to_period(PANDAS_PERIOD[cadence])
-            else:
-                buckets = stamps.floor(PANDAS_FLOOR[cadence])
-            labels = np.asarray([str(b) for b in buckets])
-        except Exception:
-            # Non-datetime or otherwise unbucketable time axis -- never fatal.
+        labels = cadence_buckets(da[time_dim].values, cadence)
+        if labels is None:
             return da.reduce(np.nanmean, dim=time_dim)
         bucket_of = xr.DataArray(
             labels, dims=[time_dim], coords={time_dim: da[time_dim]},

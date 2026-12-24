@@ -42,6 +42,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 from shapely.validation import make_valid
 
+from tta_backend.datasets.printing import quantity_name
 from tta_backend.datasets.standards import load_standards
 from tta_backend.documents.artifacts import is_map_table
 from tta_backend.documents.basemap import draw_basemap
@@ -764,7 +765,7 @@ def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | 
         ax.add_geometries(outlines, crs=ccrs.PlateCarree(), facecolor="none", edgecolor=SMOKE_EDGE, linewidth=0.6, zorder=3)
     _draw_points(ax, _overlay_points(payload), width_in)
     colorbar = fig.colorbar(mesh, ax=ax, orientation="horizontal", location="bottom", shrink=0.7, aspect=40, pad=0.02)
-    label = str(payload.get("units") or payload.get("variable") or "")
+    label = str(payload.get("units") or quantity_name(str(payload.get("variable") or "")))
     colorbar.set_label(_unit_label(label), fontsize=base)
     colorbar.ax.tick_params(labelsize=small, width=0.5, length=2.5)
     colorbar.ax.xaxis.get_offset_text().set_fontsize(small)
