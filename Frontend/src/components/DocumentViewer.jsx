@@ -2,7 +2,7 @@ import { Fragment, Suspense, lazy, useCallback, useEffect, useRef, useState } fr
 import QuestionPicker from './QuestionPicker'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
-import { fetchDocumentDocx } from '../utils/documentDownload.js'
+import { useDocumentDownload } from '../hooks/useDocumentDownload.js'
 import {
   APPENDIX_ANCHOR,
   COMMENT_CATEGORIES,
@@ -36,7 +36,6 @@ import {
   startReview,
   updatedLabel,
 } from '../utils/documentView.js'
-import { saveBlob } from '../utils/saveBlob.js'
 import { smallButtonStyle } from '../utils/metadataUiHelpers.js'
 
 // The editor is a large bundle, fetched the first time a section is edited.
@@ -834,23 +833,16 @@ function ReviewButton({ documentId, review, disabled, onStarted }) {
   )
 }
 
-function DownloadButton({ documentId, title }) {
-  const [state, setState] = useState('')
-  async function download() {
-    setState('downloading')
-    try {
-      const { blob, filename } = await fetchDocumentDocx({ apiBase: API_BASE, documentId, title, fetcher: apiFetch })
-      saveBlob(filename, blob)
-      setState('')
-    } catch (error) {
-      setState(error.message || 'Download failed')
-    }
-  }
+function DownloadButtons({ documentId, title }) {
+  const { busy, error, download } = useDocumentDownload(documentId, title)
   return (
     <>
-      {state && state !== 'downloading' && <span role="alert" style={{ fontSize: '11px', color: 'var(--error)' }}>{state}</span>}
-      <button type="button" onClick={download} disabled={state === 'downloading'} style={primaryButtonStyle}>
-        {state === 'downloading' ? 'Preparing…' : 'Download Word'}
+      {error && <span role="alert" style={{ fontSize: '11px', color: 'var(--error)' }}>{error}</span>}
+      <button type="button" onClick={() => download('pdf')} disabled={!!busy} style={smallButtonStyle}>
+        {busy === 'pdf' ? 'Preparing…' : 'Download PDF'}
+      </button>
+      <button type="button" onClick={() => download('docx')} disabled={!!busy} style={primaryButtonStyle}>
+        {busy === 'docx' ? 'Preparing…' : 'Download Word'}
       </button>
     </>
   )
@@ -896,7 +888,7 @@ function useDocumentPages(documentId, view, asked, ready) {
   return state.key === textKey ? state.pages : null
 }
 
-/* A document in the centre pane: a bar with Refresh, Review and Download Word over the scrolling page. Review checks
+/* A document in the centre pane: a bar with Refresh, Review and the downloads over the scrolling page. Review checks
    the sections for statements that disagree, leaving reviewer comments and drafting fixes; each section
    takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
    when a run has a question), and shows suggested rewrites to accept or reject. */
@@ -951,7 +943,7 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
         </span>
         <button type="button" onClick={() => { setNonce(n => n + 1); setRefreshes(n => n + 1) }} disabled={loading} style={smallButtonStyle}>Refresh</button>
         <ReviewButton documentId={documentId} review={view?.review} disabled={!view} onStarted={() => setNonce(n => n + 1)} />
-        <DownloadButton documentId={documentId} title={view?.title || title} />
+        <DownloadButtons documentId={documentId} title={view?.title || title} />
       </div>
       <div ref={scrollRoot} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '22px', background: 'var(--bg-secondary)' }}>
         {loaded.error && !loading && <div role="alert" style={{ ...noticeStyle, maxWidth: '780px', margin: '0 auto 12px' }}>{loaded.error}</div>}

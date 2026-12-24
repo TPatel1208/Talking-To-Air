@@ -86,6 +86,28 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ozone: June 1/2, 2024", words)
         self.assertIn("Ozone stayed in the good range.", words)
 
+    async def test_the_pdf_is_made_from_the_word_file(self):
+        document = await self.written("user-a", "Ozone: June 1/2, 2024")
+        with mock.patch.object(self.api, "pdf_file", mock.AsyncMock(return_value=b"%PDF")) as made:
+            response = await self.get(f"/documents/{document.id}/pdf", self.mine)
+            other = await self.get(f"/documents/{document.id}/pdf", self.theirs)
+        self.assertEqual((response.status_code, response.content), (200, b"%PDF"))
+        self.assertEqual(response.headers["content-type"], "application/pdf")
+        self.assertEqual(
+            response.headers["content-disposition"], 'attachment; filename="ozone-june-1-2-2024.pdf"',
+        )
+        self.assertEqual(other.status_code, 404)
+        [call] = made.await_args_list
+        words = [p.text for p in open_docx(io.BytesIO(call.args[0])).paragraphs]
+        self.assertIn("Ozone stayed in the good range.", words)
+
+    async def test_a_pdf_that_cannot_be_made_is_a_503(self):
+        document = await self.written("user-a", "Ozone report")
+        with mock.patch.object(self.api, "pdf_file", mock.AsyncMock(side_effect=self.api.LayoutFailed)):
+            response = await self.get(f"/documents/{document.id}/pdf", self.mine)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("download the Word file", response.json()["detail"])
+
     async def test_another_users_and_a_missing_document_are_alike_404(self):
         document = await self.written("user-a", "Mine")
         other = await self.get(f"/documents/{document.id}/docx", self.theirs)
@@ -410,7 +432,7 @@ class DocumentRoutesTests(unittest.IsolatedAsyncioTestCase):
         document = await self.written("user-a", "Mine")
         [section] = await self.store.sections("user-a", document.id)
         for path in (
-            "/documents", f"/documents/{document.id}/docx", f"/documents/{document.id}/view",
+            "/documents", f"/documents/{document.id}/docx", f"/documents/{document.id}/pdf", f"/documents/{document.id}/view",
             f"/documents/{document.id}/sections/{section.id}/figures/0",
             f"/documents/{document.id}/sections/{section.id}/edit",
         ):

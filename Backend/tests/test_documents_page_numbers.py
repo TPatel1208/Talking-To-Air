@@ -16,7 +16,7 @@ from unittest import mock
 
 from docx import Document as open_docx
 from docx.oxml.ns import qn
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 
 from tests.test_documents_render_docx import NOW, USER, FakeCharts, para, revision, section, text
 from tta_backend.documents import page_numbers as layout
@@ -77,6 +77,14 @@ class LayoutTests(unittest.IsolatedAsyncioTestCase):
         with (found_program("soffice"),
               mock.patch.object(layout, "_pdf", side_effect=TimeoutError)):
             self.assertEqual(await layout.page_numbers(packed("one")), {})
+
+    async def test_without_libreoffice_or_when_it_fails_there_is_no_pdf(self):
+        with found_program(None), self.assertRaises(layout.LayoutFailed):
+            await layout.pdf_file(b"")
+        with (found_program("soffice"),
+              mock.patch.object(layout, "_pdf", side_effect=FileNotFoundError),
+              self.assertRaises(layout.LayoutFailed)):
+            await layout.pdf_file(packed("one"))
 
     async def test_a_file_is_laid_out_once_whenever_it_was_written(self):
         with (found_program("soffice"),
@@ -160,3 +168,22 @@ class ContentsTests(unittest.IsolatedAsyncioTestCase):
         entries = await self.exported(layout.page_numbers)
         self.assertEqual(entries[0][0], "1 First\t2")
         self.assertGreater(int(entries[1][0].split("\t")[1]), 2)
+
+    @unittest.skipUnless(shutil.which("soffice"), "LibreOffice is not installed")
+    async def test_the_pdfs_contents_and_outline_lead_to_the_pages_the_contents_give(self):
+        sections, revisions = self.report()
+        data = await render_docx(
+            self.document, sections, revisions, user_id=USER, reader=self.reader, pages=layout.page_numbers,
+        )
+        pages = await layout.page_numbers(data)
+        reader = PdfReader(io.BytesIO(await layout.pdf_file(data)))
+        expected = [pages[name] for name in NAMES]
+        contents = reader.pages[0]
+        links = [note.get_object() for note in contents["/Annots"]]
+        numbers = {page.indirect_reference.idnum: number for number, page in enumerate(reader.pages, start=1)}
+        # An entry's text and its page number may each be a link.
+        led = sorted({numbers[link["/Dest"][0].idnum] for link in links if link["/Subtype"] == "/Link"})
+        self.assertEqual(led, expected)
+        outline = [(item.title, reader.get_destination_page_number(item) + 1) for item in reader.outline]
+        self.assertEqual(outline, [("1 First", expected[0]), ("2 Second", expected[1])])
+        self.assertEqual(reader.trailer["/Root"]["/PageMode"], "/UseOutlines")
