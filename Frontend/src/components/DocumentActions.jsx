@@ -1,8 +1,5 @@
-import { useState } from 'react'
-import { apiFetch } from '../utils/apiFetch.js'
-import { API_BASE } from '../config.js'
-import { fetchDocumentDocx, normalizeDocuments } from '../utils/documentDownload.js'
-import { saveBlob } from '../utils/saveBlob.js'
+import { useDocumentDownload } from '../hooks/useDocumentDownload.js'
+import { normalizeDocuments } from '../utils/documentDownload.js'
 import { updatedLabel } from '../utils/documentView.js'
 
 const linkStyle = {
@@ -11,20 +8,7 @@ const linkStyle = {
 }
 
 function DocumentRow({ item, onOpen, open, listed }) {
-  const [state, setState] = useState('')
-
-  async function download() {
-    setState('downloading')
-    try {
-      const { blob, filename } = await fetchDocumentDocx({
-        apiBase: API_BASE, documentId: item.id, title: item.title, fetcher: apiFetch,
-      })
-      saveBlob(filename, blob)
-      setState('')
-    } catch (error) {
-      setState(error.message || 'Download failed')
-    }
-  }
+  const { busy, error, download } = useDocumentDownload(item.id, item.title)
 
   const updated = listed ? updatedLabel(item.updatedAt) : ''
   return (
@@ -44,17 +28,18 @@ function DocumentRow({ item, onOpen, open, listed }) {
           {open ? 'Opened' : 'Open'}
         </button>
       )}
-      <button type="button" onClick={download} disabled={state === 'downloading'} style={linkStyle}>
-        {state === 'downloading' ? 'Preparing download' : 'Download Word'}
+      <button type="button" onClick={() => download('docx')} disabled={!!busy} style={linkStyle}>
+        {busy === 'docx' ? 'Preparing download' : 'Download Word'}
       </button>
-      {state && state !== 'downloading' && (
-        <span role="alert" style={{ fontSize: '11px', color: 'var(--error, #b42318)' }}>{state}</span>
-      )}
+      <button type="button" onClick={() => download('pdf')} disabled={!!busy} style={linkStyle}>
+        {busy === 'pdf' ? 'Preparing download' : 'Download PDF'}
+      </button>
+      {error && <span role="alert" style={{ fontSize: '11px', color: 'var(--error, #b42318)' }}>{error}</span>}
     </div>
   )
 }
 
-/* Under an answer: each document the turn wrote, to open in the centre pane or download as Word. */
+/* Under an answer: each document the turn wrote, to open in the centre pane or download as Word or PDF. */
 // `listed` lays the rows out as the Documents tab's list, each with when it was last updated.
 export default function DocumentActions({ documents, onOpen, openId = null, listed = false }) {
   const items = listed ? documents : normalizeDocuments(documents)

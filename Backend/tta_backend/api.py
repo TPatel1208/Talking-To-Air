@@ -103,7 +103,7 @@ from tta_backend.documents.model import (
 from tta_backend.documents.nodes import SectionBody
 from tta_backend.documents.service import DocumentService
 from tta_backend.documents.methods import StoresMethods
-from tta_backend.documents.page_numbers import page_numbers
+from tta_backend.documents.page_numbers import LayoutFailed, page_numbers, pdf_file
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import (
     FigureCache, StaleFigure, change_view, contents_view, document_view, edit_view, figure_view, methods_view, review_view,
@@ -1778,10 +1778,8 @@ async def view_document_figure(
     return found
 
 
-@app.get("/documents/{document_id}/docx")
-@limiter.limit("10/minute")
-async def export_document_docx(document_id: str, request: Request) -> Response:
-    """The document as a Word file. A missing document and another user's alike are 404."""
+async def _word_file(request: Request, document_id: str) -> tuple[bytes, str]:
+    """The caller's document as a Word file, and the name to save it under, without an extension."""
     host, store = _documents_host()
     user_id = request.state.current_user.id
     document, sections, revisions = await _document_parts(store, user_id, document_id)
@@ -1790,13 +1788,37 @@ async def export_document_docx(document_id: str, request: Request) -> Response:
             document, sections, revisions, user_id=user_id, reader=_document_reader(host),
             methods=StoresMethods(host.stores, _data_service(request)), pages=page_numbers,
         )
-    filename = _safe_artifact_filename(document.title or document.id)
+    return data, _safe_artifact_filename(document.title or document.id)
+
+
+def _download(data: bytes, media_type: str, filename: str) -> Response:
     return Response(
         content=data,
-        media_type=DOCX_MEDIA_TYPE,
-        headers={"Content-Disposition": f'attachment; filename="{filename}.docx"', "Cache-Control": "no-store"},
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
     )
 
+
+@app.get("/documents/{document_id}/docx")
+@limiter.limit("10/minute")
+async def export_document_docx(document_id: str, request: Request) -> Response:
+    """The document as a Word file. A missing document and another user's alike are 404."""
+    data, filename = await _word_file(request, document_id)
+    return _download(data, DOCX_MEDIA_TYPE, f"{filename}.docx")
+
+
+@app.get("/documents/{document_id}/pdf")
+@limiter.limit("10/minute")
+async def export_document_pdf(document_id: str, request: Request) -> Response:
+    """The document's Word file as a PDF, its contents linked; 503 when the server cannot lay it out."""
+    data, filename = await _word_file(request, document_id)
+    try:
+        pdf = await pdf_file(data)
+    except LayoutFailed:
+        raise HTTPException(
+            status_code=503, detail="The PDF could not be made. Try again, or download the Word file.",
+        ) from None
+    return _download(pdf, "application/pdf", f"{filename}.pdf")
 
 
 class CommentRequest(BaseModel):
