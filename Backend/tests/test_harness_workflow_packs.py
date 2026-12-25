@@ -35,10 +35,12 @@ ORDERS: dict[str, tuple[str, ...]] = {
     "fire-map": ("fires", "figure"),
     "smoke-fire-map": ("extent", "fires", "figure"),
     "satellite-image": ("image",),
+    "spc-upper-air-chart": ("chart",),
     "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
     "fire-ozone-evidence": (
         "find", "modelled", "readings", "exceedances", "matched", "figure_table", "fire_part", "figure_map",
     ),
+    "upper-air-map": ("temperature", "height", "eastward", "northward", "ground", "fires", "figure", "fire_figure"),
 }
 CONNECTORS: dict[str, frozenset[str]] = {
     "map": frozenset({"earthdata"}),
@@ -53,8 +55,10 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "fire-map": frozenset({"firms"}),
     "smoke-fire-map": frozenset({"firms"}),
     "satellite-image": frozenset(),
+    "spc-upper-air-chart": frozenset(),
     "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
     "fire-ozone-evidence": frozenset({"epa_aqs"}),
+    "upper-air-map": frozenset({"firms"}),
 }
 # Connectors that differ in a later version, by (name, version).
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
@@ -62,6 +66,8 @@ VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
     ("monitor-readings", 5): frozenset({"epa_aqs", "airnow"}),
     ("monitor-readings", 6): frozenset({"epa_aqs", "airnow"}),
     ("monitor-readings", 7): frozenset({"epa_aqs", "airnow"}),
+    # Fires are read only when an area for them is given.
+    ("upper-air-map", 1): frozenset({"firms"}),
 }
 
 # What each capability a spec reads sets, read from the capability code. A name under
@@ -192,10 +198,17 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "summary": frozenset({"places", "days", "max_fire_ozone", "days_large"}),
         "values": frozenset({"uncovered_days", "area_name", "period_text"}),
     },
+    "sources.spc.upper_air_chart": {
+        "summary": frozenset({"render_type", "title", "source_handles", "valid_time"}),
+        "values": frozenset({"source_url", "valid_time", "period_text"}),
+    },
     "sources.imagery.true_color": {
         "summary": frozenset({"render_type", "title", "source_handles", "satellite", "date"}),
         "values": frozenset({"source_url", "area_name", "period_text"}),
         "quality": frozenset({"missing_fraction"}),
+    },
+    "render.upper_air_map": {
+        "values": frozenset({"valid_time", "highs", "lows", "greatest_height", "place_wind", "place_temperature", "overlay_points"}),
     },
     "sources.smoke.get_extent": {
         "summary": frozenset({"plumes", "by_density", "area_km2", "first_start", "last_end"}),
@@ -341,6 +354,9 @@ class PackLoadTests(unittest.TestCase):
                 continue
             with self.subTest(f"{spec.name} v{spec.version}"):
                 self.assertEqual(spec.required_connectors(CAPABILITIES), CONNECTORS[spec.name])
+        upper_air = CATALOGUE.get("upper-air-map", 1)
+        self.assertEqual(upper_air.required_connectors(CAPABILITIES), frozenset())
+        self.assertEqual(upper_air.required_connectors(CAPABILITIES, {"fires_in": "Kansas"}), frozenset())
         v4 = CATALOGUE.get("monitor-readings", 4)
         cases = {
             # The network rule decides at run time, so nothing is needed beforehand.

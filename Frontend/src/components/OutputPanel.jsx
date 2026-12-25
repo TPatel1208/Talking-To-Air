@@ -6,6 +6,7 @@ import MapLibreHeatmapPanel from './MapLibreHeatmapPanel.jsx'
 import MapLibreSmokePanel from './MapLibreSmokePanel.jsx'
 import MapLibrePolygonPanel from './MapLibrePolygonPanel.jsx'
 import SatelliteImagePanel from './SatelliteImagePanel.jsx'
+import WeatherChartPanel from './WeatherChartPanel.jsx'
 import HeatmapMultiPanel from './HeatmapMultiPanel.jsx'
 import CompareGrid from './CompareGrid.jsx'
 import ArtifactMessage, { TableArtifactMessage } from './ArtifactMessage'
@@ -781,6 +782,7 @@ const CHART_TABS = {
   // A polygon map that is not smoke; smoke is shown as smoke_map (asSmokeMap).
   polygon_map: ['map', 'metadata'],
   satellite_image: ['map', 'metadata'],
+  weather_chart: ['map', 'metadata'],
   heatmap: ['map', 'statistics', 'metadata'],
   heatmap_multi: ['map', 'metadata'],
   timeseries: ['chart', 'statistics', 'metadata'],
@@ -798,8 +800,8 @@ const ARTIFACT_TABS = {
   table: ['table', 'metadata'],
   timeseries: ['metadata'],
 }
-// Polygon maps and satellite images have no gridded variable to relate and no figure or table export of their own.
-const POLYGON_TYPES = new Set(['smoke_map', 'polygon_map', 'satellite_image'])
+// Polygon maps and finished pictures have no gridded variable to relate and no figure or table export of their own.
+const POLYGON_TYPES = new Set(['smoke_map', 'polygon_map', 'satellite_image', 'weather_chart'])
 const TAB_LABELS = { map: 'Map', chart: 'Chart', statistics: 'Statistics', metadata: 'Metadata', table: 'Table' }
 
 const paneButtonStyle = {
@@ -1174,6 +1176,7 @@ export default function OutputPanel({
         {activeTab === 'map' && chart.type === 'smoke_map' && <MapLibreSmokePanel payload={chart} />}
         {activeTab === 'map' && chart.type === 'polygon_map' && <MapLibrePolygonPanel payload={chart} />}
         {activeTab === 'map' && chart.type === 'satellite_image' && <SatelliteImagePanel payload={chart} />}
+        {activeTab === 'map' && chart.type === 'weather_chart' && <WeatherChartPanel payload={chart} />}
         {activeTab === 'map' && chart.type === 'heatmap_multi' && <HeatmapMultiPanel payload={chart} />}
         {activeTab === 'chart' && chart.type === 'timeseries' && <TimeSeriesPanel payload={chart} />}
         {activeTab === 'chart' && chart.type === 'profile' && <ProfilePanel payload={chart} />}

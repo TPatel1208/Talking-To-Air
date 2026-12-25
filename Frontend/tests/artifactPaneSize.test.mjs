@@ -18,7 +18,7 @@ test('documents and artifacts are half the row', () => {
 })
 
 test('map charts are wider than plot charts', () => {
-  for (const chartType of ['heatmap', 'heatmap_multi', 'smoke_map', 'polygon_map', 'satellite_image']) {
+  for (const chartType of ['heatmap', 'heatmap_multi', 'smoke_map', 'polygon_map', 'satellite_image', 'weather_chart']) {
     assert.equal(paneWidth({ kind: 'chart', chartType }), '55%', chartType)
   }
   for (const chartType of ['timeseries', 'profile']) {

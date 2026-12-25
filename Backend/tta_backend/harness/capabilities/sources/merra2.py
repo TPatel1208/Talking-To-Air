@@ -114,7 +114,11 @@ SOURCES: Mapping[str, _Source] = {
         note="Mixing height is the model's own planetary boundary layer height; other models define it differently.",
     ),
     "temperature_850hpa": _one("MERRA2_SLV", "T850", "K", _KELVIN, offset=-273.15, note=_BELOW_GROUND),
+    "height_850hpa": _one("MERRA2_SLV", "H850", "m", "kept in m as published", note=_BELOW_GROUND),
+    "eastward_wind_850hpa": _one("MERRA2_SLV", "U850", "m s-1", "kept in m/s as published", note=_BELOW_GROUND),
+    "northward_wind_850hpa": _one("MERRA2_SLV", "V850", "m s-1", "kept in m/s as published", note=_BELOW_GROUND),
     "height_500hpa": _one("MERRA2_SLV", "H500", "m", "kept in m as published", note=_BELOW_GROUND),
+    "surface_pressure": _one("MERRA2_SLV", "PS", "Pa", "converted from Pa to hPa", scale=0.01),
 }
 
 GROUP = Group(
@@ -141,7 +145,7 @@ WEATHER_SOURCE = WeatherSource(
     coverage="global",
     resolution="0.5 degrees of latitude by 0.625 of longitude (roughly 50 km), hourly averages",
     record="1980-01-01 onwards",
-    latency="published a month at a time, 2 to 4 weeks after the month ends",
+    latency="published monthly, 2 to 4 weeks after the month ends",
     limits=f"up to {MAX_RANGE_DAYS} days in a range or 31 separate dates",
     access=f"the {CONNECTOR} connector",
     caveats=(

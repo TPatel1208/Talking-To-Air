@@ -34,6 +34,7 @@ SNAPSHOT = {
         "render.profile",
         "render.table",
         "render.timeseries",
+        "render.upper_air_map",
         "sources.airnow.daily",
         "sources.airnow.find",
         "sources.airnow.forecast",
@@ -62,6 +63,7 @@ SNAPSHOT = {
         "sources.satellite.get_point_series",
         "sources.satellite.search",
         "sources.smoke.get_extent",
+        "sources.spc.upper_air_chart",
         "sources.weather.list_sources",
     ],
     "investigate": [
@@ -87,6 +89,7 @@ SNAPSHOT = {
         "render.profile",
         "render.table",
         "render.timeseries",
+        "render.upper_air_map",
     ],
     "find-data": [
         "sources.airnow.find",

@@ -22,7 +22,7 @@ _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.(?:[a-z][a-z0-9_]*|[0-9]+))*")
 MAX_LABEL_CHARS = 80
 # Sources whose data is a finished picture, so they store a chart themselves.
-_DRAWING_SOURCES = frozenset({"sources.imagery.true_color"})
+_DRAWING_SOURCES = frozenset({"sources.imagery.true_color", "sources.spc.upper_air_chart"})
 
 
 def draws_charts(name: str | None) -> bool:

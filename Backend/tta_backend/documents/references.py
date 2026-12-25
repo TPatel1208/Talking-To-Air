@@ -49,6 +49,10 @@ FIXED_REFERENCES: Mapping[str, str] = {
         "Capability for Earth observation (LANCE). MODIS and VIIRS active fire detections. "
         "https://firms.modaps.eosdis.nasa.gov/."
     ),
+    "NOAA SPC upper-air charts": (
+        "NOAA National Weather Service, Storm Prediction Center. 850 mb upper-air observation charts. "
+        "https://www.spc.noaa.gov/obswx/maps/."
+    ),
     "NASA GIBS true-color imagery": (
         "NASA Global Imagery Browse Services (GIBS), part of the Earth Science Data and Information System (ESDIS). "
         "Corrected reflectance (true color) imagery from MODIS and VIIRS. "
