@@ -1,4 +1,4 @@
-"""Each shipped workflow run end to end in memory: the real capabilities on a fake earthdata service, AQS, AirNow and NOAA archive."""
+"""Each shipped workflow run end to end in memory: the real capabilities on a fake earthdata service, AQS, AirNow, NOAA and EMBER archives."""
 import dataclasses
 import tempfile
 import unittest
@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from tests.ember_fixture import FakeEmber
 from tests.test_harness_grids import layered_retrieval
 from tests.test_harness_sources_airnow import DAILY, REPORTING, SITES, FakeAirNow, FakeFiles
 from tests.test_harness_sources_airnow import KEY as AIRNOW_KEY
@@ -17,6 +18,7 @@ from tests.test_harness_sources_airnow import NOW as AIRNOW_NOW
 from tests.test_harness_sources_monitors import FakeAqs, daily_row, monitor_row
 from tests.test_harness_sources_monitors import SECRET as AQS_SECRET
 from tests.test_harness_sources_satellite import NO2, FakeService
+from tests.test_harness_sources_imagery import gibs_image
 from tests.test_harness_sources_smoke import smoke_archive
 from tests.test_harness_workflow_runner import AREA_ENTRY, Fixture, three_days
 from tta_backend.datasets.registry import load_registry
@@ -25,7 +27,8 @@ from tta_backend.domain.monitors import airnow_files
 from tta_backend.domain.monitors import aqs as aqs_client
 from tta_backend.domain.monitors.airnow_files import AirNowFileStore
 from tta_backend.harness.capabilities.catalogue import build_registry
-from tta_backend.harness.capabilities.sources import smoke
+from tta_backend.harness.capabilities.operations import fire_ozone
+from tta_backend.harness.capabilities.sources import ember, imagery, smoke
 from tta_backend.harness.handles import HandleRecord
 from tta_backend.harness.results import Gap, Mode, Result
 from tta_backend.harness.testing import FixedClock, StaticCredentials
@@ -108,6 +111,7 @@ class PackRun(unittest.IsolatedAsyncioTestCase):
             patch.object(aqs_client, "fetcher", lambda credential: real_fetcher(credential, transport=self.aqs.transport)),
             patch.object(aqs_client.asyncio, "sleep", AsyncMock()),
             patch.object(smoke, "download_archive", AsyncMock(return_value=smoke_archive(PLUMES))),
+            patch.object(imagery, "fetch_image", AsyncMock(side_effect=gibs_image)),
         )
         for patcher in patches:
             patcher.start()
@@ -725,6 +729,71 @@ class NetworkRuleRuns(PackRun):
                 self.assertEqual(self.names(result), ["monitors_found", "reading_mean", "reading_max"])
 
 
+class FireOzoneWorkflowRuns(PackRun):
+    AT_MONITORS, READINGS = "sources.ember.at_monitors", "sources.monitors.readings"
+    EXCEEDANCES, FIRE_MAP = "sources.monitors.exceedance_days", "sources.ember.fire_ozone_map"
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.ember = FakeEmber()
+        patcher = self.ember.patched()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def serve(self, *readings: tuple[dict[str, Any], str, float]) -> None:
+        self.aqs.rows["dailyData"] = [daily_row(site, day, value) for site, day, value in readings]
+
+    async def start(self, start: str, end: str) -> Result:
+        return await self.f.start({"area": "New Jersey", "dates": {"start": start, "end": end}}, name="fire-ozone-evidence")
+
+    async def test_fire_parts_are_set_beside_the_readings(self):
+        self.serve((SITE_A, "2023-06-06", 0.058), (SITE_A, "2023-06-07", 0.075), (SITE_A, "2023-06-08", 0.049),
+                   (SITE_B, "2023-06-07", 0.060))
+        result = await self.start("2023-06-06", "2023-06-08")
+        self.assertEqual((result.status, result.gaps), ("done", ()), result.reason)
+        self.assertEqual(await self.f.entries(result.trace_id), [
+            AREA_ENTRY, step("sources.monitors.find", "find"), step(self.AT_MONITORS, "modelled"),
+            step(self.READINGS, "readings"), step(self.EXCEEDANCES, "exceedances"),
+            step("operations.match_fire_ozone", "matched"), step(TABLE, "figure_table"), step(self.FIRE_MAP, "fire_part"),
+            step(MAP, "figure_map"),
+        ])
+        self.assert_charts_stored(result, 2)
+        found = {f.name: f.value for f in result.findings}
+        self.assertEqual(found["days_above_standard"], 1)
+        self.assertEqual(found["days_above_standard_with_large_modelled_fire_part"], "June 7, 2023")
+        self.assertEqual(found["days_above_standard_with_minimal_modelled_fire_part"], "none")
+        self.assertEqual(found["readings_compared_with_the_model"], 4)
+        self.assertRegex(found["largest_modelled_fire_part"], r"ppb \(large\) on June 7, 2023 at .+, where the model was .+ than measured")
+        self.assertIn("June 7, 2023, ", found["modelled_fire_part_by_day_above_standard"])
+        for line in (ember.SCREENING, fire_ozone.NOT_SUBTRACTED):
+            self.assertIn(line, result.disclosures)
+
+    async def test_event_data_aqs_flags_reaches_the_findings(self):
+        self.aqs.rows["dailyData"] = [
+            daily_row(SITE_A, "2023-06-07", 0.060, event_type="Events Excluded"),
+            daily_row(SITE_A, "2023-06-07", 0.085, event_type="Events Included"),
+            daily_row(SITE_B, "2023-06-07", 0.080, event_type="No Events"),
+        ]
+        found = {f.name: f.value for f in (await self.start("2023-06-06", "2023-06-08")).findings}
+        self.assertRegex(found["readings_above_standard_flagged_as_exceptional_events"], r"^June 7, 2023 at [^;]+$")
+
+    async def test_a_period_ember_does_not_cover_ends_with_that_reason_and_reads_nothing_else(self):
+        self.serve((SITE_A, "2024-10-07", 0.075))
+        result = await self.start("2024-10-06", "2024-10-08")
+        self.assertEqual(result.status, "insufficient_evidence")
+        self.assertIn("EMBER has no data for 2024-10-06 to 2024-10-08", result.reason or "")
+        self.assertIn("not a finding of no fire effect", result.reason or "")
+        self.assertEqual(result.findings, ())
+        self.assertEqual(self.ember.requests, [])
+        self.assertEqual([e[2] for e in await self.f.entries(result.trace_id)], ["input.area", "find", "modelled"])
+
+    async def test_more_than_31_days_is_refused(self):
+        result = await self.start("2023-06-01", "2023-07-02")
+        self.assertEqual(result.status, "failed")
+        self.assertIn("at most 31 days", result.reason or "")
+        self.assertEqual(self.ember.requests, [])
+
+
 class SmokeWorkflowRuns(PackRun):
     async def test_over_an_area(self):
         result, entries = await self.run_workflow("smoke-map", {"date": SMOKE_DATE, "area": "New Jersey"})
@@ -740,6 +809,15 @@ class SmokeWorkflowRuns(PackRun):
         self.assertEqual(self.names(result), ["plumes", "smoke_area"])
         self.assertEqual(next(f for f in result.findings if f.name == "plumes").value, 2)
         self.assertEqual(self.f.places.asked, [])
+
+
+class SatelliteImageWorkflowRuns(PackRun):
+    async def test_the_image_is_the_figure(self):
+        result, entries = await self.run_workflow("satellite-image", {"date": "2023-06-07", "area": "New Jersey"})
+        self.assertEqual(entries, [AREA_ENTRY, step("sources.imagery.true_color", "image")])
+        self.assert_charts_stored(result)
+        self.assertEqual(self.f.artifacts.stored[result.charts[0]]["type"], "satellite_image")
+        self.assertIn("The image was taken by NOAA-20 VIIRS on 2023-06-07.", result.disclosures)
 
 
 if __name__ == "__main__":

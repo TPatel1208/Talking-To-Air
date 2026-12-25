@@ -21,6 +21,13 @@ _NAME = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _PATH = re.compile(r"[a-z][a-z0-9_]*(?:\.(?:[a-z][a-z0-9_]*|[0-9]+))*")
 MAX_LABEL_CHARS = 80
+# Sources whose data is a finished picture, so they store a chart themselves.
+_DRAWING_SOURCES = frozenset({"sources.imagery.true_color", "sources.spc.upper_air_chart"})
+
+
+def draws_charts(name: str | None) -> bool:
+    """Whether the capability ``name`` stores charts for the user: any render capability, or a source of pictures."""
+    return name is not None and (name.startswith("render.") or name in _DRAWING_SOURCES)
 
 
 class Params(BaseModel):

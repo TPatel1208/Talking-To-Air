@@ -27,6 +27,10 @@ def is_map_table(metadata: Mapping[str, Any] | None) -> bool:
     return isinstance(colouring, Mapping) and colouring.get("method") == "aqi_category"
 
 
+# Chart types a document cannot print, so a writer is never offered one.
+NOT_PRINTED = frozenset({"satellite_image"})
+
+
 @dataclass(frozen=True)
 class ArtifactInfo:
     """A chart or table as a writer is told of it."""
@@ -46,7 +50,7 @@ def describe(
 ) -> dict[str, ArtifactInfo]:
     """Each id found among ``charts`` (stored payloads) or ``tables`` (each ``{"title", "metadata"}``), by id.
 
-    An id found in neither is left out.
+    An id found in neither, or of a chart that cannot be printed, is left out.
     """
     found: dict[str, ArtifactInfo] = {}
     for artifact_id in dict.fromkeys(artifact_ids):
@@ -61,7 +65,7 @@ def describe(
                 found[artifact_id] = ArtifactInfo(artifact_id, "table", TABLE, title)
             continue
         payload = charts.get(artifact_id)
-        if payload is None:
+        if payload is None or payload.get("type") in NOT_PRINTED:
             continue
         kind = str(payload.get("type") or "chart")
         found[artifact_id] = ArtifactInfo(artifact_id, "figure", kind, str(payload.get("title") or f"{kind} chart"))

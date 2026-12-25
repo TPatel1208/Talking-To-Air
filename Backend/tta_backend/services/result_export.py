@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tta_backend.domain.earthdata.provenance import merge_lineage
+from tta_backend.harness.capabilities.definition import draws_charts
 from tta_backend.harness.capabilities.sources.satellite import RULE_WORDING
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.lineage import dataset_handles, lineage
@@ -48,7 +49,6 @@ logger = logging.getLogger(__name__)
 
 PROVENANCE_FORMAT = "tta-result-provenance"
 PROVENANCE_VERSION = 1
-RENDER_PREFIX = "render."
 # Derived data files larger than this many rows are left out of the archive.
 MAX_DATA_ROWS = 100_000
 
@@ -127,7 +127,7 @@ def _entry_handles(entry: TraceEntry) -> list[str]:
     if entry.kind != "use" or entry.status != "done" or not isinstance(entry.result, dict):
         return []
     found = _handle_ids(entry.result.get("handle"))
-    if (entry.capability or "").startswith(RENDER_PREFIX):
+    if draws_charts(entry.capability):
         for value in entry.params.values():
             found.extend(_handle_ids(value))
         summary = entry.result.get("summary")
@@ -137,7 +137,7 @@ def _entry_handles(entry: TraceEntry) -> list[str]:
 
 
 def _entry_figures(entry: TraceEntry) -> list[str]:
-    if not (entry.capability or "").startswith(RENDER_PREFIX) or not isinstance(entry.result, dict):
+    if not draws_charts(entry.capability) or not isinstance(entry.result, dict):
         return []
     charts = entry.result.get("charts")
     return [c for c in charts if isinstance(c, str)] if isinstance(charts, list) else []

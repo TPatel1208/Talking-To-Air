@@ -887,6 +887,8 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
     value_of = partial(_field_value, standard.daily_field)
     disclosures = list(target.disclosures) + found.disclosures
     days: list[dict[str, Any]] = []
+    # The days above the level whose value holds data flagged as an exceptional event, as "date site_id".
+    flagged: list[JsonValue] = []
     checked = 0
     unconverted = 0
     used: list[dict[str, Any]] = []
@@ -906,6 +908,8 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
             used.append(row)
             value = _at_precision(pollutant, measured)
             if value > level:
+                if row.get("event_type") == "Events Included":
+                    flagged.append(f"{day} {site}")
                 days.append({
                     "date": day, "site_id": site, "name": row.get("local_site_name") or site,
                     "lat": parsing.float_or_none(row.get("latitude")), "lon": parsing.float_or_none(row.get("longitude")),
@@ -953,6 +957,7 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
             quantity=f"{pollutant.name} {statistic}, on days above the NAAQS", unit=unit, product=PRODUCT,
             region=target.region, period=_period(p.start, p.end),
         ),
+        parameters={**call.recorded, "event_flagged": flagged} if flagged else None,
     )
     return call.done(
         record,

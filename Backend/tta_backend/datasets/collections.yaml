@@ -839,6 +839,9 @@ MERRA2_SLV:
     - V10M
     - SLP
     - T850
+    - H850
+    - U850
+    - V850
     - H500
   supports_variable_subsetting: true
   units: ""

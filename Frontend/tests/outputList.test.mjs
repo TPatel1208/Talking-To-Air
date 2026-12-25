@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { outputsOf, outputLabel, canDownloadCsv } from '../src/utils/outputList.js'
+import { outputsOf, outputLabel } from '../src/utils/outputList.js'
 
 test('lists charts then artifacts in message order, skipping user messages', () => {
   const c1 = { chart_id: 'c1', title: 'One' }
@@ -43,7 +43,10 @@ test('labels charts and artifacts', () => {
   assert.equal(l.subtitle, 'Table · 4 rows')
 })
 
-test('csv download needs an id', () => {
-  assert.equal(canDownloadCsv({ kind: 'artifact', data: { id: 'a' } }), true)
-  assert.equal(canDownloadCsv({ kind: 'chart', data: {} }), false)
+test('labels start with what the output is, documents and results included', () => {
+  const chart = { title: 'NO2', type: 'heatmap', provenance: { region_name: 'Houston' } }
+  assert.equal(outputLabel({ kind: 'chart', data: chart }).subtitle, 'Map · Houston')
+  assert.deepEqual(outputLabel({ kind: 'document', data: { id: 'd', title: 'Ozone' } }), { title: 'Ozone', subtitle: 'Document', tag: 'Document' })
+  assert.match(outputLabel({ kind: 'document', data: { id: 'd', title: 'Ozone', updatedAt: '2026-12-01T00:00:00Z' } }).subtitle, /^Updated /)
+  assert.equal(outputLabel({ kind: 'result', data: { runId: 'r' } }).title, 'Full result')
 })

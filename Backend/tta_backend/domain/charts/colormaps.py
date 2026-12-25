@@ -38,6 +38,8 @@ _SEQUENTIAL_COLORMAPS = {
     "precipitation": "YlGnBu",
     "wind_speed": "cividis",
     "solar_radiation": "YlOrRd",
+    "fire_ozone_impact": "YlOrRd",
+    "foreign_fire_ozone_impact": "YlOrRd",
     # Cyclic, so 0 and 360 degrees share a color.
     "wind_direction": "twilight",
 }

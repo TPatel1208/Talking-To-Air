@@ -141,6 +141,13 @@ class MemoryArtifacts:
             fields["_values"] = {"_path": f"values-{path}", "lo": float(finite.min()), "hi": float(finite.max())}
         return fields
 
+    def store_image(self, png: bytes) -> dict[str, Any]:
+        if not self.media_lands:
+            return {}
+        path = f"overlay-{len(self.overlays) + 1}.png"
+        self.overlays[path] = {"png": png}
+        return {"_path": path}
+
     async def store_table(
         self,
         title: str,

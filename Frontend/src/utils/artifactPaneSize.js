@@ -12,7 +12,7 @@ export const PANE_WIDTH_DEFAULT = '50%'
 // Widened, the pane takes the whole centre and the chat column steps aside.
 export const PANE_WIDTH_WIDENED = '100%'
 
-const MAP_CHART_TYPES = new Set(['heatmap', 'heatmap_multi', 'smoke_map', 'polygon_map'])
+const MAP_CHART_TYPES = new Set(['heatmap', 'heatmap_multi', 'smoke_map', 'polygon_map', 'satellite_image', 'weather_chart'])
 const PLOT_CHART_TYPES = new Set(['timeseries', 'profile', 'ranked'])
 
 // CSS width for the pane container: wide for maps and compare, narrower for

@@ -332,6 +332,7 @@ class CaseStructureTests(unittest.TestCase):
                 "event_comparison": 3,
                 "ground_network": 2,
                 "forecast": 1,
+                "fire_evidence": 1,
             },
         )
 
@@ -355,7 +356,7 @@ class CaseStructureTests(unittest.TestCase):
         from benchmark.scoring import PASS_THRESHOLD, TOTAL_CASES
 
         self.assertEqual(TOTAL_CASES - PASS_THRESHOLD, 3)
-        self.assertEqual((TOTAL_CASES, PASS_THRESHOLD), (26, 23))
+        self.assertEqual((TOTAL_CASES, PASS_THRESHOLD), (27, 24))
 
     def test_no_check_names_a_current_system_tool(self):
         def strings(value):

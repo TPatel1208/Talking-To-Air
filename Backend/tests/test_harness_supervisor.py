@@ -1230,6 +1230,7 @@ class NumbersTests(SupervisorCase):
         self.assertEqual(unmatched_numbers(listed, []), [])
         # Units are claims, so numbers carrying them are checked.
         self.assertEqual(unmatched_numbers("It was 41 ppb, 12 µg/m³ and 30% of 3 days.", []), ["41", "12", "30%"])
+        self.assertEqual(unmatched_numbers("Over 10 monitor-days at 10 monitors.", []), ["10"])
 
 
 class ThreadTests(SupervisorCase):

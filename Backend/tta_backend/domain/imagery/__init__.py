@@ -1,0 +1,1 @@
+"""Photo-like satellite imagery."""

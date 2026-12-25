@@ -40,10 +40,23 @@ FIXED_REFERENCES: Mapping[str, str] = {
         "NOAA National Centers for Environmental Prediction. High-Resolution Rapid Refresh (HRRR) model analyses. "
         "https://registry.opendata.aws/noaa-hrrr-pds/."
     ),
+    "EPA EMBER": (
+        "U.S. Environmental Protection Agency. Expedited Modeling of Burn Events Results (EMBER). "
+        "https://www.epa.gov/air-quality-analysis/expedited-modeling-burn-events-results-ember."
+    ),
     "NASA FIRMS active fires": (
         "NASA Fire Information for Resource Management System (FIRMS), part of the Land, Atmosphere Near real-time "
         "Capability for Earth observation (LANCE). MODIS and VIIRS active fire detections. "
         "https://firms.modaps.eosdis.nasa.gov/."
+    ),
+    "NOAA SPC upper-air charts": (
+        "NOAA National Weather Service, Storm Prediction Center. 850 mb upper-air observation charts. "
+        "https://www.spc.noaa.gov/obswx/maps/."
+    ),
+    "NASA GIBS true-color imagery": (
+        "NASA Global Imagery Browse Services (GIBS), part of the Earth Science Data and Information System (ESDIS). "
+        "Corrected reflectance (true color) imagery from MODIS and VIIRS. "
+        "https://www.earthdata.nasa.gov/engage/open-data-services-software/earthdata-developer-portal/gibs-api."
     ),
     "NOAA HMS smoke": (
         "National Oceanic and Atmospheric Administration (NOAA). Hazard Mapping System Fire and Smoke Product. "

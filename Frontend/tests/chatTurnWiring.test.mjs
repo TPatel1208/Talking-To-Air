@@ -200,23 +200,7 @@ test('a stream that dies mid-answer is a lost connection on both paths', () => {
 })
 
 // T63's sidebar badge: which chat the user just left mid-turn, and whether
-// it is still going. Two more invariants live in callbacks jsdom cannot run.
-
-test('visiting a thread discharges whatever badge it was carrying', () => {
-  // A finished or errored badge exists to say "come back and look at this."
-  // Landing on the thread -- a click, a remount, a refused-send join -- is
-  // exactly what that badge was for, so it must not survive the visit that
-  // answers it. Anchored after the reattach's own `consumeStream` call, not
-  // anywhere in the file, so a `clearTurnStatus` sprinkled in for some other
-  // reason does not satisfy this guard.
-  const body = callbackBody(USE_CHAT, 'const attachToThread = useCallback(')
-  assert.ok(body, 'attachToThread is no longer a useCallback -- re-point this guard')
-  const afterStream = body.slice(body.indexOf('const state = await consumeStream('))
-  assert.ok(afterStream, 'the reattach no longer reads state off consumeStream -- re-point this guard')
-  const terminalBranch = afterStream.slice(afterStream.indexOf('if (state.sawTerminal'))
-  assert.ok(terminalBranch.startsWith('if (state.sawTerminal'), 'no sawTerminal branch after the reattach reads its state')
-  assert.match(terminalBranch.slice(0, terminalBranch.indexOf('\n    }')), /clearTurnStatus\(/)
-})
+// it is still going. When the badge shows is covered by dom/turnBadge.test.jsx.
 
 test('a background thread missing from the sidebar is caught up from the server listing', () => {
   // The gap this closes: the user sent a message and switched away before its

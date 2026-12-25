@@ -28,7 +28,7 @@ GROUP = Group(
     description=(
         "Compare the weather sources (wind, temperature, humidity, mixing height and more): "
         + "; ".join(f"{s.product} ({s.group}, {s.kind})" for s in SOURCES)
-        + ". No workflow retrieves weather and no source is picked automatically: explore, using the source the user names or one you choose, named in the objective."
+        + ". Only the upper-air-map workflow retrieves weather, from HRRR, and no source is picked automatically: explore, using the source the user names or one you choose, named in the objective."
     ),
     notes=(
         "Weather comes from several independent sources and nothing picks one for you: "

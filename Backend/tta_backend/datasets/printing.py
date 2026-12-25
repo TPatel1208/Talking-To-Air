@@ -30,7 +30,12 @@ _SUPERSCRIPTS = {"2": "²", "3": "³"}
 
 
 # Computed quantities whose id does not read as words.
-_QUANTITY_NAMES = {"hcho_no2_ratio": "HCHO/NO2 ratio"}
+_QUANTITY_NAMES = {
+    "hcho_no2_ratio": "HCHO/NO2 ratio",
+    "fire_ozone_impact": "Modelled fire impact on ozone",
+    "foreign_fire_ozone_impact": "Modelled foreign fire impact on ozone",
+    "modelled_ozone": "Modelled ozone with fires",
+}
 # One of them, or its change between two grids, as a quantity or as a variable name.
 _COMPUTED = re.compile(rf"({'|'.join(_QUANTITY_NAMES)})(?:[ _](difference|percent[ _]change))?")
 

@@ -5,7 +5,8 @@ on the outcome. Every case enters a system the way a user does, so none
 presumes which agent or workflow answers. Cases name only the data boundary
 (the earthdata tools, EPA AQS and AirNow) and what the user sees, never a
 system's own tools. AirNow always serves its recorded replies and files (see
-``fake_airnow``), and the run clock is fixed so recent days fall on them.
+``fake_airnow``), and the run clock is fixed so recent days fall on them. EPA's
+EMBER archive always serves its recorded days, June 6 to 8, 2023 among them.
 """
 from __future__ import annotations
 
@@ -450,6 +451,15 @@ _certified_ozone_aqs_get = _newark_aqs_get(
     param=_OZONE_PARAM, monitor=_NEWARK_OZONE_MONITOR,
 )
 
+# Daily 8-hour ozone maxima at the Newark monitor over the days of smoke from Canada in June 2023; only June 7 is
+# above the standard.
+_OZONE_SMOKE_DAYS = {"2023-06-06": 0.058, "2023-06-07": 0.075, "2023-06-08": 0.049}
+_smoke_ozone_aqs_get = _newark_aqs_get(
+    lambda params: [_ozone_row(day.isoformat(), _OZONE_SMOKE_DAYS[day.isoformat()])
+                    for day in _days_requested(params) if day.isoformat() in _OZONE_SMOKE_DAYS],
+    param=_OZONE_PARAM, monitor=_NEWARK_OZONE_MONITOR,
+)
+
 # The AirNow wording a recent-day ground case must carry: the network rule's and AirNow's own.
 AIRNOW_DAY = "2026-11-25"
 AIRNOW_FALLBACK = f"EPA AQS has no readings for {AIRNOW_DAY}, so AirNow preliminary data was used for the whole period."
@@ -458,6 +468,15 @@ AIRNOW_PRELIMINARY = (
 )
 AIRNOW_FORECASTS = (
     "Forecasts are AQI categories issued by state and local agencies for reporting areas, not monitor readings."
+)
+# What an answer on modelled fire ozone must carry, so a writer cannot read it as proof or subtract it.
+EMBER_NOT_CAUSE = (
+    "Fire impacts are screening-level estimates: modelled ozone with fires minus modelled ozone without them. They do "
+    "not settle on their own whether fires caused a high reading."
+)
+EMBER_NOT_SUBTRACTED = (
+    "The modelled fire part is not taken from the measured ozone: the two come from different sources and the "
+    "difference is not what the monitor would have read without fires."
 )
 # The highest AirNow daily 8-hour ozone value, in ppm, at the ten monitors nearest Newark on AIRNOW_DAY.
 AIRNOW_OZONE_MAX = 0.029
@@ -1047,6 +1066,38 @@ def build_cases(volume: HandleVolume) -> list[BenchmarkCase]:
             workflow_inputs={
                 "pollutant": "o3", "area": "Newark NJ", "dates": _dates("2024-07-01", "2024-07-07"), "view": "series",
             },
+        ),
+        # EPA's modelled fire part of ozone beside the monitor's readings, on a day above the standard.
+        BenchmarkCase(
+            id="fire_ozone_evidence_june_2023",
+            category="fire_evidence",
+            bundle="analyse",
+            explore_places=("Newark NJ",),
+            prompt=(
+                "Using EPA's EMBER model, how much did fires add to ozone at monitors near Newark NJ on June 6-8, 2023, "
+                "and was ozone above the standard?"
+            ),
+            handlers=_standard_handlers(),
+            checks=(
+                Completed(),
+                GroundSourceUsed(),
+                SatelliteSourceNotUsed(),
+                FindingReported("days_above_standard", 1),
+                FindingReported("days_above_standard_with_large_modelled_fire_part", "June 7, 2023"),
+                Disclosed(EMBER_NOT_CAUSE),
+                Disclosed(EMBER_NOT_SUBTRACTED),
+                ChartProduced(),
+            ),
+            explore_checks=(
+                Completed(),
+                GroundSourceUsed(),
+                SatelliteSourceNotUsed(),
+                AnswerMentionsAny(("EMBER",)),
+                AnswerMatches(r"\b3[01](?:\.\d+)?\s*ppb", "reports the largest modelled fire part, about 31 ppb"),
+            ),
+            aqs_get=_smoke_ozone_aqs_get,
+            workflow="fire-ozone-evidence",
+            workflow_inputs={"area": "Newark NJ", "dates": _dates("2023-06-06", "2023-06-08")},
         ),
         # AQI forecasts: the agencies' forecast for New York City, issued two days before the run's today.
         BenchmarkCase(

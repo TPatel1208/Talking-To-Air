@@ -1,0 +1,93 @@
+name: upper-air-map
+version: 1
+status: draft
+description: Draw an 850 mb (850 hPa) weather map from the NOAA HRRR model for any UTC hour since August 2016, with a place marked, its wind and temperature reported, or fires added. Covers the contiguous US with temperature, height contours, wind barbs, highs and lows. For a plain 850 mb map at 00 or 12 UTC, or with no hour given, use spc-upper-air-chart. Give the place under study as place, not as area, the extent of the chart, best left out. Give fires_in to mark that day's fires.
+examples:
+  - Draw the 850 mb map for April 13, 2023 with Clarksboro, New Jersey marked.
+  - Show the 850 mb weather pattern on June 29, 2023 at 18 UTC, with the fires in Kansas.
+
+inputs:
+  date:     {type: date, ask: "Which date?"}
+  # The UTC hour; 12 is when morning weather balloons fly and most published charts are drawn.
+  hour:     {type: number, min: 0, max: 23, default: 12}
+  # Marked with a star, such as the monitor's town.
+  place:    {type: area, default: null}
+  # What the chart covers; absent means the contiguous US and the ocean beside it.
+  area:     {type: area, default: null}
+  # Where to mark active fires, such as Kansas; absent means none are marked.
+  fires_in: {type: area, default: null}
+  title:    {type: text, default: null}
+
+steps:
+  - id: temperature
+    use: sources.hrrr.get_map
+    with: {variable: temperature_850hpa, start: $date, hour: $hour, area: $area}
+  - id: height
+    use: sources.hrrr.get_map
+    with: {variable: height_850hpa, start: $date, hour: $hour, area: $area}
+  - id: eastward
+    use: sources.hrrr.get_map
+    with: {variable: eastward_wind_850hpa, start: $date, hour: $hour, area: $area}
+  - id: northward
+    use: sources.hrrr.get_map
+    with: {variable: northward_wind_850hpa, start: $date, hour: $hour, area: $area}
+  # Shows where the ground is above the 850 hPa level, which the chart leaves blank.
+  - id: ground
+    use: sources.hrrr.get_map
+    with: {variable: surface_pressure, start: $date, hour: $hour, area: $area}
+  - id: fires
+    use: sources.fires.detections
+    when: 'fires_in != null'
+    required: false
+    with: {area: $fires_in, start: $date, end: $date}
+  # One of the two figures is drawn: with the fires, or without them when none were asked for or could be read.
+  - id: figure
+    use: render.upper_air_map
+    after: [fires]
+    when: 'not exists($fires.handle)'
+    with:
+      temperature: $temperature
+      height: $height
+      eastward: $eastward
+      northward: $northward
+      surface_pressure: $ground
+      place: $place
+      title: $title
+  - id: fire_figure
+    use: render.upper_air_map
+    when: 'exists($fires.handle)'
+    with:
+      temperature: $temperature
+      height: $height
+      eastward: $eastward
+      northward: $northward
+      surface_pressure: $ground
+      place: $place
+      title: $title
+      points: $fires
+
+outputs:
+  findings:
+    - {name: chart_valid_time, value: $figure.values.valid_time, optional: true}
+    - {name: highs_850_hpa, value: $figure.values.highs, optional: true}
+    - {name: lows_850_hpa, value: $figure.values.lows, optional: true}
+    - {name: greatest_height_850_hpa, value: $figure.values.greatest_height, optional: true}
+    - {name: wind_850_hpa_at_place, value: $figure.values.place_wind, optional: true}
+    - {name: temperature_850_hpa_at_place, value: $figure.values.place_temperature, unit: degC, optional: true}
+    - {name: chart_valid_time, value: $fire_figure.values.valid_time, optional: true}
+    - {name: highs_850_hpa, value: $fire_figure.values.highs, optional: true}
+    - {name: lows_850_hpa, value: $fire_figure.values.lows, optional: true}
+    - {name: greatest_height_850_hpa, value: $fire_figure.values.greatest_height, optional: true}
+    - {name: wind_850_hpa_at_place, value: $fire_figure.values.place_wind, optional: true}
+    - {name: temperature_850_hpa_at_place, value: $fire_figure.values.place_temperature, unit: degC, optional: true}
+    - {name: fire_detections_utc, value: $fires.summary.detections, unit: detections (UTC day), optional: true}
+  figures:
+    - {from: $figure, optional: true}
+    - {from: $fire_figure, optional: true}
+  data:
+    - $temperature
+    - $height
+    - $eastward
+    - $northward
+    - $ground
+    - {from: $fires, optional: true}

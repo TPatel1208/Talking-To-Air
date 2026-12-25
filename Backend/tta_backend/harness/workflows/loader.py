@@ -30,7 +30,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 
 from tta_backend.datasets.registry import CollectionConfig
-from tta_backend.harness.capabilities.definition import Capability
+from tta_backend.harness.capabilities.definition import Capability, draws_charts
 from tta_backend.harness.capabilities.registry import CapabilityRegistry, UnknownCapability
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.workflows.expressions import (
@@ -65,7 +65,6 @@ INLINE = "<inline>"
 APPROVED = "approved"
 PRODUCT = "product"
 QUANTITY = "quantity"
-RENDER_GROUP = "render"
 _STRING_INPUTS = frozenset({"quantity", "choice", "text", "date", "monitor"})
 _RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 _ERROR_PREFIX = "Value error, "
@@ -820,7 +819,7 @@ def _check_outputs(report: _Report, capabilities: CapabilityRegistry, cyclic: bo
                 capability = capabilities.get(step.use)
             except UnknownCapability:
                 continue
-            if section == "figures" and capability.group.split(".")[0] != RENDER_GROUP:
+            if section == "figures" and not draws_charts(capability.name):
                 report.add(f"figures entry {ref.text()} is not a render step")
             if section == "data" and capability.output_kind is None:
                 report.add(f"data entry {ref.text()} returns no handle")

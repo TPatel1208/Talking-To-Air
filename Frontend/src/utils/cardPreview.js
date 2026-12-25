@@ -79,12 +79,12 @@ function withThumbnailSize(url) {
   return `${url}${url.includes('?') ? '&' : '?'}thumb=${THUMBNAIL_SIDE}`
 }
 
-const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', timeseries: 'timeseries', profile: 'profile', ranked: 'ranked' }
+const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', satellite_image: 'map', weather_chart: 'map', timeseries: 'timeseries', profile: 'profile', ranked: 'ranked' }
 const ARTIFACT_ICON = { map: 'map', comparison: 'map', timeseries: 'timeseries', ranked: 'ranked', table: 'table' }
 
 function chartPreview(chart) {
   const icon = { kind: 'icon', icon: CHART_ICON[chart.type] || 'generic' }
-  if (chart.type === 'heatmap' || chart.type === 'heatmap_multi') {
+  if (chart.type === 'heatmap' || chart.type === 'heatmap_multi' || chart.type === 'satellite_image') {
     const overlayUrl = chart.overlay?.url || chart.panels?.find(panel => panel?.overlay?.url)?.overlay.url
     return overlayUrl ? { kind: 'map', overlayUrl: withThumbnailSize(overlayUrl) } : icon
   }
@@ -106,6 +106,8 @@ function chartPreview(chart) {
 export function cardPreview(item) {
   const data = item?.data || {}
   if (item?.kind === 'chart') return chartPreview(data)
+  if (item?.kind === 'document') return { kind: 'icon', icon: 'document' }
+  if (item?.kind === 'result') return { kind: 'icon', icon: 'archive' }
   if (data.type === 'table') {
     const n = data.row_count
     return { kind: 'table', rowLabel: isNum(n) ? `${n} ${n === 1 ? 'row' : 'rows'}` : null }

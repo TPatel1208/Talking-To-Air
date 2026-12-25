@@ -56,7 +56,7 @@ from tta_backend.domain.charts.monitor_map import (
     NO_VALUE_LABEL,
 )
 from tta_backend.services.export_service import ExportService
-from tta_backend.services.payload_figures import _colormap, _lines, _number, draw_timeseries
+from tta_backend.services.payload_figures import _colormap, _lines, _number, draw_timeseries, draw_upper_air, stored_picture
 from tta_backend.services.ranked_figure import RankedStyle, draw_ranked
 
 PRINT_DPI = 300
@@ -120,7 +120,7 @@ def figure_kind(payload: Mapping[str, Any]) -> str | None:
     if not isinstance(payload, Mapping):
         return None
     chart_type = payload.get("type")
-    if chart_type in ("heatmap", "timeseries", "polygon_map", "ranked"):
+    if chart_type in ("heatmap", "timeseries", "polygon_map", "ranked", "weather_chart"):
         return str(chart_type)
     if chart_type == "profile":
         return "profile" if payload.get("export") else None
@@ -784,7 +784,11 @@ def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | 
     if extent is None:
         return None
     base, small = _font_sizes(width_in)
-    fig, ax = _map_axes(width_in, extent, 0.5 if _is_full(width_in) else 0.42)
+    fires = _fire_legend(payload)
+    handles = _monitor_handles(fires[1], _is_full(width_in)) if fires is not None and legend else []
+    columns = _key_columns([h.get_label() for h in handles], width_in)
+    key = _key_height(len(handles), columns, width_in, titled=True) if handles else 0.0
+    fig, ax = _map_axes(width_in, extent, (0.5 if _is_full(width_in) else 0.42) + key)
     vmin, vmax = _finite(payload.get("vmin")), _finite(payload.get("vmax"))
     mesh = ax.pcolormesh(
         [_number(v) for v in lons], [_number(v) for v in lats], np.ma.masked_invalid(grid), shading="auto",
@@ -795,7 +799,10 @@ def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | 
     outlines = [geometry for geometry, _ in _features(polygons)]
     if outlines:
         ax.add_geometries(outlines, crs=ccrs.PlateCarree(), facecolor="none", edgecolor=SMOKE_EDGE, linewidth=0.6, zorder=3)
-    _draw_points(ax, _overlay_points(payload), width_in)
+    draw_upper_air(ax, payload, fontsize=base, every=1 if _is_full(width_in) else 2, transform=ccrs.PlateCarree())
+    (_draw_points if fires is None else _draw_fires)(ax, _overlay_points(payload), width_in)
+    if handles and fires is not None:
+        _figure_legend(fig, handles, width_in, columns, fires[0])
     colorbar = fig.colorbar(mesh, ax=ax, orientation="horizontal", location="bottom", shrink=0.7, aspect=40, pad=0.02)
     label = str(payload.get("units") or quantity_name(str(payload.get("variable") or "")))
     colorbar.set_label(_unit_label(label), fontsize=base)
@@ -954,6 +961,8 @@ def draw_figure(
 
 
 def _render(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool, dpi: int) -> bytes | None:
+    if figure_kind(payload) == "weather_chart":
+        return stored_picture(payload)
     fig = draw_figure(payload, width_in, extent, legend)
     if fig is None:
         return None
@@ -971,7 +980,7 @@ async def print_png(
 
     ``extent`` replaces a map's own, so panels of one figure share it; without
     ``legend`` a map leaves its legend to the figure's key. The drawing runs on
-    a worker thread.
+    a worker thread. A finished picture is returned at its own size.
     """
     return await asyncio.to_thread(_render, payload, width_in, extent, legend, dpi)
 

@@ -145,6 +145,35 @@ def _monitors(payloads: Sequence[Mapping[str, Any]], products: set[str]) -> int 
     return len(sites) or None
 
 
+def _weather_chart(payloads: Sequence[Mapping[str, Any]]) -> str | None:
+    """What a Storm Prediction Center chart shows, with its hour; None when a payload is not one."""
+    if not payloads or any(p.get("type") != "weather_chart" for p in payloads):
+        return None
+    hours = {str(p.get("valid_time") or "")[11:16] for p in payloads}
+    at = f" at {hour} UTC" if len(hours) == 1 and (hour := next(iter(hours))) else ""
+    return f"850 mb heights, temperature, dew point and wind from weather balloons{at}"
+
+
+def _upper_air(payloads: Sequence[Mapping[str, Any]]) -> str | None:
+    """What an upper-air chart shows, with its hour and how to read its lines; None when a payload is not one."""
+    hours: list[str] = []
+    interval = None
+    for payload in payloads:
+        overlays = payload.get("overlays")
+        contours = overlays.get("contours") if isinstance(overlays, Mapping) else None
+        if not isinstance(contours, Mapping):
+            return None
+        interval = contours.get("interval")
+        valid = payload.get("valid_time")
+        if isinstance(valid, str) and len(valid) >= 16:
+            hours.append(f"{valid[11:16]} UTC")
+    if not payloads:
+        return None
+    at = f" at {hours[0]}" if len(hours) == len(payloads) and len(set(hours)) == 1 else ""
+    every = f" every {interval:g} m" if isinstance(interval, int | float) else ""
+    return f"850 hPa temperature (colour), height contours{every} and wind barbs (knots){at}"
+
+
 def _only_points(payload: Mapping[str, Any]) -> bool:
     """Whether a polygon map was given points and no polygons."""
     return bool(payload.get("overlays")) and not payload.get("polygons")
@@ -193,7 +222,7 @@ def lineage_text(
     products = list(dict.fromkeys(product for s in sources for product in source_products(s)))
     periods = [s["period"] for s in sources if isinstance(s.get("period"), Mapping)]
 
-    what = " and ".join(quantities) if 0 < len(quantities) <= _MAX_QUANTITIES else ""
+    what = _weather_chart(payloads) or _upper_air(payloads) or (" and ".join(quantities) if 0 < len(quantities) <= _MAX_QUANTITIES else "")
     monitors = _monitors(payloads, set(products))
     features = _features(payloads)
     if monitors is not None:

@@ -97,6 +97,22 @@ class _HrrrCase(unittest.IsolatedAsyncioTestCase):
 
 
 class GetMapTests(_HrrrCase):
+    async def test_an_hour_goes_with_a_date(self):
+        self.serve(lambda hour, field, name: packed(280.0))
+        result = await self.map("temperature_850hpa", start="2024-08-15", hour=6)
+        self.assertEqual((result.summary["hours"], result.summary["first"]), (1, "2024-08-15T06:00Z"))
+        for wrong in ({"start": HOUR, "hour": 6}, {"start": "2024-08-15", "end": "2024-08-16", "hour": 6}, {"start": "2024-08-15", "hour": 24}):
+            with self.subTest(wrong):
+                await self.refused(self.map("temperature_850hpa", **wrong), FailureCategory.BAD_INPUT, "")
+
+    async def test_winds_aloft_are_turned_to_true_north_like_surface_winds(self):
+        self.serve(lambda hour, field, name: packed(10.0 if field.endswith("UGRD") else 0.0))
+        aloft, surface = await self.map("northward_wind_850hpa"), await self.map("northward_wind")
+        self.assertEqual(aloft.summary["mean"], surface.summary["mean"])
+        self.assertLess(aloft.summary["mean"], -1.0)
+        self.assertIn(hrrr.ROTATED, aloft.disclosures)
+        self.assertIn(hrrr.BELOW_GROUND, aloft.disclosures)
+
     async def test_an_hour_becomes_a_masked_grid_in_the_shared_unit(self):
         result = await self.map("mixing_height")
         self.assertEqual((result.status, result.kind, result.unit, result.product), ("done", "grid", "m", "NOAA HRRR"))

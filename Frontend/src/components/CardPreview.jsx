@@ -5,13 +5,14 @@ import { loadThumbnail } from '../utils/thumbnailSource.js'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
 
-// The square on a chat output card: a miniature of what the output is. See
+// The square on an output card: a miniature of what the output is. See
 // utils/cardPreview.js for what each output type shows.
 
 const SIZE = 48
+const SMALL_SIZE = 36
 
 const tileStyle = {
-  width: SIZE, height: SIZE, borderRadius: '8px', flexShrink: 0, overflow: 'hidden',
+  borderRadius: '8px', flexShrink: 0, overflow: 'hidden',
   background: 'var(--bg-secondary)', border: '1px solid var(--border)',
   display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
 }
@@ -32,6 +33,8 @@ const ICON_PATHS = {
       <path d="M3 10h18M3 15h18M9 4v16" />
     </>
   ),
+  document: <path d="M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h7" />,
+  archive: <path d="M3 4h18v5H3zM5 9v11h14V9M10 13h4" />,
   generic: <path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5" />,
 }
 
@@ -46,7 +49,7 @@ function Icon({ name, size = 22 }) {
 
 function Curve({ path }) {
   return (
-    <svg width={SIZE} height={SIZE} viewBox="0 0 40 40" aria-hidden="true">
+    <svg width="100%" height="100%" viewBox="0 0 40 40" aria-hidden="true">
       <path d={path} fill="none" stroke="var(--teal)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
@@ -76,19 +79,21 @@ function MapPreview({ overlayUrl }) {
   return <img src={loaded.objectUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
 }
 
-export default function CardPreview({ item }) {
+export default function CardPreview({ item, small = false }) {
   const preview = cardPreview(item)
+  const size = small ? SMALL_SIZE : SIZE
+  const rowLabel = small ? null : preview.rowLabel
   return (
-    <div style={tileStyle}>
+    <div style={{ ...tileStyle, width: size, height: size }}>
       {preview.kind === 'map' && <MapPreview overlayUrl={preview.overlayUrl} />}
       {(preview.kind === 'sparkline' || preview.kind === 'profile') && <Curve path={preview.path} />}
       {preview.kind === 'ranked' && <RankedDots days={preview.days} events={preview.events} />}
       {preview.kind === 'table' && (
         <>
-          <Icon name="table" size={preview.rowLabel ? 18 : 22} />
-          {preview.rowLabel && (
+          <Icon name="table" size={rowLabel ? 18 : 22} />
+          {rowLabel && (
             <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--teal-text)', marginTop: '2px' }}>
-              {preview.rowLabel}
+              {rowLabel}
             </span>
           )}
         </>

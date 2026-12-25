@@ -32,7 +32,7 @@ class ColormapRegistryTests(unittest.TestCase):
     def test_a_registry_quantity_gets_its_own_palette(self):
         for quantity, name in {
             "no2_tropospheric_column": "no2_omi", "hcho_total_column": "plasma", "so2_total_column": "magma",
-            "aod_550nm": "YlOrBr", "o3_total_column": "viridis", "air_temperature": "RdYlBu_r",
+            "aod_550nm": "YlOrBr", "fire_ozone_impact": "YlOrRd", "o3_total_column": "viridis", "air_temperature": "RdYlBu_r",
         }.items():
             with self.subTest(quantity):
                 self.assertEqual(resolve(quantity).name, name)

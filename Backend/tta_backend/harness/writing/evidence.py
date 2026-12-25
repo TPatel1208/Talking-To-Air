@@ -109,7 +109,9 @@ def _lines(texts: Sequence[str]) -> list[str]:
 
 
 # Findings that list a value per day as compact text for the agent to compare; a report shows such values in a table.
-_NOT_FOR_REPORTS = frozenset({"fire_detections_by_utc_day", "exceedance_days_highest_values"})
+_NOT_FOR_REPORTS = frozenset({
+    "fire_detections_by_utc_day", "exceedance_days_highest_values", "modelled_fire_part_by_day_above_standard",
+})
 
 
 def _reportable(evidence: Evidence) -> list[tuple[int, Finding]]:

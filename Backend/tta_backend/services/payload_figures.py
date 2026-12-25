@@ -11,23 +11,27 @@ so by returning None.
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import io
+import textwrap
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import matplotlib.patheffects as patheffects
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 
 from tta_backend.datasets.printing import quantity_name
+from tta_backend.services import overlay_store
 from tta_backend.services.export_service import ExportService
 from tta_backend.services.ranked_figure import draw_ranked
 from tta_backend.utils.csv_cells import safe_cell
 
 # Chart types each function can draw or tabulate from the payload.
-FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile", "ranked"})
+FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile", "ranked", "satellite_image", "weather_chart"})
 ROW_TYPES = frozenset({"timeseries", "profile", "ranked"})
 # A time series line with at most this many points marks each one.
 MARKED_POINTS = 60
@@ -57,6 +61,69 @@ def _colormap(payload: Mapping[str, Any]) -> Any:
     return "viridis"
 
 
+HIGH_COLOR, LOW_COLOR, PLACE_COLOR = "#1d4ed8", "#b91c1c", "#facc15"
+# A contour at least this long, in degrees, carries its height.
+_LABELLED_DEGREES = 6.0
+
+
+def _entries(overlay: Any) -> list[Mapping[str, Any]]:
+    return [e for e in overlay or [] if isinstance(e, Mapping)]
+
+
+def _centred(entry: Mapping[str, Any]) -> bool:
+    return bool(np.isfinite([_number(entry.get("lon")), _number(entry.get("lat"))]).all())
+
+
+def draw_upper_air(ax: Any, payload: Mapping[str, Any], *, fontsize: float = 8.0, every: int = 1, **placed: Any) -> None:
+    """The height contours, wind barbs, highs, lows and marked place of an upper-air chart; nothing for another map.
+
+    ``every`` draws one barb in that many each way, and ``placed`` holds the
+    ``transform`` of a projected map.
+    """
+    overlays = payload.get("overlays")
+    if not isinstance(overlays, Mapping):
+        return
+    halo = [patheffects.withStroke(linewidth=fontsize / 4, foreground="white")]
+    contours = overlays.get("contours") or {}
+    for feature in _entries((contours.get("geojson") or {}).get("features")):
+        points = np.asarray((feature.get("geometry") or {}).get("coordinates") or [], dtype=float)
+        if points.ndim != 2 or len(points) < 2:
+            continue
+        ax.plot(points[:, 0], points[:, 1], color="#111827", linewidth=fontsize / 11, zorder=2.5, **placed)
+        if np.hypot(*np.diff(points, axis=0).T).sum() >= _LABELLED_DEGREES:
+            x, y = points[len(points) // 2]
+            ax.text(
+                x, y, f"{_number((feature.get('properties') or {}).get('level')):.0f}", fontsize=fontsize * 0.75, ha="center",
+                va="center", color="#111827", path_effects=halo, zorder=3.5, clip_on=True, **placed,
+            )
+    barbs = [b for b in _entries((overlays.get("barbs") or {}).get("points")) if _centred(b)]
+    if barbs:
+        rows = {lat: i for i, lat in enumerate(sorted({b["lat"] for b in barbs}))}
+        cols = {lon: i for i, lon in enumerate(sorted({b["lon"] for b in barbs}))}
+        barbs = [b for b in barbs if rows[b["lat"]] % every == 0 and cols[b["lon"]] % every == 0]
+        speed = np.array([_number(b.get("speed")) for b in barbs])
+        towards = np.radians([_number(b.get("direction")) + 180 for b in barbs])
+        ax.barbs(
+            np.array([b["lon"] for b in barbs]), np.array([b["lat"] for b in barbs]), speed * np.sin(towards),
+            speed * np.cos(towards), length=fontsize * 0.55, linewidth=fontsize / 16, color="#1f2937", zorder=3, **placed,
+        )
+    for mark in _entries(overlays.get("marks")):
+        if not _centred(mark):
+            continue
+        x, y = mark["lon"], mark["lat"]
+        if mark.get("kind") == "place":
+            ax.plot(
+                [x], [y], marker="*", markersize=fontsize * 1.4, markerfacecolor=PLACE_COLOR, markeredgecolor="#111827",
+                markeredgewidth=0.7, linestyle="none", zorder=5, **placed,
+            )
+            continue
+        high = mark.get("kind") == "high"
+        ax.text(
+            x, y, "H" if high else "L", fontsize=fontsize * 2, fontweight="bold", ha="center", va="center",
+            color=HIGH_COLOR if high else LOW_COLOR, path_effects=halo, zorder=4.5, clip_on=True, **placed,
+        )
+
+
 def _heatmap(payload: dict[str, Any]) -> bytes | None:
     lats, lons, values = payload.get("lats"), payload.get("lons"), payload.get("values")
     if not (isinstance(lats, list) and isinstance(lons, list) and isinstance(values, list) and lats and lons):
@@ -74,9 +141,10 @@ def _heatmap(payload: dict[str, Any]) -> bytes | None:
     points = ((payload.get("overlays") or {}).get("points") or {}).get("points") or []
     if points:
         ax.scatter([_number(p.get("lon")) for p in points], [_number(p.get("lat")) for p in points],
-                   s=12, c="black", marker="o", linewidths=0)
+                   s=12, c=[str(p.get("color") or "black") for p in points], marker="o", linewidths=0)
+    draw_upper_air(ax, payload)
     fig.colorbar(mesh, ax=ax, label=str(payload.get("units") or quantity_name(str(payload.get("variable") or ""))))
-    ax.set_title(str(payload.get("title") or payload.get("variable") or "Map"))
+    ax.set_title("\n".join(textwrap.wrap(str(payload.get("title") or payload.get("variable") or "Map"), 60)))
     ax.set_xlabel("Longitude")
     ax.set_ylabel("Latitude")
     ax.set_aspect("equal", adjustable="box")
@@ -157,6 +225,15 @@ def _ranked_rows(payload: dict[str, Any]) -> list[list[Any]]:
     return rows
 
 
+def stored_picture(payload: Mapping[str, Any]) -> bytes | None:
+    """The PNG a chart carries as its ``image``, or None when it holds none."""
+    image = payload.get("image")
+    try:
+        return base64.b64decode(image["data"], validate=True) if isinstance(image, Mapping) else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 async def figure_png(payload: dict[str, Any]) -> bytes | None:
     """The chart as a PNG drawn from its payload, or None for a type it cannot draw."""
     chart_type = payload.get("type")
@@ -168,6 +245,10 @@ async def figure_png(payload: dict[str, Any]) -> bytes | None:
         return await asyncio.to_thread(_ranked, payload)
     if chart_type == "profile" and payload.get("export"):
         return await _PROFILES.build_chart_png(payload, {})
+    if chart_type == "weather_chart":
+        return stored_picture(payload)
+    if chart_type == "satellite_image":
+        return await asyncio.to_thread(overlay_store.read_overlay, (payload.get("overlay") or {}).get("_path") or "")
     return None
 
 
@@ -196,4 +277,4 @@ def csv_bytes(rows: Iterable[Iterable[Any]]) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
-__all__ = ["FIGURE_TYPES", "ROW_TYPES", "chart_rows", "csv_bytes", "draw_timeseries", "figure_png"]
+__all__ = ["FIGURE_TYPES", "ROW_TYPES", "chart_rows", "csv_bytes", "draw_timeseries", "draw_upper_air", "figure_png", "stored_picture"]

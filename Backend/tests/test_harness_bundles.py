@@ -9,7 +9,8 @@ from tta_backend.harness.specialists.bundles import BUNDLES, Bundle, UnknownBund
 
 # Capabilities deliberately in no bundle.
 UNREACHABLE: frozenset[str] = frozenset({
-    "operations.check_comparison_days", "operations.match_fire_days", "operations.select_comparison_days",
+    "operations.check_comparison_days", "operations.match_fire_days", "operations.match_fire_ozone",
+    "operations.select_comparison_days",
     "operations.day_ranks", "operations.design_value_days", "operations.design_values", "operations.season_days",
     "render.ranked", "sources.monitors.annual_highs", "sources.monitors.choose", "sources.monitors.choose_network",
     "sources.monitors.local_hours", "sources.monitors.site_days",
@@ -37,6 +38,7 @@ SNAPSHOT = {
         "render.profile",
         "render.table",
         "render.timeseries",
+        "render.upper_air_map",
         "sources.airnow.daily",
         "sources.airnow.find",
         "sources.airnow.forecast",
@@ -44,9 +46,12 @@ SNAPSHOT = {
         "sources.airnow_weather.find",
         "sources.airnow_weather.hourly",
         "sources.areas.resolve",
+        "sources.ember.at_monitors",
+        "sources.ember.fire_ozone_map",
         "sources.fires.detections",
         "sources.hrrr.get_map",
         "sources.hrrr.point_series",
+        "sources.imagery.true_color",
         "sources.merra2.get_data",
         "sources.monitors.annual_summary",
         "sources.monitors.daily_summary",
@@ -62,6 +67,7 @@ SNAPSHOT = {
         "sources.satellite.get_point_series",
         "sources.satellite.search",
         "sources.smoke.get_extent",
+        "sources.spc.upper_air_chart",
         "sources.weather.list_sources",
     ],
     "investigate": [
@@ -88,6 +94,7 @@ SNAPSHOT = {
         "render.profile",
         "render.table",
         "render.timeseries",
+        "render.upper_air_map",
     ],
     "find-data": [
         "sources.airnow.find",

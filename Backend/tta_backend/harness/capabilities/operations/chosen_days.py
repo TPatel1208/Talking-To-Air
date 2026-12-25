@@ -76,7 +76,10 @@ MIXED_LINES = OVERLAP + "at {count} of {lines} lines the two sets of days overla
 NO_INVERSION = INVERSION + "surface air temperature alone cannot show one; that takes temperatures at more than one height."
 SHARE = RATIO + "the chosen days' mean is {share} the comparison days' mean."
 # Their zero is a convention or far from any value seen, or they carry a sign, so one mean over another means nothing.
-NO_RATIO = WIND_COMPONENTS | {"air_temperature", "dew_point", "temperature_850hpa", "sea_level_pressure", "height_500hpa"}
+NO_RATIO = WIND_COMPONENTS | {
+    "air_temperature", "dew_point", "temperature_850hpa", "sea_level_pressure", "surface_pressure",
+    "height_500hpa", "height_850hpa",
+}
 HOURLY_RAIN = "Precipitation is the mean amount per hour, not a day's total."
 
 
