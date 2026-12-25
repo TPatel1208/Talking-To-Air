@@ -54,6 +54,7 @@ const STAGE_LABELS = {
   'sources.fires.detections': 'Finding active fire detections',
   'sources.ember.at_monitors': 'Retrieving EPA EMBER modelled ozone',
   'sources.ember.fire_ozone_map': 'Retrieving EPA EMBER modelled ozone',
+  'sources.imagery.true_color': 'Getting a satellite image',
   'operations.aggregate_time': 'Reducing over time',
   'operations.daily_peak': 'Finding daily peaks',
   'operations.difference': 'Differencing two grids',

@@ -34,6 +34,7 @@ ORDERS: dict[str, tuple[str, ...]] = {
     "aqi-forecast": ("forecast", "figure"),
     "fire-map": ("fires", "figure"),
     "smoke-fire-map": ("extent", "fires", "figure"),
+    "satellite-image": ("image",),
     "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
     "fire-ozone-evidence": (
         "find", "modelled", "readings", "exceedances", "matched", "figure_table", "fire_part", "figure_map",
@@ -51,6 +52,7 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "aqi-forecast": frozenset(),
     "fire-map": frozenset({"firms"}),
     "smoke-fire-map": frozenset({"firms"}),
+    "satellite-image": frozenset(),
     "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
     "fire-ozone-evidence": frozenset({"epa_aqs"}),
 }
@@ -189,6 +191,11 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
     "sources.ember.at_monitors": {
         "summary": frozenset({"places", "days", "max_fire_ozone", "days_large"}),
         "values": frozenset({"uncovered_days", "area_name", "period_text"}),
+    },
+    "sources.imagery.true_color": {
+        "summary": frozenset({"render_type", "title", "source_handles", "satellite", "date"}),
+        "values": frozenset({"source_url", "area_name", "period_text"}),
+        "quality": frozenset({"missing_fraction"}),
     },
     "sources.smoke.get_extent": {
         "summary": frozenset({"plumes", "by_density", "area_km2", "first_start", "last_end"}),

@@ -392,6 +392,13 @@ class StoredArtifacts:
     ) -> dict[str, Any]:
         return overlay_store.render_and_store(lats, lons, field, lut, vmin, vmax)
 
+    def store_image(self, png: bytes) -> dict[str, Any]:
+        try:
+            return {"_path": overlay_store.write_overlay(png)}
+        except OSError:
+            logger.warning("image_store_failed", exc_info=True)
+            return {}
+
     async def store_table(
         self,
         title: str,

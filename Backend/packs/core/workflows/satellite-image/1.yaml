@@ -1,0 +1,19 @@
+name: satellite-image
+version: 1
+status: draft
+description: Show a photo-like (true-color) satellite image of an area on one date, such as smoke, haze or cloud seen from space.
+examples:
+  - Show me satellite imagery of New York on 2023-06-07.
+  - What did the smoke over Pennsylvania look like from space on 2023-06-29?
+
+inputs:
+  area: {type: area, ask: "Which area?"}
+  date: {type: date, ask: "Which date?"}
+
+steps:
+  - id: image
+    use: sources.imagery.true_color
+    with: {area: $area, date: $date}
+
+outputs:
+  figures: [$image]

@@ -18,6 +18,7 @@ from tests.test_harness_sources_airnow import NOW as AIRNOW_NOW
 from tests.test_harness_sources_monitors import FakeAqs, daily_row, monitor_row
 from tests.test_harness_sources_monitors import SECRET as AQS_SECRET
 from tests.test_harness_sources_satellite import NO2, FakeService
+from tests.test_harness_sources_imagery import gibs_image
 from tests.test_harness_sources_smoke import smoke_archive
 from tests.test_harness_workflow_runner import AREA_ENTRY, Fixture, three_days
 from tta_backend.datasets.registry import load_registry
@@ -27,7 +28,7 @@ from tta_backend.domain.monitors import aqs as aqs_client
 from tta_backend.domain.monitors.airnow_files import AirNowFileStore
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.operations import fire_ozone
-from tta_backend.harness.capabilities.sources import ember, smoke
+from tta_backend.harness.capabilities.sources import ember, imagery, smoke
 from tta_backend.harness.handles import HandleRecord
 from tta_backend.harness.results import Gap, Mode, Result
 from tta_backend.harness.testing import FixedClock, StaticCredentials
@@ -110,6 +111,7 @@ class PackRun(unittest.IsolatedAsyncioTestCase):
             patch.object(aqs_client, "fetcher", lambda credential: real_fetcher(credential, transport=self.aqs.transport)),
             patch.object(aqs_client.asyncio, "sleep", AsyncMock()),
             patch.object(smoke, "download_archive", AsyncMock(return_value=smoke_archive(PLUMES))),
+            patch.object(imagery, "fetch_image", AsyncMock(side_effect=gibs_image)),
         )
         for patcher in patches:
             patcher.start()
@@ -807,6 +809,15 @@ class SmokeWorkflowRuns(PackRun):
         self.assertEqual(self.names(result), ["plumes", "smoke_area"])
         self.assertEqual(next(f for f in result.findings if f.name == "plumes").value, 2)
         self.assertEqual(self.f.places.asked, [])
+
+
+class SatelliteImageWorkflowRuns(PackRun):
+    async def test_the_image_is_the_figure(self):
+        result, entries = await self.run_workflow("satellite-image", {"date": "2023-06-07", "area": "New Jersey"})
+        self.assertEqual(entries, [AREA_ENTRY, step("sources.imagery.true_color", "image")])
+        self.assert_charts_stored(result)
+        self.assertEqual(self.f.artifacts.stored[result.charts[0]]["type"], "satellite_image")
+        self.assertIn("The image was taken by NOAA-20 VIIRS on 2023-06-07.", result.disclosures)
 
 
 if __name__ == "__main__":

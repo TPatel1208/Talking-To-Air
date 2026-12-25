@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from tta_backend.harness.capabilities.definition import draws_charts
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord, is_handle_id
 from tta_backend.harness.jobs import JobState
@@ -39,7 +40,6 @@ FIND_MONITORS = "sources.monitors.find"
 FIND_AIRNOW_MONITORS = "sources.airnow.find"
 # The network named on a ledger line; EPA AQS lines name none.
 MONITOR_SEARCHES: dict[str, str | None] = {FIND_MONITORS: None, FIND_AIRNOW_MONITORS: "AirNow"}
-RENDER_PREFIX = "render."
 # Run statuses the ledger lists as not done; a running run is the work in hand.
 NOT_DONE: frozenset[RunStatus] = frozenset(
     {"needs_input", "waiting", "incomplete", "failed", "insufficient_evidence", "cancelled"}
@@ -314,7 +314,7 @@ class _Builder:
                 runs.append(run_id)
         if entry.capability in MONITOR_SEARCHES and entry.status == "done" and handle is not None:
             await self._monitors(entry, handle, values, run_id)
-        if entry.capability and entry.capability.startswith(RENDER_PREFIX) and entry.status == "done":
+        if draws_charts(entry.capability) and entry.status == "done":
             self._charts(entry, result, run_id)
         if handle is not None:
             await self._handle(handle, run_id)
@@ -357,7 +357,7 @@ class _Builder:
         for ref in charts:
             if isinstance(ref, str) and ref not in self.charts:
                 self.charts[ref] = LedgerChart(
-                    ref=ref, run_id=run_id, kind=entry.capability.removeprefix(RENDER_PREFIX),
+                    ref=ref, run_id=run_id, kind=entry.capability.rpartition(".")[2],
                     title=_text(summary.get("title")), handles=shown,
                 )
 

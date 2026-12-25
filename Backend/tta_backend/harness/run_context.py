@@ -98,6 +98,11 @@ class Artifacts(Protocol):
         raster when that was stored. ``{}`` when nothing was stored."""
         ...
 
+    def store_image(self, png: bytes) -> dict[str, Any]:
+        """Store a finished PNG as a chart's overlay, unchanged, and return its
+        ``_path``; ``{}`` when it was not stored. Called as ``store_overlay`` is."""
+        ...
+
     async def store_table(
         self,
         title: str,
