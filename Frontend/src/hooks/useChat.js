@@ -348,11 +348,10 @@ export function useChat(onJobProgress) {
       const { terminal, kind } = classifyStreamEvent(event)
       if (terminal) {
         state.sawTerminal = true
-        // Independent of whether this reader is attached because it sent
-        // the message or because it reattached to a thread the sidebar was
-        // badging: either way, the badge for this thread should now say how
-        // the turn ended rather than that it is still running.
-        markTurnStatus(ctx.threadId, classifyTurnStatus(kind))
+        // This reader only runs for the thread on screen, so the user saw
+        // the turn end and there is nothing to notify them of. Endings they
+        // were away for are badged by the background poll.
+        clearTurnStatus(ctx.threadId)
       }
 
       // The turn has started narrating, so this conversation has something in
@@ -502,7 +501,7 @@ export function useChat(onJobProgress) {
     parser.end()
 
     return state
-  }, [isCurrentRequest, listThread, markTurnStatus, persistActiveThread, queueAssistantUpdate])
+  }, [clearTurnStatus, isCurrentRequest, listThread, persistActiveThread, queueAssistantUpdate])
 
   const markConnectionLost = useCallback((streamId) => {
     // The stream stopped without saying why — a proxy idle timeout, a dropped
@@ -624,14 +623,6 @@ export function useChat(onJobProgress) {
       } else if (!state.sawTerminal) {
         markConnectionLost(streamId)
       }
-      if (state.sawTerminal) {
-        // Whatever this attach just showed -- a replay of an ending that had
-        // already happened, or one that landed while the user watched -- they
-        // have now seen it directly. The badge exists to say "go look at
-        // this"; visiting discharges it, so it does not reappear until
-        // something new actually happens on this thread.
-        clearTurnStatus(id)
-      }
     } catch (err) {
       if (err.name === 'AbortError') return
       if (!isCurrentRequest(requestId) || !rendered) return
@@ -729,6 +720,9 @@ export function useChat(onJobProgress) {
           }
           if (!res.ok) return
           const body = await res.json()
+          // Opened while this check was in flight: the live stream reports
+          // this thread now.
+          if (id === threadIdRef.current) return
           markTurnStatus(id, classifyTurnStatus(body.terminal))
         } catch {
           // Transient; the next tick tries again rather than guessing.
@@ -916,6 +910,8 @@ export function useChat(onJobProgress) {
     setThreadId(id)
     threadIdRef.current = id
     persistActiveThread(id)
+    // Opening a finished thread reads its notification.
+    if (turnStatusRef.current[id] !== 'running') clearTurnStatus(id)
     const loaded = await loadHistory(id)
     if (loaded === 'not-found') {
       persistActiveThread(null)
