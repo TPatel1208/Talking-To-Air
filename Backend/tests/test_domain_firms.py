@@ -211,6 +211,14 @@ class RequestTests(_ClientCase):
             await firms.validate_key(KEY, transport=self.api.transport)
 
 
+class KeyFormatTests(_ClientCase):
+    async def test_a_key_that_could_change_the_path_is_refused_unsent(self):
+        for key in ("", "..", "a/b", "a?b", "a#b", "%2e%2e", "a b"):
+            with self.subTest(key=key), self.assertRaises(FirmsKeyRejected):
+                await firms.validate_key(key, transport=self.api.transport)
+        self.assertEqual(self.api.requests, [])
+
+
 class KeySecrecyTests(_ClientCase):
     async def test_no_error_or_url_holds_the_key(self):
         failures = [

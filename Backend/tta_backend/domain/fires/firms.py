@@ -290,6 +290,9 @@ async def _get(
     service: str, segments: tuple[str, ...], key: str, weight: int, transport: httpx.AsyncBaseTransport | None,
 ) -> str:
     """The text of one reply. A redirect is never followed, since its target would be sent the key."""
+    # A MAP_KEY is letters and digits; anything else, such as "..", could change the request's path.
+    if not key.isalnum():
+        raise FirmsKeyRejected("the MAP_KEY is not letters and digits")
     _limiter_for(key).take(weight)
     url = "/".join([FIRMS_API, service, "csv", quote(key, safe=""), *segments])
     body = bytearray()
