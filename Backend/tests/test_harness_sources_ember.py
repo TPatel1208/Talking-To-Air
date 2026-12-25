@@ -206,6 +206,17 @@ class FireOzoneMapTests(_MadeUpCase):
         drawn = await invoke(self.env, render_map, {"grid": result.handle, "title": "Fire ozone"})
         self.assertEqual((drawn.status, len(drawn.charts)), ("done", 1))
 
+    async def test_with_monitors_the_map_reaches_out_to_them(self):
+        far = ("34-007-0002", "Camden", 39.93, -75.12)
+        result = await self.map(bounds=TOWN, monitors=await self.points(NEWARK, far))
+        region = (await self.env.resolver.get("user-a", result.handle)).descriptor.region
+        self.assertEqual(region["bounds"], [-75.42, 39.63, -73.83, 41.04])
+        self.assertIn("the area around New Jersey and its nearby monitors", result.method)
+        self.assertNotIn(ember.SMALL_AREA, result.disclosures)
+        field = (await self.grid(result))["fire_ozone_impact"].isel(time=0)
+        for _, _, lat, lon in (NEWARK, far):
+            self.assertEqual(float(field.sel(lat=lat, lon=lon, method="nearest")), 12.0)
+
     async def test_an_area_off_the_grid_is_refused_before_any_read(self):
         # The last is inside the box around the grid but off the grid itself.
         for bounds in ((-160.3, 18.9, -154.8, 22.3), (10.0, 45.0, 12.0, 47.0), (-144.3, 12.0, -143.0, 13.0)):
@@ -293,6 +304,11 @@ class AtMonitorsTests(_MadeUpCase):
         alone = await self.monitors(NEWARK)
         self.assertEqual((alone.status, alone.handle), ("insufficient_evidence", None))
         self.assertIn("unknown", alone.reason)
+
+    async def test_places_in_one_cell_are_named(self):
+        bayonne = ("34-017-0006", "Bayonne", 40.6702, -74.1261)
+        self.assertIn(ember.CELL_SHARED.format(groups="Newark Firehouse, Bayonne"),
+                      (await self.monitors(NEWARK, SACRAMENTO, bayonne)).disclosures)
 
     async def test_places_off_the_grid_are_left_out_and_named(self):
         result = await self.monitors(HONOLULU, NEWARK)

@@ -27,7 +27,7 @@ from tta_backend.domain.monitors import aqs as aqs_client
 from tta_backend.domain.monitors.airnow_files import AirNowFileStore
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.operations import fire_ozone
-from tta_backend.harness.capabilities.sources import smoke
+from tta_backend.harness.capabilities.sources import ember, smoke
 from tta_backend.harness.handles import HandleRecord
 from tta_backend.harness.results import Gap, Mode, Result
 from tta_backend.harness.testing import FixedClock, StaticCredentials
@@ -760,8 +760,10 @@ class FireOzoneWorkflowRuns(PackRun):
         self.assertEqual(found["days_above_standard"], 1)
         self.assertEqual(found["days_above_standard_with_large_modelled_fire_part"], "June 7, 2023")
         self.assertEqual(found["days_above_standard_with_minimal_modelled_fire_part"], "none")
-        self.assertEqual(found["monitor_days_compared"], 4)
-        for line in (fire_ozone.SCREENING, fire_ozone.NOT_CAUSE, fire_ozone.NOT_SUBTRACTED):
+        self.assertEqual(found["readings_compared_with_the_model"], 4)
+        self.assertRegex(found["largest_modelled_fire_part"], r"ppb on June 7, 2023 at .+, where the model was .+ than measured")
+        self.assertIn("June 7, 2023, ", found["modelled_fire_part_by_day_above_standard"])
+        for line in (ember.SCREENING, fire_ozone.NOT_SUBTRACTED):
             self.assertIn(line, result.disclosures)
 
     async def test_a_period_ember_does_not_cover_ends_with_that_reason_and_reads_nothing_else(self):

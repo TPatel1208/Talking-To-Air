@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Annotated, Any, Literal, Self
 
@@ -41,6 +41,8 @@ PRODUCT = "EPA EMBER"
 UNIT = "ppb"
 
 GRID_STEP = 0.1
+# How far a map reaching out to monitors goes past the outermost, in degrees: about one model cell.
+MONITOR_MARGIN = 0.3
 # The box around the model's grid, as west, south, east, north.
 DOMAIN_BOX = (-144.4, 11.5, -45.9, 62.4)
 
@@ -97,6 +99,12 @@ REGRIDDED = (
     "a model cell."
 )
 CELL = "Each place takes the value of the 36 km model cell it lies in, so places in one cell share values."
+CELL_SHARED = (
+    "Each place takes the value of the 36 km model cell it lies in. These share a cell, so their modelled values are the "
+    "same: {groups}."
+)
+# Past this many places, those sharing a cell are not named.
+MAX_SHARED_NAMED = 20
 UNCOVERED = "EMBER has no data for {days}, so the fire effect then is unknown. " + COVERS + "."
 UNCOVERED_ALL = (
     "EPA EMBER has no data for {days}, so whether fires affected ozone then is unknown; this is not a finding of no fire "
@@ -156,6 +164,10 @@ class _Days(Params):
 
 class FireOzoneMapParams(_Days):
     area: Annotated[str, handle_param("polygons")] = Field(description="The area handle to map.")
+    monitors: Annotated[str | None, handle_param("points")] = Field(
+        default=None,
+        description="Optional points handle; the map then covers a box holding the area and these monitors, for a small area.",
+    )
     quantity: Quantity = Field(
         default="all_fires",
         description="all_fires or foreign_fires for the ozone from those fires; modelled_ozone for the total with fires.",
@@ -287,6 +299,24 @@ async def _footprint(call: Call[FireOzoneMapParams]) -> tuple[AreaFacts, BaseGeo
     return facts, geometry
 
 
+async def _with_monitors(
+    call: Call[FireOzoneMapParams], facts: AreaFacts, geometry: BaseGeometry,
+) -> tuple[AreaFacts, BaseGeometry]:
+    """The area as given, or, with monitors, the box holding it and them."""
+    if call.params.monitors is None:
+        return facts, geometry
+    places = await _places(call, "monitors")
+    west, south, east, north = facts.bounds
+    bounds = (
+        round(max(min(west, float(places["lon"].min())) - MONITOR_MARGIN, -180.0), 5),
+        round(max(min(south, float(places["lat"].min())) - MONITOR_MARGIN, -90.0), 5),
+        round(min(max(east, float(places["lon"].max())) + MONITOR_MARGIN, 180.0), 5),
+        round(min(max(north, float(places["lat"].max())) + MONITOR_MARGIN, 90.0), 5),
+    )
+    name = f"the area around {facts.label or facts.name} and its nearby monitors"
+    return replace(facts, name=name, label=None, bounds=bounds), box_geometry(*bounds)
+
+
 def _outside_line(geometry: BaseGeometry, box: tuple[float, float, float, float], plan: _MapPlan) -> str | None:
     """How much of the area the model's grid leaves out, when it is worth saying."""
     kept = geometry.intersection(box_geometry(*box)).area / geometry.area if geometry.area else 1.0
@@ -309,7 +339,7 @@ async def _fire_ozone_map(call: Call[FireOzoneMapParams], *, transport: httpx.As
     layer = LAYERS[call.params.quantity]
     name = call.capability.name
     days, uncovered = _split_days(call)
-    facts, geometry = await _footprint(call)
+    facts, geometry = await _with_monitors(call, *await _footprint(call))
     box = _clipped(facts.bounds)
     if box is None:
         raise failures.failure(OUTSIDE, name=name)
@@ -389,8 +419,8 @@ async def _fire_ozone_map(call: Call[FireOzoneMapParams], *, transport: httpx.As
 # at_monitors
 
 
-async def _places(call: Call[AtMonitorsParams]) -> pd.DataFrame:
-    frame = await call.open("points")
+async def _places(call: Call[Any], param: str = "points") -> pd.DataFrame:
+    frame = await call.open(param)
     found: dict[str, dict[str, Any]] = {}
     for row in frame.to_dict("records"):
         site, lat, lon = str(row.get("id") or "").strip(), number(row.get("lat")), number(row.get("lon"))
@@ -418,6 +448,16 @@ def _table(places: pd.DataFrame, fields: archive.Fields, cells: archive.Cells) -
     table["foreign_fire_ozone"] = at(_impact(fields, "no_foreign_fires"))
     table["band"] = pd.Series([band(value) for value in table["fire_ozone"]], dtype=object)
     return table[list(COLUMNS)]
+
+
+def _cell_line(places: pd.DataFrame, cells: archive.Cells) -> str:
+    held: dict[tuple[int, int], list[str]] = {}
+    for name, row, col in zip(places["name"], cells.rows, cells.cols, strict=True):
+        held.setdefault((int(row), int(col)), []).append(str(name))
+    shared = [names for names in held.values() if len(names) > 1]
+    if not shared or sum(map(len, shared)) > MAX_SHARED_NAMED:
+        return CELL
+    return CELL_SHARED.format(groups="; ".join(", ".join(names) for names in shared))
 
 
 async def _at_monitors(call: Call[AtMonitorsParams], *, transport: httpx.AsyncBaseTransport | None) -> CapabilityResult:
@@ -450,7 +490,7 @@ async def _at_monitors(call: Call[AtMonitorsParams], *, transport: httpx.AsyncBa
         ),
         parameters={**call.recorded, "lineage": lineage},
     )
-    disclosures = [MODEL, SCREENING, BANDS, _foreign_line(days), CELL]
+    disclosures = [MODEL, SCREENING, BANDS, _foreign_line(days), _cell_line(places, cells)]
     if (table[["fire_ozone", "foreign_fire_ozone"]] <= NEGATIVE_FROM).any(axis=None):
         disclosures.append(NEGATIVE)
     if uncovered:

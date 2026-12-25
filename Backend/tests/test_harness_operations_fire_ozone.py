@@ -79,7 +79,10 @@ class MatchTests(FireOzoneCase):
             "monitor_days_compared": 3, "days_with_readings": 2, "days_above_standard": 1,
             "above_with_large_impact": "June 7, 2024", "above_with_moderate_impact": "none",
             "above_between_minimal_and_moderate": "none", "above_with_minimal_impact": "none", "above_not_modelled": "none",
-            "largest_fire_impact": "30.9 ppb on June 7, 2024 at Newark Firehouse",
+            "largest_fire_impact": "30.9 ppb on June 7, 2024 at Newark Firehouse, where the model was 2 ppb lower than measured",
+            "fire_part_by_day_above_standard": (
+                "June 7, 2024, 30.9 ppb at Newark Firehouse, where the model was 2 ppb lower than measured"
+            ),
             "mean_bias": -2.6, "mean_bias_above_standard": -2.0,
         })
         self.assertEqual(result.values["largest_impact_day"], "2024-06-07")
@@ -134,11 +137,44 @@ class MatchTests(FireOzoneCase):
         self.assertIn("3 monitor-days with a reading had no EMBER value and could not be compared.", said)
         self.assertIn("2 monitor-days with an EMBER value had no reading and could not be compared.", said)
 
-    async def test_monitors_in_one_cell_are_named(self):
+    async def test_each_day_above_the_standard_says_how_much_and_how_well_the_model_fits(self):
         result = await self.match(
-            {("2024-06-07", site): (70.0, 5.0, 0.0) for site in SITES}, {("2024-06-07", site): 0.06 for site in SITES}, [],
+            {("2024-06-06", NEWARK): (60.0, 7.84, 0.0), ("2024-06-06", CAMDEN): (72.0, 2.9, 0.0),
+             ("2024-06-07", NEWARK): (74.3, 33.1, 33.1)},
+            {("2024-06-06", NEWARK): 0.092, ("2024-06-06", CAMDEN): 0.072, ("2024-06-07", NEWARK): 0.042},
+            [("2024-06-06", NEWARK), ("2024-06-06", CAMDEN)],
         )
-        self.assertIn(fire_ozone.SHARED.format(groups="Newark Firehouse, Bayonne"), result.disclosures)
+        parts = "June 6, 2024, 7.8 ppb at Newark Firehouse, where the model was 32 ppb lower than measured"
+        largest = "33.1 ppb on June 7, 2024 at Newark Firehouse, where the model was 32.3 ppb higher than measured"
+        self.assertEqual(result.summary["fire_part_by_day_above_standard"], parts)
+        self.assertEqual(result.summary["largest_fire_impact"], largest)
+        for line in (
+            fire_ozone.ON_DAYS.format(which="by day", parts=parts), fire_ozone.LARGEST.format(largest=largest),
+            "EMBER's ozone was on average 0.1 ppb higher than measured over 3 monitor-days with both, and 16 ppb lower than "
+            "measured over the 2 monitor-days above the standard.",
+        ):
+            self.assertIn(line, result.disclosures)
+
+    async def test_many_days_above_the_standard_list_those_with_the_highest_readings(self):
+        days = [f"2024-06-{n:02d}" for n in range(6, 18)]
+        result = await self.match(
+            {(day, NEWARK): (70.0, 5.0, 0.0) for day in days},
+            {(day, NEWARK): 0.08 + n / 1000 for n, day in enumerate(days)}, [(day, NEWARK) for day in days], end="2024-06-17",
+        )
+        parts = result.summary["fire_part_by_day_above_standard"]
+        self.assertEqual(parts.count(";"), 9)
+        self.assertTrue(parts.startswith("June 8, 2024, 5.0 ppb"), parts)
+        self.assertTrue(any("on the 10 days with the highest readings" in line for line in result.disclosures))
+
+    async def test_a_largest_fire_part_without_a_reading_says_it_cannot_be_checked(self):
+        result = await self.match(
+            {("2024-06-06", NEWARK): (60.0, 4.0, 0.0), ("2024-06-07", NEWARK): (65.0, 12.0, 0.0)},
+            {("2024-06-06", NEWARK): 0.06}, [],
+        )
+        self.assertEqual(
+            result.summary["largest_fire_impact"], f"12.0 ppb on June 7, 2024 at Newark Firehouse, {fire_ozone.NO_CHECK}",
+        )
+        self.assertEqual(result.summary["fire_part_by_day_above_standard"], "none")
 
     async def test_monitors_with_one_name_are_told_apart(self):
         sites = {NEWARK: ("Airport", 40.7210, -74.1929), CAMDEN: ("Airport", 39.9345, -75.1253)}
@@ -154,9 +190,7 @@ class MatchTests(FireOzoneCase):
         result = await self.match(
             {("2024-06-07", NEWARK): (90.0, 30.0, 29.0)}, {("2024-06-07", NEWARK): 0.08}, [("2024-06-07", NEWARK)],
         )
-        for line in (fire_ozone.SCREENING, fire_ozone.NOT_CAUSE, fire_ozone.NOT_SUBTRACTED, fire_ozone.READINGS):
-            self.assertIn(line, result.disclosures)
-        self.assertIn("EMBER's ozone was on average 10 ppb higher than measured, over 1 monitor-day with both.", result.disclosures)
+        self.assertIn(fire_ozone.NOT_SUBTRACTED, result.disclosures)
         # Measured minus the fire part, 50 ppb, appears nowhere.
         frame = await self.opened(result.handle)
         self.assertNotIn(50.0, frame.select_dtypes("number").to_numpy())

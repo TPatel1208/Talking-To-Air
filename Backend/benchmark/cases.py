@@ -471,8 +471,8 @@ AIRNOW_FORECASTS = (
 )
 # What an answer on modelled fire ozone must carry, so a writer cannot read it as proof or subtract it.
 EMBER_NOT_CAUSE = (
-    "A modelled fire part, however large, does not show that fires caused a day above the standard; that needs other "
-    "evidence too."
+    "Fire impacts are screening-level estimates: modelled ozone with fires minus modelled ozone without them. They do "
+    "not settle on their own whether fires caused a high reading."
 )
 EMBER_NOT_SUBTRACTED = (
     "The modelled fire part is not taken from the measured ozone: the two come from different sources and the "

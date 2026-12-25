@@ -18,7 +18,6 @@ from pydantic import Field, JsonValue
 
 from tta_backend.datasets.printing import prose_dates
 from tta_backend.domain.monitors.pollutants import POLLUTANTS, convert
-from tta_backend.domain.smoke.ember import nearest_cells
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import counted
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
@@ -31,6 +30,8 @@ from tta_backend.harness.handles.model import Period
 __all__ = ["CAPABILITIES", "GROUP", "match_fire_ozone"]
 
 NONE = "none"
+# Days above the standard whose fire part is listed one by one.
+MAX_DAYS_LISTED = 10
 UNIT = "ppb"
 OZONE = f"{POLLUTANTS['o3'].name} concentration"
 MEASURED = "measured (ppb)"
@@ -43,12 +44,6 @@ BAND = "fire part band"
 FOREIGN = "Canadian and Mexican fire part (ppb)"
 FOREIGN_2023 = "Canadian fire part (ppb)"
 BANDS = {"large": "large", "moderate": "moderate", "between": "between minimal and moderate", "minimal": "minimal"}
-BAND_TEXT = {
-    "large": "large (10 ppb or more)",
-    "moderate": "moderate (3 to under 10 ppb)",
-    "between": "between minimal and moderate (2 to under 3 ppb)",
-    "minimal": "minimal (under 2 ppb)",
-}
 
 NO_PAIRS = (
     "No monitor has both an ozone reading and an EMBER value on the same day in the period, so the modelled fire part "
@@ -56,7 +51,7 @@ NO_PAIRS = (
 )
 ABOVE = "Ozone was above the standard at one or more monitors on {high} of the {read} with readings: {dates}."
 NO_HIGH = "Ozone was not above the standard at these monitors on any of the {read} with readings."
-ON_BAND = "On {dates}, the largest modelled fire part at a monitor above the standard was {band}."
+ON_DAYS = "Largest modelled fire part at a monitor above the standard, {which}: {parts}."
 NOT_MODELLED = (
     "EMBER has no value for {dates} at the monitors above the standard, so the modelled fire part there is unknown, "
     "not zero."
@@ -64,21 +59,10 @@ NOT_MODELLED = (
 SOME_NOT_MODELLED = "On {dates}, EMBER has no value for some of the monitors above the standard."
 NO_READING = "{count} with an EMBER value had no reading and could not be compared."
 NOT_COVERED = "{count} with a reading had no EMBER value and could not be compared."
-BIAS = "EMBER's ozone was on average {size} ppb {side} than measured, over {pairs} with both."
-NO_BIAS = "EMBER's ozone equalled the measured ozone on average, over {pairs} with both."
-SHARED = "These monitors share a 36 km model grid cell, so their modelled values are the same: {groups}."
-READINGS = (
-    "Measured ozone is the daily maximum 8-hour average, shown in ppb. Whether it is above the standard follows "
-    "EPA's rule of dropping digits past 0.001 ppm, so 70.9 ppb is not above 70."
-)
-SCREENING = (
-    "EMBER's fire parts are screening-level estimates, not precise ppb; how well the model matches the monitors must be "
-    "weighed with them."
-)
-NOT_CAUSE = (
-    "A modelled fire part, however large, does not show that fires caused a day above the standard; that needs other "
-    "evidence too."
-)
+LARGEST = "The largest modelled fire part was {largest}."
+BIAS = "EMBER's ozone was on average {bias} over {pairs} with both{above}."
+BIAS_ABOVE = ", and {bias} over the {pairs} above the standard"
+NO_CHECK = "with no reading there to check the model against"
 NOT_SUBTRACTED = (
     "The modelled fire part is not taken from the measured ozone: the two come from different sources and the "
     "difference is not what the monitor would have read without fires."
@@ -140,16 +124,6 @@ def _table(frame: pd.DataFrame, labels: dict[str, str]) -> pd.DataFrame:
     })
 
 
-def _shared_cells(modelled: pd.DataFrame, labels: dict[str, str]) -> list[list[str]]:
-    """The monitors that lie in one model cell, for each cell holding several."""
-    places = modelled.drop_duplicates("site_id")
-    cells = nearest_cells(places["lat"].to_numpy(float), places["lon"].to_numpy(float))
-    held: dict[tuple[int, int], list[str]] = {}
-    for site, row, col in zip(places["site_id"].astype(str), cells.rows, cells.cols, strict=True):
-        held.setdefault((int(row), int(col)), []).append(labels.get(site, site))
-    return [names for names in held.values() if len(names) > 1]
-
-
 def _prose(days: Iterable[str]) -> str:
     found = [datetime.date.fromisoformat(day) for day in days]
     return prose_dates(found) if found else NONE
@@ -164,12 +138,42 @@ def _days_by_band(high: pd.DataFrame) -> dict[str, list[str]]:
     return days
 
 
-def _bias(differences: pd.Series) -> str:
-    pairs = counted(len(differences), "monitor-day")
-    size = round(float(differences.mean()), 1)
-    if size == 0:
-        return NO_BIAS.format(pairs=pairs)
-    return BIAS.format(size=f"{abs(size):g}", side="higher" if size > 0 else "lower", pairs=pairs)
+def _against_measured(difference: float) -> str:
+    """How the model's ozone compares with the reading, as ``32.3 ppb higher than measured``."""
+    size = float(np.round(difference, 1))
+    return "the same as measured" if size == 0 else f"{abs(size):g} ppb {'higher' if size > 0 else 'lower'} than measured"
+
+
+def _bias(differences: pd.Series, above: pd.Series) -> str:
+    high = BIAS_ABOVE.format(
+        bias=_against_measured(above.mean()), pairs=counted(len(above), "monitor-day"),
+    ) if len(above) else ""
+    return BIAS.format(
+        bias=_against_measured(differences.mean()), pairs=counted(len(differences), "monitor-day"), above=high,
+    )
+
+
+def _part(row: pd.Series, labels: dict[str, str]) -> tuple[str, str]:
+    """A row's fire part, and its monitor with how the model's ozone compares with the reading there."""
+    site = str(row["site_id"])
+    fit = NO_CHECK if pd.isna(row["difference"]) else f"where the model was {_against_measured(row['difference'])}"
+    return f"{float(np.round(row['fire_ozone'], 1)):.1f} ppb", f"at {labels.get(site, site)}, {fit}"
+
+
+def _parts_by_day(high: pd.DataFrame, labels: dict[str, str]) -> tuple[str, str]:
+    """The largest fire part among the monitors above the standard on each day, and which days are listed:
+    those with the highest readings when there are more than MAX_DAYS_LISTED."""
+    known = high.dropna(subset=["fire_ozone"])
+    if known.empty:
+        return NONE, ""
+    listed = known.groupby("date")["measured"].max().nlargest(MAX_DAYS_LISTED).index
+    which = "by day" if known["date"].nunique() <= MAX_DAYS_LISTED else f"on the {MAX_DAYS_LISTED} days with the highest readings"
+    kept = known[known["date"].isin(listed)]
+    texts = []
+    for index in kept.groupby("date")["fire_ozone"].idxmax():
+        size, where = _part(kept.loc[index], labels)
+        texts.append(f"{_prose([str(kept.at[index, 'date'])])}, {size} {where}")
+    return "; ".join(texts), which
 
 
 async def _match_ozone(call: Call[MatchParams]) -> CapabilityResult:
@@ -197,29 +201,31 @@ async def _match_ozone(call: Call[MatchParams]) -> CapabilityResult:
     unknown = [day for day in high_days if day not in known_days]
     partly = sorted(set(high[high["fire_ozone"].isna()]["date"]) - set(unknown))
     top = frame.loc[frame["fire_ozone"].idxmax()]
-    top_day, top_monitor = str(top["date"]), labels.get(str(top["site_id"]), str(top["site_id"]))
+    top_day = str(top["date"])
+    top_size, top_where = _part(top, labels)
+    largest = f"{top_size} on {_prose([top_day])} {top_where}"
+    parts, which = _parts_by_day(high, labels)
+    above_differences = high["difference"].dropna()
     read_days = frame[has_reading]["date"].nunique()
 
     readings_text = counted(read_days, "day")
     if high_days:
         disclosures = [ABOVE.format(high=len(high_days), read=readings_text, dates=_prose(high_days))]
-        disclosures += [ON_BAND.format(dates=_prose(days), band=BAND_TEXT[band]) for band, days in by_band.items() if days]
+        if parts != NONE:
+            disclosures.append(ON_DAYS.format(which=which, parts=parts))
         if unknown:
             disclosures.append(NOT_MODELLED.format(dates=_prose(unknown)))
         if partly:
             disclosures.append(SOME_NOT_MODELLED.format(dates=_prose(partly)))
     else:
         disclosures = [NO_HIGH.format(read=readings_text)]
-    disclosures.append(_bias(differences))
+    disclosures += [LARGEST.format(largest=largest), _bias(differences, above_differences)]
     for template, count in (
         (NOT_COVERED, int((has_reading & ~has_model).sum())), (NO_READING, int((~has_reading & has_model).sum())),
     ):
         if count:
             disclosures.append(template.format(count=counted(count, "monitor-day")))
-    shared = await call.compute(_shared_cells, modelled, labels)
-    if shared:
-        disclosures.append(SHARED.format(groups="; ".join(", ".join(names) for names in shared)))
-    disclosures += [READINGS, SCREENING, NOT_CAUSE, NOT_SUBTRACTED]
+    disclosures.append(NOT_SUBTRACTED)
 
     summary: dict[str, JsonValue] = {
         "monitor_days_compared": len(differences),
@@ -230,10 +236,10 @@ async def _match_ozone(call: Call[MatchParams]) -> CapabilityResult:
         "above_between_minimal_and_moderate": _prose(by_band["between"]),
         "above_with_minimal_impact": _prose(by_band["minimal"]),
         "above_not_modelled": _prose(unknown),
-        "largest_fire_impact": f"{float(np.round(top['fire_ozone'], 1)):.1f} ppb on {_prose([top_day])} at {top_monitor}",
+        "largest_fire_impact": largest,
+        "fire_part_by_day_above_standard": parts,
         "mean_bias": round(float(differences.mean()), 1),
     }
-    above_differences = high["difference"].dropna()
     if len(above_differences):
         summary["mean_bias_above_standard"] = round(float(above_differences.mean()), 1)
     products: list[JsonValue] = [str(model_record.descriptor.product), str(source.descriptor.product)]
