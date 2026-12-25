@@ -1,6 +1,6 @@
 /**
  * What the small square on a chat output card shows: a miniature of the map,
- * a sparkline of a time series, a profile curve, a table's row count, or an
+ * a sparkline of a time series, a profile curve, dots for ranked days, a table's row count, or an
  * icon for the output type when there is nothing to draw. Pure, so it is
  * unit-testable under plain `node --test`.
  */
@@ -57,6 +57,20 @@ export function profilePath(values, axis, { width, height, pad, reversed = false
     .join(' ')
 }
 
+const RANKED_DOTS = 12
+
+/** Dots of values already sorted from high to low: a sample of the days, and every event day. */
+export function rankedDots(values, positions = [], { width, height, pad } = BOX) {
+  const norm = normalizer(values)
+  const last = values.length - 1
+  const dot = (i) => ({ x: round(pad + (i / last) * (width - 2 * pad)), y: round(pad + (1 - norm(values[i])) * (height - 2 * pad)) })
+  const n = Math.min(RANKED_DOTS, values.length)
+  return {
+    days: Array.from({ length: n }, (_, k) => dot(Math.round((k / (n - 1)) * last))),
+    events: positions.filter(p => p >= 1 && p <= values.length).map(p => dot(p - 1)),
+  }
+}
+
 // The card draws at 48px; 96 keeps it sharp on a high-density screen. The
 // server scales the overlay down rather than sending it full size.
 const THUMBNAIL_SIDE = 96
@@ -65,8 +79,8 @@ function withThumbnailSize(url) {
   return `${url}${url.includes('?') ? '&' : '?'}thumb=${THUMBNAIL_SIDE}`
 }
 
-const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', timeseries: 'timeseries', profile: 'profile' }
-const ARTIFACT_ICON = { map: 'map', comparison: 'map', timeseries: 'timeseries', table: 'table' }
+const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', timeseries: 'timeseries', profile: 'profile', ranked: 'ranked' }
+const ARTIFACT_ICON = { map: 'map', comparison: 'map', timeseries: 'timeseries', ranked: 'ranked', table: 'table' }
 
 function chartPreview(chart) {
   const icon = { kind: 'icon', icon: CHART_ICON[chart.type] || 'generic' }
@@ -77,6 +91,9 @@ function chartPreview(chart) {
   const values = Array.isArray(chart.values) ? chart.values : []
   if (values.filter(isNum).length < 2) return icon
   if (chart.type === 'timeseries') return { kind: 'sparkline', path: sparklinePath(values) }
+  if (chart.type === 'ranked') {
+    return { kind: 'ranked', ...rankedDots(values, (chart.highlighted || []).map(day => day.position)) }
+  }
   if (chart.type === 'profile') {
     const axis = profileAxis(chart)
     const reversed = axis.kind === 'pressure' || (axis.kind === null && axis.order === 'top_down')

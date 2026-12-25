@@ -83,6 +83,14 @@ def _profile() -> dict[str, Any]:
     }
 
 
+def _ranked() -> dict[str, Any]:
+    return {
+        "type": "ranked", "title": "Ozone", "variable": "ozone", "units": "ug/m3", "values": [90.0, 60.0, 50.0],
+        "dates": ["2023-06-07", "2023-06-01", "2023-06-02"],
+        "highlighted": [{"date": "2023-06-07", "value": 90.0, "position": 1}], "reference": {"label": "99th percentile", "value": 80.0},
+    }
+
+
 def _image(png: bytes) -> Image.Image:
     return Image.open(io.BytesIO(png))
 
@@ -115,7 +123,7 @@ class SizeTests(_EmptyBasemap, unittest.IsolatedAsyncioTestCase):
     async def test_every_kind_is_drawn_to_the_pixel_width_at_300_dpi(self):
         payloads = {
             "monitor_map": _monitor_map(5), "polygon_map": _polygon_map([_polygon(-76, 40, -74, 41)], [-76, 40, -74, 41]),
-            "heatmap": _heatmap(), "timeseries": _timeseries(), "profile": _profile(),
+            "heatmap": _heatmap(), "timeseries": _timeseries(), "profile": _profile(), "ranked": _ranked(),
         }
         for kind, payload in payloads.items():
             for width in (print_figures.TEXT_WIDTH_IN, print_figures.panel_width_in(2)):
@@ -151,10 +159,25 @@ class KindTests(unittest.TestCase):
         self.assertEqual(print_figures.figure_kind(_timeseries()), "timeseries")
         self.assertEqual(print_figures.figure_kind(_profile()), "profile")
         self.assertIsNone(print_figures.figure_kind({"type": "profile"}))
+        self.assertEqual(print_figures.figure_kind(_ranked()), "ranked")
         self.assertEqual(print_figures.figure_kind(_polygon_map([], None)), "polygon_map")
         self.assertEqual(print_figures.figure_kind(_monitor_map(3)), "monitor_map")
         self.assertIsNone(print_figures.figure_kind({"title": "Summary", "columns": ["a"], "rows": [], "metadata": {"has_coordinates": True}}))
         self.assertIsNone(print_figures.figure_kind({"type": "scatter"}))
+
+
+class RankedPrintTests(unittest.TestCase):
+    def test_the_caption_carries_the_title_and_units_are_printed(self):
+        fig = print_figures.draw_figure(_ranked())
+        self.assertEqual(fig.axes[0].get_title(), "")
+        self.assertEqual(fig.axes[0].get_ylabel(), "ozone (µg/m³)")
+
+    def test_a_panel_dates_several_close_days(self):
+        values = [90.0 - i * 0.05 for i in range(1000)]
+        payload = {**_ranked(), "values": values, "dates": ["2023-06-07"] * 1000}
+        payload["highlighted"] = [{"date": "2023-06-07", "value": values[p - 1], "position": p} for p in (1, 3, 4, 5, 12, 18)]
+        fig = print_figures.draw_figure(payload, print_figures.panel_width_in(2))
+        self.assertEqual(sum("2023" in a.get_text() for a in _annotations(fig)), 6)
 
 
 class ExtentTests(unittest.TestCase):

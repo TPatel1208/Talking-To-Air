@@ -36,6 +36,7 @@ test('handles missing messages', () => {
 
 test('labels charts and artifacts', () => {
   assert.equal(outputLabel({ kind: 'chart', data: { title: 'PM', chart_type: 'timeseries' } }).tag, 'Time series')
+  assert.equal(outputLabel({ kind: 'chart', data: { type: 'ranked' } }).tag, 'Ranked days')
   assert.equal(outputLabel({ kind: 'chart', data: {} }).title, 'Output')
   const l = outputLabel({ kind: 'artifact', data: { type: 'table', title: 'Rows', row_count: 4 } })
   assert.equal(l.tag, 'Table')

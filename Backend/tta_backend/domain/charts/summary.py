@@ -31,9 +31,9 @@ def summary_dims_and_range(payload: dict[str, Any], render_type: str | None) -> 
             dims = [len(panels), *dims]
         return dims, (first.get("vmin") if first else None), (first.get("vmax") if first else None)
 
-    if render_type in ("timeseries", "profile"):
-        axis = payload.get("times") if render_type == "timeseries" else payload.get("layers")
-        axis = axis or []
+    axes = {"timeseries": "times", "profile": "layers", "ranked": "dates"}
+    if render_type in axes:
+        axis = payload.get(axes[render_type]) or []
         values = [v for v in (payload.get("values") or []) if isinstance(v, (int, float))]
         dims = [len(axis)] if axis else None
         vmin = min(values) if values else None

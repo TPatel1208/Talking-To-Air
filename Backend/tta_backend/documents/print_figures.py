@@ -14,7 +14,7 @@ A map's legend lists only the categories or densities it shows. Maps that are
 panels of one figure share an extent covering the figure's area and all they
 show, and their legend is drawn once for the figure (``map_key``) rather than
 on each.
-Time series and profiles are drawn as the export draws them, at print size.
+Time series, profiles and ranked days are drawn as the export draws them, at print size.
 """
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ from tta_backend.domain.charts.monitor_map import (
 )
 from tta_backend.services.export_service import ExportService
 from tta_backend.services.payload_figures import _colormap, _lines, _number, draw_timeseries
+from tta_backend.services.ranked_figure import RankedStyle, draw_ranked
 
 PRINT_DPI = 300
 TEXT_WIDTH_IN = 6.5
@@ -119,7 +120,7 @@ def figure_kind(payload: Mapping[str, Any]) -> str | None:
     if not isinstance(payload, Mapping):
         return None
     chart_type = payload.get("type")
-    if chart_type in ("heatmap", "timeseries", "polygon_map"):
+    if chart_type in ("heatmap", "timeseries", "polygon_map", "ranked"):
         return str(chart_type)
     if chart_type == "profile":
         return "profile" if payload.get("export") else None
@@ -804,7 +805,7 @@ def _draw_heatmap(payload: Mapping[str, Any], width_in: float, extent: Extent | 
     return fig
 
 
-# --- Time series and profile -----------------------------------------------
+# --- Time series, profile and ranked days ----------------------------------
 
 
 def _print_fonts(fig: Figure, width_in: float) -> None:
@@ -913,12 +914,28 @@ def _draw_profile(payload: Mapping[str, Any], width_in: float, extent: Extent | 
     return fig
 
 
+def _draw_ranked(payload: Mapping[str, Any], width_in: float, extent: Extent | None, legend: bool) -> Figure | None:
+    full = _is_full(width_in)
+    base, small = _font_sizes(width_in)
+    fig = draw_ranked(
+        payload, round(width_in * PRINT_DPI) / PRINT_DPI, width_in * (0.58 if full else 0.95), title=False,
+        units=_unit_label(payload.get("units")), dpi=PRINT_DPI,
+        style=RankedStyle(base=base, small=small, day=2.2 if full else 1.8, event=5.0 if full else 4.2),
+    )
+    if fig is not None:
+        for spine in fig.axes[0].spines.values():
+            spine.set_linewidth(0.6)
+        fig.axes[0].tick_params(width=0.6, length=3)
+    return fig
+
+
 _DRAWERS = {
     "monitor_map": _draw_monitor_map,
     "polygon_map": _draw_polygon_map,
     "heatmap": _draw_heatmap,
     "timeseries": _draw_timeseries,
     "profile": _draw_profile,
+    "ranked": _draw_ranked,
     KEY_TYPE: _draw_key,
 }
 

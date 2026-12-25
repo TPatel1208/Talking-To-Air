@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from tta_backend.domain.charts import colormaps, heatmap, monitor_map, profile, summary, table, timeseries
+from tta_backend.domain.charts import colormaps, heatmap, monitor_map, profile, ranked, summary, table, timeseries
 
 
 def field(n_lat: int = 4, n_lon: int = 5, *, lon0: float = -75.0, seed: int = 1) -> xr.DataArray:
@@ -237,6 +237,36 @@ class ProfileTests(unittest.TestCase):
         with mock.patch.object(profile, "MAX_PROFILE_CELLS", 10):
             self.assertIn("cell limit", profile.profile_scale_guard(layered()) or "")
         self.assertIsNone(profile.profile_scale_guard(layered()))
+
+
+class RankedTests(unittest.TestCase):
+    def payload(self, rows, days=(), reference=None):
+        return ranked.ranked_payload(
+            pd.DataFrame(rows, columns=["date", "value"]), title="T", variable="o3", units="ppm",
+            highlighted_days=days, reference=reference,
+        )
+
+    def test_days_run_from_highest_to_lowest_and_ties_by_date(self):
+        rows = [("2023-06-02", 0.05), ("2023-06-07", 0.09), ("2023-06-01", 0.05), ("2023-06-03", float("nan")), ("2023-06-04", None)]
+        found = self.payload(rows, ["2023-06-02", "2023-06-03", "2024-01-01"], ("99th percentile", 0.08))
+        self.assertEqual(found["values"], [0.09, 0.05, 0.05])
+        self.assertEqual(found["dates"], ["2023-06-07", "2023-06-01", "2023-06-02"])
+        self.assertEqual(found["highlighted"], [{"date": "2023-06-02", "value": 0.05, "position": 3}])
+        self.assertEqual(found["reference"], {"label": "99th percentile", "value": 0.08, "text": "0.080"})
+
+    def test_nothing_to_rank_and_a_repeated_day_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.payload([("2023-06-01", float("nan"))])
+        with self.assertRaisesRegex(ValueError, "2023-06-01"):
+            self.payload([("2023-06-01", 1.0), ("2023-06-01", 2.0)])
+
+    def test_tied_days_share_a_rank(self):
+        values = [5.0, 4.0, 4.0, 1.0]
+        self.assertEqual([ranked.shared_rank(values, v) for v in values], [(1, False), (2, True), (2, True), (4, False)])
+
+    def test_the_summary_has_the_day_count_and_range(self):
+        found = summary.chart_model_summary(self.payload([("2023-06-01", 0.05), ("2023-06-07", 0.09)]))
+        self.assertEqual((found["grid_dims"], found["vmin"], found["vmax"]), ([2], 0.05, 0.09))
 
 
 class MonitorColouringTests(unittest.TestCase):

@@ -27,13 +27,13 @@ from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import series_frame
 from tta_backend.harness.handles.model import HandleRecord
 
-__all__ = ["CAPABILITIES", "GROUP", "mean_wind", "wind_from_components", "wind_series_from_components"]
+__all__ = ["CAPABILITIES", "GROUP", "check_wind", "mean_wind", "wind_from_components", "wind_series_from_components"]
 
 Output = Literal["speed", "direction"]
 _OUTPUT = Field(description="speed in m/s, or direction: where the wind blows from, in degrees clockwise from true north.")
 
 
-def _check(call: Call[Any], a: HandleRecord, b: HandleRecord, wanted: tuple[str, str]) -> None:
+def check_wind(call: Call[Any], a: HandleRecord, b: HandleRecord, wanted: tuple[str, str]) -> None:
     """Refuse inputs that are not the two wind parts wanted, in m/s where they are speeds, from one source."""
     for record, quantity in ((a, wanted[0]), (b, wanted[1])):
         if record.descriptor.quantity != quantity:
@@ -78,7 +78,7 @@ class FromComponentsParams(Params):
 async def _from_components(call: Call[FromComponentsParams]) -> CapabilityResult:
     p = call.params
     a, b = await open_grid_input(call, "eastward"), await open_grid_input(call, "northward")
-    _check(call, a.record, b.record, ("eastward_wind", "northward_wind"))
+    check_wind(call, a.record, b.record, ("eastward_wind", "northward_wind"))
     mismatch = grid_mismatch(a.data["lat"].values, a.data["lon"].values, b.data["lat"].values, b.data["lon"].values)
     if mismatch is not None:
         raise refuse_mismatch(call, mismatch)
@@ -130,7 +130,7 @@ class SeriesFromComponentsParams(Params):
 async def _series_from_components(call: Call[SeriesFromComponentsParams]) -> CapabilityResult:
     p = call.params
     a, b = await open_series_input(call, "eastward", None), await open_series_input(call, "northward", None)
-    _check(call, a.record, b.record, ("eastward_wind", "northward_wind"))
+    check_wind(call, a.record, b.record, ("eastward_wind", "northward_wind"))
     frame = await call.compute(combine_series, a.frame, b.frame, p.output)
     if frame.empty:
         return insufficient("the times both components share")
@@ -168,7 +168,7 @@ async def _mean_wind(call: Call[MeanWindParams]) -> CapabilityResult:
     p = call.params
     speed = await open_series_input(call, "speed", None)
     direction = await open_series_input(call, "direction", None, circular=True)
-    _check(call, speed.record, direction.record, ("wind_speed", "wind_direction"))
+    check_wind(call, speed.record, direction.record, ("wind_speed", "wind_direction"))
     table = await call.compute(mean_winds, speed.frame, direction.frame, by_day=p.by == "day")
     if table.empty:
         return insufficient("the times with both a wind speed and a direction")

@@ -157,3 +157,8 @@ test('fully valid grid still reports 100%', () => {
   const stats = computeChartStats(chart)
   assert.equal(stats.validPct, 100)
 })
+
+test('ranked days claim no valid share, because days without a value are left out', () => {
+  const stats = computeChartStats({ type: 'ranked', units: 'ppm', values: [0.09, 0.05, 0.04] })
+  assert.deepEqual([stats.max, stats.min, stats.count, stats.basis, stats.validPct], [0.09, 0.04, 3, 'days', null])
+})

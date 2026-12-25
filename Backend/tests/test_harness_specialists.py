@@ -46,6 +46,7 @@ from tta_backend.harness.specialists.explore import (
     ANSWER_STOPPED,
     INTERNAL_REASON,
     MODEL_BUDGET,
+    SUMMED_UP,
     NO_SUMMARY,
     TOOL_BUDGET,
     UNKNOWN_HANDLE,
@@ -54,7 +55,7 @@ from tta_backend.harness.specialists.explore import (
 )
 from tta_backend.harness.specialists import prompt as prompt_module
 from tta_backend.harness.specialists import tools as tools_module
-from tta_backend.harness.specialists.answer import CORRECTION, NOT_RUN
+from tta_backend.harness.specialists.answer import CORRECTION, NOT_RUN, SUM_UP
 from tta_backend.harness.specialists.prompt import ROLE
 from tta_backend.harness.specialists.state import TaskState
 from tta_backend.harness.specialists.tools import Caller, capability_tool, capability_tools
@@ -862,11 +863,33 @@ class BudgetTests(ExploreCase):
         entry = await self.explore_entry(result)
         self.assertEqual((entry.status, entry.result["status"], entry.reason), ("done", "incomplete", result.reason))
 
+    async def test_the_last_model_call_gets_no_tools_and_sums_up(self):
+        [result] = await self.go(task(places=("NJ",)), limits=ExploreLimits(model_calls=3), script=[
+            call_on_area("sources__fake__measure"),
+            call_on_area("sources__fake__measure", value=4.0),
+            final("Two means were found; the wind was not reached.", findings=on_last_scalar()),
+        ])
+        self.assertEqual((result.status, result.reason), ("incomplete", SUMMED_UP))
+        self.assertEqual(result.interpretation, "Two means were found; the wind was not reached.")
+        self.assertEqual([f.value for f in result.findings], [4.0])
+        self.assertEqual(self.model.received[2][-1].text, SUM_UP)
+        self.assertNotIn(SUM_UP, [m.text for turn in self.model.received[:2] for m in turn])
+
+    async def test_a_task_that_wants_more_tool_calls_than_are_left_sums_up(self):
+        [result] = await self.go(task(places=("NJ",)), limits=ExploreLimits(tool_calls=1), script=[
+            call_on_area("sources__fake__measure"),
+            call_on_last("operations__scale"),
+            final("The mean is 2.5."),
+        ])
+        self.assertEqual((result.status, result.interpretation), ("incomplete", "The mean is 2.5."), result.reason)
+        self.assertEqual(self.model.received[2][-1].text, SUM_UP)
+        self.assertEqual(self.fakes.ran, ["measure"])
+
     async def test_running_out_of_tool_calls_ends_incomplete_before_the_extra_call_runs(self):
         [result] = await self.go(task(places=("NJ",)), limits=ExploreLimits(tool_calls=1), script=[
             call_on_area("sources__fake__measure"),
             call_on_last("operations__scale"),
-            final(),
+            call_on_area("sources__fake__measure"),
         ])
         self.assertEqual(result.status, "incomplete")
         self.assertEqual(result.reason, TOOL_BUDGET.format(limit=1))

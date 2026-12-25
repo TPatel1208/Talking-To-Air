@@ -392,6 +392,19 @@ class ReadingsTests(_MonitorCase):
         summary = (await self.stores.handles.get("user-a", result.handle)).descriptor.summary
         self.assertTrue(summary.startswith("1 day above the Ozone 8-hour NAAQS at 1 monitor, "), summary)
 
+    async def test_each_day_above_the_standard_says_how_many_monitors_were(self):
+        self.aqs.rows["dailyData"] = [
+            daily_row(SITE_A, "2024-06-01", 0.075), daily_row(SITE_B, "2024-06-01", 0.081),
+            daily_row(SITE_A, "2024-06-02", 0.075), daily_row(SITE_B, "2024-06-02", 0.050),
+        ]
+        result = await invoke(self.env, monitors.exceedance_days, {
+            "pollutant": "o3", "monitors": ["06-037-1103", "06-037-2005"], "start": "2024-06-01", "end": "2024-06-02",
+        })
+        self.assertIn(
+            "Above the standard: 2024-06-01 at 2 of 2 monitors, highest 0.081 ppm; "
+            "2024-06-02 at 1 of 2 monitors, highest 0.075 ppm.", result.disclosures,
+        )
+
     async def test_daily_readings_from_a_points_handle_use_the_standard_statistic(self):
         found = await invoke(self.env, monitors.find, {"pollutant": "o3", "lat": 34.07, "lon": -118.22, "limit": 2,
                                                        "start": "2024-06-01", "end": "2024-06-02"})

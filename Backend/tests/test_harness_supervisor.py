@@ -35,8 +35,9 @@ from tta_backend.harness.supervisor import (
     thread_id,
     unmatched_numbers,
 )
-from tta_backend.harness.supervisor.answer import data_sources, unavailable_wording
+from tta_backend.harness.supervisor.answer import data_sources, findings_text, unavailable_wording, view_of
 from tta_backend.harness.supervisor.supervisor import (
+    BLANK_WITH_FINDINGS,
     BLANK_WORDING,
     FAILED_WORDING,
     LIMIT_WORDING,
@@ -995,6 +996,35 @@ class BlankAnswerTests(SupervisorCase):
         turn = await self.turn(self.supervisor(model), "confirm")
         self.assertEqual(turn.text, BLANK_WORDING)
         self.assertIn(BLANK_WORDING, "".join(self.f.events.texts))
+
+    async def test_a_blank_answer_after_an_exploration_shows_what_it_found(self):
+        self.explorer.script = [final("One day was above the standard; the wind was not reached.")]
+        model = Model(script=[
+            tool_call("explore", {"tasks": [{"objective": "Find the worst days.", "bundle": "analyse"}]}), answer(""), answer(""),
+        ])
+        turn = await self.turn(self.supervisor(model), "What made some days worse?")
+        self.assertIn(BLANK_WITH_FINDINGS, turn.text)
+        self.assertIn("One day was above the standard; the wind was not reached.", turn.text)
+        self.assertNotIn(BLANK_WORDING, turn.text)
+        self.assertIn(BLANK_WITH_FINDINGS, "".join(self.f.events.texts))
+
+    async def test_the_findings_shown_for_a_blank_answer_are_each_listed_once_with_their_place_and_dates(self):
+        found = Finding(name="highest_day", value=42.0, unit="ug/m3", region="Salt Lake City", period="January 2024", source_handle="scalar_1")
+        def result(*findings):
+            return Result(status="done", mode=Mode.exploratory(), trace_id="run_" + "1" * 32, findings=findings)
+        self.assertEqual(
+            findings_text([result(found), result(found, found.model_copy(update={"name": "days", "value": 3, "unit": "days"}))]),
+            "- highest day (Salt Lake City, January 2024): 42 µg/m³\n- days (Salt Lake City, January 2024): 3 days",
+        )
+        self.assertEqual(findings_text([result()]), "")
+
+    async def test_the_model_is_shown_the_cautions_its_answer_must_agree_with_and_no_other_disclosure(self):
+        overlap = "Overlap: 2024-01-13 (437.5) falls on the other set's side."
+        result = Result(
+            status="done", mode=Mode.exploratory(), trace_id="run_" + "1" * 32, disclosures=("Days are local.", overlap),
+        )
+        self.assertEqual(view_of(result)["answer_must_agree_with"], [overlap])
+        self.assertNotIn("answer_must_agree_with", view_of(result.model_copy(update={"disclosures": ("Days are local.",)})))
 
     async def test_a_blank_answer_beside_a_question_shows_the_question_alone(self):
         self.service.estimated_bytes = LARGE

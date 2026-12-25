@@ -58,6 +58,11 @@ def relative_path(user_id: str, handle_id: str, fmt: PayloadFormat) -> str:
     return f"{_user_dir(user_id)}/{handle_id}{_SUFFIX[fmt]}"
 
 
+def _resolved(path: Path) -> Path:
+    # Windows can resolve a path to its \\?\ form while another thread creates its folders.
+    return Path(str(path.resolve()).removeprefix("\\\\?\\"))
+
+
 class PayloadStore:
     """Grids as Zarr, series/points/tables as Parquet, polygons as GeoJSON.
 
@@ -66,10 +71,10 @@ class PayloadStore:
     """
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
-        self._root = Path(root).resolve()
+        self._root = _resolved(Path(root))
 
     def _full(self, relative: str) -> Path:
-        full = (self._root / relative).resolve()
+        full = _resolved(self._root / relative)
         if not full.is_relative_to(self._root) or full == self._root:
             raise HandleError("not_found")
         return full

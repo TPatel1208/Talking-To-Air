@@ -8,7 +8,7 @@ from pydantic import Field, JsonValue, model_validator
 
 from tta_backend.datasets.standards import load_standards
 from tta_backend.domain.analysis.checks import units_mismatch
-from tta_backend.domain.analysis.peaks import daily_peaks_grid, daily_peaks_series
+from tta_backend.domain.analysis.peaks import daily_line_means, daily_peaks_grid, daily_peaks_series
 from tta_backend.domain.analysis.thresholds import (
     UnknownStandard,
     grid_exceedances,
@@ -17,7 +17,7 @@ from tta_backend.domain.analysis.thresholds import (
     series_exceedances,
 )
 from tta_backend.harness.capabilities.call import Call
-from tta_backend.harness.capabilities.common import number, plain
+from tta_backend.harness.capabilities.common import counted, number, plain, refusal
 from tta_backend.harness.capabilities.definition import Capability, Params, handle_param
 from tta_backend.harness.capabilities.failures import STANDARD_REQUIRED, failure
 from tta_backend.harness.capabilities.operations.common import (
@@ -27,10 +27,12 @@ from tta_backend.harness.capabilities.operations.common import (
     open_grid_input,
     open_series_input,
     refuse,
+    valid_days,
 )
 from tta_backend.harness.capabilities.operations.group import GROUP
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.handles.model import HandleRecord
+from tta_backend.harness.results import RANKING
 
 __all__ = ["CAPABILITIES", "GROUP", "daily_peak", "threshold"]
 
@@ -72,10 +74,30 @@ async def _opened(call: Call[Any], line: str | None) -> tuple[HandleRecord, Any,
 
 # daily_peak
 
+MEAN_OF_GRID = "{name}: across=mean is for a series; for a grid, run operations.regional_series first."
+# How many of the highest and of the lowest days are given with their values.
+RANKED_DAYS = 10
+
+
+def _ranked(table: pd.DataFrame, *, highest: bool) -> list[JsonValue]:
+    """The days with the highest or lowest peaks, most extreme first and tied days by date, as date=value."""
+    ordered = table.sort_values(["value", "date"], ascending=[not highest, True], kind="stable").head(RANKED_DAYS)
+    return [f"{day}={float(f'{value:.6g}')}" for day, value in zip(ordered["date"], ordered["value"], strict=True)]
+
 
 class DailyPeakParams(Params):
     data: Annotated[str, handle_param("grid", "series"), Field(description="A grid with a time axis, or a series.")]
     line: str | None = Field(default=None, description="For a series with several lines, the one line to use.")
+    across: Literal["highest", "mean"] = Field(
+        default="highest",
+        description="For a series with several lines, such as monitors: a day's value is the highest line, or the mean of all the lines, which suits a place as a whole.",
+    )
+
+
+HIGHEST_LINE = RANKING + "each day's value is the highest of its {lines} lines, such as monitors, not an average of them, which can rank the days differently."
+HIGHEST_CELL = RANKING + "each day's value is its highest grid cell, not an average over the area."
+MEAN_LINES = RANKING + "each day's value is the plain mean of its lines, such as monitors, not an area-weighted average."
+FEWER_LINES = RANKING + "{days} had fewer than {lines} lines with data, so those means are not of the same places."
 
 
 async def _daily_peak(call: Call[DailyPeakParams]) -> CapabilityResult:
@@ -83,16 +105,24 @@ async def _daily_peak(call: Call[DailyPeakParams]) -> CapabilityResult:
     if source.kind == "grid":
         if not opened.has_time:
             raise refuse(call, "no_time_axis", param="data")
+        if call.params.across == "mean":
+            raise refusal(call, MEAN_OF_GRID, "mean_of_grid")
         table = await call.compute(daily_peaks_grid, opened.data)
-        where = "grid cell"
+        where, basis = "grid cell", [HIGHEST_CELL]
     else:
-        table = await call.compute(daily_peaks_series, opened.frame)
-        where = "reading"
+        lines, mean = int(opened.frame["series"].nunique()), call.params.across == "mean"
+        frame = opened.frame[valid_days(opened.frame)] if mean else opened.frame
+        table = await call.compute(daily_line_means if mean else daily_peaks_series, frame)
+        where, basis = "reading", []
+        if lines > 1:
+            basis.append(MEAN_LINES if mean else HIGHEST_LINE.format(lines=lines))
+        if mean and (short := int((table["lines"] < lines).sum())):
+            basis.append(FEWER_LINES.format(days=counted(short, "day"), lines=lines))
     if table.empty:
         return insufficient(source.descriptor.summary)
     record = await call.mint(
         "table", table,
-        derived(source, f"Daily peaks of {source.descriptor.summary}", unit=unit, masking=masking),
+        derived(source, f"Daily {'means across the lines' if call.params.across == 'mean' else 'peaks'} of {source.descriptor.summary}", unit=unit, masking=masking),
     )
     top = table.loc[table["value"].idxmax()]
     location: JsonValue = (
@@ -106,16 +136,24 @@ async def _daily_peak(call: Call[DailyPeakParams]) -> CapabilityResult:
         "max_location": location,
     }
     values: dict[str, JsonValue] = {"where": where, "dates": _dates(table), "dates_truncated": len(table) > MAX_LISTED}
-    return call.done(record, summary=summary, values=values)
+    values |= {"highest_days": _ranked(table, highest=True), "lowest_days": _ranked(table, highest=False)}
+    values["how"] = (
+        "value is the mean of its lines, each averaged over the day first" if call.params.across == "mean"
+        else f"highest value was found over every valid {where} and time step"
+    )
+    return call.done(record, summary=summary, values=values, disclosures=tuple(basis))
 
 
 daily_peak = Capability(
     name="operations.daily_peak",
-    description="Each day's highest value of a grid with a time axis or a series, with when and where it occurred, as a table.",
+    description=(
+        "Each day's highest value of a grid with a time axis or a series, with when and where it occurred, or its mean across a "
+        "series' lines, as a table; the highest and lowest days come with their values."
+    ),
     params=DailyPeakParams,
     output_kind="table",
     label="Finding daily peaks",
-    method="Each day's highest value was found over every valid {where} and time step, for {summary.days} days.",
+    method="Each day's {how}, for {summary.days} days.",
     retrieves=False,
     retry_safe=True,
     run=_daily_peak,

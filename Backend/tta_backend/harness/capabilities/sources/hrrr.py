@@ -46,11 +46,13 @@ GRID_STEP = 0.03
 DOMAIN_BOX = (-134.1, 21.1, -60.9, 52.7)
 
 MAX_MAP_HOURS = 168
-MAX_SERIES_HOURS = 744
+# A 31-day month and the UTC day either side of it, which its first and last local days run into.
+MAX_SERIES_HOURS = 33 * 24
 MAX_POINTS = 10
 MAX_MAP_VALUES = 12_000_000
 # The archive serves about 100 chunks a second.
-MAX_CHUNKS = 1500
+# Room for one place's wind direction, two chunks an hour, over the longest series.
+MAX_CHUNKS = 1600
 # An hour younger than this may still be on its way.
 PUBLISHING = datetime.timedelta(hours=3)
 _LISTED = 8

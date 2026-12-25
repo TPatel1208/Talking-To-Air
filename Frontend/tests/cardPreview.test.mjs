@@ -83,3 +83,11 @@ test('a map preview asks the server for a small thumbnail', () => {
     '/chart/c/overlay.png?panel=0&thumb=96',
   )
 })
+
+test('ranked days preview as dots with the event days marked', () => {
+  const preview = cardPreview(chart({ type: 'ranked', values: [4, 3, 2, 1], highlighted: [{ position: 1 }] }))
+  assert.equal(preview.kind, 'ranked')
+  assert.equal(preview.days.length, 4)
+  assert.deepEqual(preview.events, [{ x: 4, y: 4 }])
+  assert.deepEqual(cardPreview(artifact({ type: 'ranked' })), { kind: 'icon', icon: 'ranked' })
+})

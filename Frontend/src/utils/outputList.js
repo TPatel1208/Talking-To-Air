@@ -4,7 +4,7 @@ import { harnessRunOf } from './chartExport.js'
 import { compactDateRange } from './displayFormat.js'
 import { isGroundMapArtifact } from './groundMap.js'
 
-const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', table: 'Table' }
+const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', ranked: 'Ranked days', table: 'Table' }
 
 function chartKey(chart) {
   return chart?.chart_id ?? chart?.id ?? null
@@ -48,6 +48,7 @@ export function outputsOf(messages) {
 
 function chartTag(chart) {
   const type = String(chart.chart_type ?? chart.type ?? '').toLowerCase()
+  if (type === 'ranked') return 'Ranked days'
   if (type.includes('compar')) return 'Comparison'
   if (type.includes('map') || type.includes('heat')) return 'Map'
   if (type.includes('time') || type.includes('series') || type.includes('line')) return 'Time series'

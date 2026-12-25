@@ -43,6 +43,7 @@ AREA_CAPABILITY = "sources.areas.resolve"
 MAX_TEXT_CHARS = 500
 MAX_MONITOR_CHARS = 100
 MAX_DATES = 366
+MAX_MONITORS = 10
 _NAMED_CHARS = 40
 
 ProblemStatus = Literal["needs_input", "failed", "insufficient_evidence"]
@@ -165,6 +166,21 @@ def _date_list(name: str, value: Any) -> list[JsonValue]:
     return days
 
 
+def _is_monitor(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= MAX_MONITOR_CHARS and not any(c.isspace() for c in value)
+
+
+def _monitor_list(name: str, value: Any) -> list[JsonValue]:
+    """Monitor ids, each once; one id given alone is a list of one."""
+    given = [value] if isinstance(value, str) else value
+    if not isinstance(given, list | tuple) or not given or not all(_is_monitor(item) for item in given):
+        raise _Bad(f"Input {name} must be a list of monitor ids.")
+    found: list[JsonValue] = list(dict.fromkeys(given))
+    if len(found) > MAX_MONITORS:
+        raise _Bad(f"Input {name} lists more than {MAX_MONITORS} monitors.")
+    return found
+
+
 async def _handle(env: RunEnv, name: str, value: Any, kind: HandleKind) -> str:
     wording = f"Input {name} must be a {kind} handle from this conversation's results."
     if not isinstance(value, str) or not is_handle_id(value):
@@ -206,11 +222,11 @@ def _plain(
     if kind == "text":
         return _text(name, declared, value)
     if kind == "monitor":
-        if not isinstance(value, str) or not value.strip() or len(value) > MAX_MONITOR_CHARS or any(
-            c.isspace() for c in value
-        ):
+        if not _is_monitor(value):
             raise _Bad(f"Input {name} must be a monitor id.")
-        return value
+        return str(value)
+    if kind == "monitor_list":
+        return _monitor_list(name, value)
     raise AssertionError(f"unhandled input type {kind}")
 
 

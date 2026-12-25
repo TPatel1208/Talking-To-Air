@@ -35,6 +35,11 @@ ORDERS: dict[str, tuple[str, ...]] = {
     "fire-map": ("fires", "figure"),
     "smoke-fire-map": ("extent", "fires", "figure"),
     "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
+    "design-value-exclusion": ("chosen", "readings", "published", "values", "figure_values", "each_day", "figure_days"),
+    "monitor-history": ("chosen", "readings", "season", "ranks", "figure_ranked", "figure_years", "figure_table"),
+    "event-hours": (
+        "chosen", "ozone", "particles", "neither", "figure_both", "figure_ozone", "figure_particles",
+    ),
 }
 CONNECTORS: dict[str, frozenset[str]] = {
     "map": frozenset({"earthdata"}),
@@ -49,6 +54,9 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "fire-map": frozenset({"firms"}),
     "smoke-fire-map": frozenset({"firms"}),
     "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
+    "design-value-exclusion": frozenset({"epa_aqs"}),
+    "monitor-history": frozenset({"epa_aqs"}),
+    "event-hours": frozenset({"epa_aqs"}),
 }
 # Connectors that differ in a later version, by (name, version).
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
@@ -123,6 +131,28 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
             "busiest_fires_not_above", "busiest_fire_day",
         }),
         "values": frozenset({"pollutant"}),
+    },
+    "operations.design_values": {
+        "summary": frozenset({"monitors", "design_values", "critical_values", "without_days", "without_agreed_days", "brought_to_standard"}),
+        "values": frozenset({"has_days"}),
+    },
+    "operations.season_days": {
+        "summary": frozenset({"days", "season", "years"}),
+        "values": frozenset({"label", "title"}),
+    },
+    "operations.day_ranks": {
+        "summary": frozenset({"percentile_99", "season_days", "days_with_readings", "above_99th", "among_four_highest", "day_values"}),
+        "values": frozenset({"p99"}),
+    },
+    "sources.monitors.choose": {
+        "summary": frozenset({"monitors"}),
+        "values": frozenset({"monitor_ids", "names", "start", "end", "monitor_names", "hourly_title"}),
+    },
+    "sources.monitors.site_days": {
+        "summary": frozenset({"monitors", "values", "min", "max", "mean"}),
+    },
+    "sources.monitors.local_hours": {
+        "summary": frozenset({"monitors", "hours", "peaks", "min", "max", "mean"}),
     },
     "operations.vertical_profile": {
         "summary": frozenset({"layers", "vertical_dim", "axes", "default_axis", "layer_order", "timesteps", "aggregation"}),

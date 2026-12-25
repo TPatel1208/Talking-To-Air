@@ -191,8 +191,8 @@ test('a harness heatmap is not offered a server CSV the backend refuses', () => 
   assert.equal(resolveCsvExport(live).kind, 'unavailable')
 })
 
-test('a harness time series and profile keep their server CSV', () => {
-  for (const type of ['timeseries', 'profile']) {
+test('a harness time series, profile and ranking keep their server CSV', () => {
+  for (const type of ['timeseries', 'profile', 'ranked']) {
     const chart = { type, chart_id: 't1', export: { type }, metadata: { harness: HARNESS } }
     assert.deepEqual(resolveCsvExport(chart), { kind: 'server', url: '/api/chart/t1/export.csv' })
   }
@@ -210,4 +210,15 @@ test('a harness chart drawn from a derived handle is not offered NetCDF; one fro
   // A chart no harness run drew is unchanged, whatever its handle looks like.
   const plain = { type: 'heatmap', chart_id: 'c3', metadata: { source_handles: [derived] } }
   assert.equal(resolveNetcdfExport(plain).kind, 'server')
+})
+
+test('ranked days export in full, tied days sharing a rank', () => {
+  const { kind, rows } = resolveCsvExport({
+    type: 'ranked', units: 'ppm', values: [0.09, 0.07, 0.07, 0.05], dates: ['2023-06-07', '2022-06-01', '2023-07-01', '2021-05-01'],
+    highlighted: [{ date: '2023-06-07', value: 0.09, position: 1 }],
+  })
+  assert.equal(kind, 'client')
+  assert.deepEqual(rows.map(r => r.rank), [1, 2, 2, 4])
+  assert.deepEqual(rows[0], { rank: 1, date: '2023-06-07', value: 0.09, units: 'ppm', 'event day': 'yes' })
+  assert.equal(rows[1]['event day'], 'no')
 })

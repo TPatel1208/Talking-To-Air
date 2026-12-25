@@ -34,6 +34,11 @@ _SCALAR_TOLERANCE = 1e-9
 
 # The result of a tool call made in the same turn as an answer.
 NOT_RUN = "Not run: a turn that answers runs no other tool."
+OVER_LIMIT = "Not run: the task has no tool calls left."
+SUM_UP = (
+    "No tool calls are left for this task. Answer now from what your calls returned: what you established, and which "
+    "parts of the objective were not reached."
+)
 CORRECTION = (
     "Your answer could not be accepted:\n{errors}\n"
     f"Call {ANSWER_TOOL} once more with these fixed. No other tools are available now."
@@ -225,11 +230,21 @@ class AnswerGuard(AgentMiddleware[Any, Any, Any]):
     list, so its ``after_model`` runs last of the after-model hooks and its
     jump never skips a limit's count. It also keeps the last error any model
     attempt raised, so the caller can tell a model failure from any other.
+
+    On the last of ``model_calls`` turns, or once ``tools_spent`` says a turn
+    asked for more tool calls than are left, it withholds the tools and asks for the answer, so a task that
+    runs out still sums up what it found; ``closed`` then says so.
     """
 
-    def __init__(self, state: TaskState) -> None:
+    def __init__(
+        self, state: TaskState, model_calls: int | None = None, tools_spent: Callable[[], bool] = lambda: False,
+    ) -> None:
         super().__init__()
         self._state = state
+        self._model_calls = model_calls
+        self.tools_spent = tools_spent
+        self._turns = 0
+        self.closed = False
         self.attempts: list[Attempt] = []
         self.reprompted = False
         self.last_model_error: Exception | None = None
@@ -256,13 +271,19 @@ class AnswerGuard(AgentMiddleware[Any, Any, Any]):
 
     @hook_config(can_jump_to=["model", "end"])
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        self._turns += 1
         messages = state.get("messages") or []
         last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         if last is None:
             return None
         answered = any(call["name"] == ANSWER_TOOL for call in last.tool_calls)
         if last.tool_calls and not answered:
-            return None
+            if not self.tools_spent():
+                return None
+            return {"messages": [
+                ToolMessage(content=OVER_LIMIT, tool_call_id=call["id"], name=call["name"], status="error")
+                for call in last.tool_calls
+            ], "jump_to": "model"}
         attempt = self._attempt(last)
         self.attempts.append(attempt)
         # Every other tool call in an answering turn gets a result instead of
@@ -282,8 +303,15 @@ class AnswerGuard(AgentMiddleware[Any, Any, Any]):
         return {"messages": [*skipped, HumanMessage(CORRECTION.format(errors=errors))], "jump_to": "model"}
 
     def _request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        # The re-prompt binds the answer tool alone.
-        return request.override(tools=[]) if self.reprompted else request
+        # The re-prompt and the closing turn bind the answer tool alone.
+        if self.reprompted:
+            return request.override(tools=[])
+        # A task's first turn is never its closing one: there is nothing to sum up yet.
+        last_turn = self._model_calls is not None and self._turns >= self._model_calls - 1
+        if self._turns and (last_turn or self.tools_spent()):
+            self.closed = True
+            return request.override(tools=[], messages=[*request.messages, HumanMessage(SUM_UP)])
+        return request
 
     def wrap_model_call(
         self,
