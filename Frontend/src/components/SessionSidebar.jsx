@@ -3,41 +3,10 @@ import { useMemo, useState } from 'react'
 import ConnectorsPanel from './ConnectorsPanel'
 import DocumentsPanel from './DocumentsPanel.jsx'
 import AccountMenu from './AccountMenu.jsx'
-import { apiFetch } from '../utils/apiFetch.js'
-import { API_BASE } from '../config.js'
+import OutputCard from './OutputCard.jsx'
 import { filterSessions, sessionTitle } from '../utils/sessionSearch.js'
-import { outputsOf, outputLabel, canDownloadCsv } from '../utils/outputList.js'
-import { activateOnKey } from '../utils/keyboard.js'
-
-function downloadBlob(filename, blob) {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  URL.revokeObjectURL(url)
-}
-
-function filenameFromDisposition(disposition, fallback) {
-  const match = /filename="?([^";]+)"?/i.exec(disposition || '')
-  return match?.[1]?.trim() || fallback
-}
-
-// Tables export from the artifact route, charts from the chart route.
-async function downloadOutputCsv(item) {
-  const data = item.data
-  const isTable = item.kind === 'artifact' && data.type === 'table'
-  const id = item.kind === 'artifact' ? data.id : (data.chart_id ?? data.id)
-  const url = isTable
-    ? `${API_BASE}/artifacts/${id}/csv`
-    : `${API_BASE}/chart/${id}/export.csv`
-  const res = await apiFetch(url)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const blob = await res.blob()
-  downloadBlob(filenameFromDisposition(res.headers.get('content-disposition'), `${data.title || id}.csv`), blob)
-}
+import { outputDownloads } from '../utils/downloadOptions.js'
+import { outputsOf } from '../utils/outputList.js'
 
 const NAV = [
   { key: 'chats', label: 'Chats', icon: <path d="M4 5.5h16v10.5H9.5L5 20v-4H4z" strokeLinejoin="round" /> },
@@ -51,83 +20,6 @@ const NAV = [
     icon: <><path d="M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0z" /><path d="M6 12H3m18 0h-3M12 6V3m0 18v-3" strokeLinecap="round" /></>,
   },
 ]
-
-const SECTION_LABEL_STYLE = {
-  fontSize: '10.5px', fontWeight: 700, letterSpacing: '0.06em', color: 'var(--text-muted)',
-  textTransform: 'uppercase', padding: '0 10px 8px',
-}
-
-/** One row of the Artifacts tab: a chat output, with a CSV download where one exists. */
-function OutputRow({ item, active, onClick }) {
-  const [state, setState] = useState('')
-  const { title, subtitle, tag } = outputLabel(item)
-  const downloadable = canDownloadCsv(item)
-
-  const handleDownload = async (event) => {
-    event.stopPropagation()
-    setState('downloading')
-    try {
-      await downloadOutputCsv(item)
-      setState('')
-    } catch (err) {
-      setState(err.message || 'Failed')
-      window.setTimeout(() => setState(''), 2000)
-    }
-  }
-
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      aria-pressed={active}
-      aria-label={`Open ${title}`}
-      onClick={onClick}
-      onKeyDown={activateOnKey(onClick)}
-      style={{
-        display: 'flex', alignItems: 'center', gap: '9px',
-        padding: '9px 10px', borderRadius: '8px', cursor: 'pointer',
-        background: active ? 'var(--teal-light)' : 'var(--bg-card)',
-        border: `1px solid ${active ? 'var(--teal)' : 'var(--border)'}`,
-      }}
-    >
-      <div style={{
-        minWidth: '26px', height: '26px', padding: '0 4px', boxSizing: 'border-box', borderRadius: '6px', flexShrink: 0,
-        background: 'var(--teal-light)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-        fontSize: '8.5px', fontWeight: 800, letterSpacing: '0.02em', color: 'var(--teal-text)', textTransform: 'uppercase',
-      }}>
-        {tag.slice(0, 3)}
-      </div>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={{ fontSize: '12px', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {title}
-        </div>
-        <div style={{
-          fontSize: '10.5px', marginTop: '1px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-          color: state && state !== 'downloading' ? 'var(--error)' : 'var(--text-muted)',
-        }}>
-          {state === 'downloading' ? 'Downloading…' : (state || subtitle || tag)}
-        </div>
-      </div>
-      {downloadable && (
-        <button
-          type="button"
-          onClick={handleDownload}
-          title="Download CSV"
-          aria-label="Download CSV"
-          style={{
-            background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', flexShrink: 0,
-            display: 'flex', color: 'var(--text-muted)',
-          }}
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-            <path d="M12 4v12m0 0l-4.5-4.5M12 16l4.5-4.5" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M5 19h14" strokeLinecap="round" />
-          </svg>
-        </button>
-      )}
-    </div>
-  )
-}
 
 const STATUS_LABEL = { running: 'Still working', done: 'Finished', error: "Didn't finish" }
 
@@ -394,7 +286,7 @@ export default function SessionSidebar({
 
       {nav === 'chats' && (
         <>
-          <div style={SECTION_LABEL_STYLE}>
+          <div className="sidebar-heading">
             Recent analyses
           </div>
           <input
@@ -496,21 +388,21 @@ export default function SessionSidebar({
 
       {nav === 'artifacts' && (
         <>
-          <div style={SECTION_LABEL_STYLE}>
-            Outputs in this chat
+          <div className="sidebar-heading">
+            Artifacts in this chat
           </div>
           <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {outputs.length === 0 && (
-              <div style={{ padding: '12px 10px', color: 'var(--text-muted)', fontSize: '12px', fontStyle: 'italic' }}>
-                No outputs in this chat yet
-              </div>
+              <div className="sidebar-empty">No artifacts in this chat yet. Ask for a map, chart or table.</div>
             )}
             {outputs.map((item, i) => (
-              <OutputRow
+              <OutputCard
                 key={`${item.kind}-${item.data.id ?? item.data.chart_id ?? i}`}
                 item={item}
+                small
                 active={focusedOutput?.data === item.data}
-                onClick={() => onFocusOutput?.(item)}
+                onOpen={() => onFocusOutput?.(item)}
+                downloads={outputDownloads(item)}
               />
             ))}
           </div>
@@ -519,7 +411,7 @@ export default function SessionSidebar({
 
       {nav === 'connectors' && (
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-          <div style={SECTION_LABEL_STYLE}>
+          <div className="sidebar-heading">
             Connected services
           </div>
           <ConnectorsPanel key={connectorsRequest?.nonce ?? 0} focusType={connectorsRequest?.connectorType} />

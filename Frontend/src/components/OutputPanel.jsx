@@ -1,7 +1,11 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
-import { PaneResultDownload } from './ResultActions'
+import DownloadMenu from './DownloadMenu.jsx'
+import { useDownload } from '../hooks/useDownload.js'
+import { documentDownloads, outputDownloads, resultDownloads } from '../utils/downloadOptions.js'
+import { savePlotImages } from '../utils/plotImages.js'
+import { fileBase } from '../utils/saveFile.js'
 import { asSmokeMap } from '../utils/hmsMap.js'
-import { TimeSeriesPanel, ProfilePanel, ChartToolbar } from './ChartMessage'
+import { TimeSeriesPanel, ProfilePanel } from './ChartMessage'
 import MapLibreHeatmapPanel from './MapLibreHeatmapPanel.jsx'
 import MapLibreSmokePanel from './MapLibreSmokePanel.jsx'
 import MapLibrePolygonPanel from './MapLibrePolygonPanel.jsx'
@@ -602,37 +606,6 @@ function TableMetadataOverview({ artifact, page, status }) {
   )
 }
 
-function TableCsvExport({ artifact }) {
-  const [state, setState] = useState('')
-  async function downloadCsv() {
-    setState('downloading')
-    try {
-      const response = await apiFetch(`${API_BASE}/artifacts/${artifact.id}/csv`)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
-      const disposition = response.headers.get('content-disposition')
-      const match = /filename="?([^";]+)"?/i.exec(disposition || '')
-      const filename = match?.[1]?.trim() || `${artifact.title || artifact.id}.csv`
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      URL.revokeObjectURL(url)
-      setState('')
-    } catch (err) {
-      setState(err.message || 'Export failed')
-    }
-  }
-  return (
-    <button type="button" onClick={downloadCsv} disabled={state === 'downloading'} style={smallButtonStyle}>
-      {state === 'downloading' ? 'Exporting…' : (state || 'Download CSV')}
-    </button>
-  )
-}
-
 function ArtifactRawJsonToggle({ artifact }) {
   return (
     <DetailsSection title="Raw JSON">
@@ -660,9 +633,6 @@ function TableMetadataDetails({ artifact, page, status }) {
         ) : (
           <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{NOT_AVAILABLE}</div>
         )}
-      </DetailsSection>
-      <DetailsSection title="Export">
-        <TableCsvExport artifact={artifact} />
       </DetailsSection>
       <ArtifactRawJsonToggle artifact={artifact} />
     </div>
@@ -767,11 +737,7 @@ function MetadataTab({ chart, artifact, onViewStatistics }) {
   if (artifact) {
     // Everything the table and ground-validation branches above do not claim:
     // map, comparison, timeseries and profile artifacts, which render through
-    // CardShell and so carry ExportButtons.
-    //
-    // No credential is passed here: apiFetch reads the session at call time,
-    // so these exports authenticate like every other request. (Don't name the
-    // old token prop in this comment -- the authWiring guard reads raw source.)
+    // CardShell.
     return <ArtifactMessage artifact={artifact} />
   }
   return null
@@ -800,7 +766,7 @@ const ARTIFACT_TABS = {
   table: ['table', 'metadata'],
   timeseries: ['metadata'],
 }
-// Polygon maps and finished pictures have no gridded variable to relate and no figure or table export of their own.
+// Polygon maps and finished pictures have no gridded variable to relate.
 const POLYGON_TYPES = new Set(['smoke_map', 'polygon_map', 'satellite_image', 'weather_chart'])
 const TAB_LABELS = { map: 'Map', chart: 'Chart', statistics: 'Statistics', metadata: 'Metadata', table: 'Table' }
 
@@ -857,14 +823,31 @@ function CloseIcon() {
   )
 }
 
-// Right side of every header: compare, then widen and close. A button whose
+// Every way to save what the pane shows, whatever it is.
+function PaneDownload({ title, options, saveOnScreen }) {
+  const { busy, error, start } = useDownload()
+  return (
+    <>
+      {error && (
+        <span role="alert" title={error} style={{
+          fontSize: '11px', color: 'var(--error)', maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+        }}>
+          {error}
+        </span>
+      )}
+      <DownloadMenu title={title} options={options} busy={busy} onPick={option => start(option.onScreen ? { ...option, save: saveOnScreen } : option)} />
+    </>
+  )
+}
+
+// Right side of every header: download, compare, then widen and close. A button whose
 // handler is missing is not drawn.
-function PaneControls({ compareControlProps, resultDownload, widened, onToggleWiden, onClose }) {
+function PaneControls({ compareControlProps, download, saveOnScreen, widened, onToggleWiden, onClose }) {
   const widenLabel = widened ? 'Narrow panel' : 'Widen panel'
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, paddingLeft: '16px' }}>
-      {/* Keyed by run, so a failed download's message stays with its result. */}
-      {resultDownload && <PaneResultDownload key={resultDownload.runId} item={resultDownload} />}
+      {/* Keyed by output, so a failed download's message stays with it. */}
+      {download && <PaneDownload key={download.key} title={download.title} options={download.options} saveOnScreen={saveOnScreen} />}
       <CompareControl {...compareControlProps} />
       {onToggleWiden && (
         <PaneIconButton label={widenLabel} pressed={widened} onClick={onToggleWiden}>
@@ -953,6 +936,7 @@ export default function OutputPanel({
   const setActiveTab = tab => setTabChoice({ source: focusedOutput, signature: tabsSignature, tab })
   const [autoScaleEach, setAutoScaleEach] = useState(true)
   const plotRootRef = useRef(null)
+  const smokeMapRef = useRef(null)
 
   // ── Scrubber state ────────────────────────────────────────────────────────
   // Keyed by the focused output the same way tabChoice is, so focusing a
@@ -1036,9 +1020,23 @@ export default function OutputPanel({
     onStart: onStartCompare, onCancelChoosing: onCancelChooseCompare,
     onPickCount: onEnterCompare, onExit: onExitCompare,
   }
+  const saveOnScreen = async () => {
+    if (chart.type === 'smoke_map') await smokeMapRef.current?.savePng()
+    else await savePlotImages(plotRootRef.current, fileBase(chart.title || chart.type))
+  }
+  let download = null
+  if (compareMode !== 'active' && focusedOutput) {
+    const data = focusedOutput.data
+    download = {
+      key: `${kind}-${data.id ?? data.chart_id ?? resultDownload?.runId ?? ''}`,
+      title: data.title || 'this output',
+      options: kind === 'document'
+        ? documentDownloads(data)
+        : [...outputDownloads({ kind, data: chart || data }, { onScreen: chart?.type === 'smoke_map' || activeTab === 'chart' }), ...resultDownloads(resultDownload)],
+    }
+  }
   const paneControlProps = {
-    compareControlProps, widened, onToggleWiden, onClose,
-    resultDownload: compareMode === 'active' ? null : resultDownload,
+    compareControlProps, download, saveOnScreen, widened, onToggleWiden, onClose,
   }
 
   if (compareMode === 'active') {
@@ -1093,7 +1091,7 @@ export default function OutputPanel({
           <div title={doc.title} style={panelTitleStyle}>{doc.title || 'Report'}</div>
           <PaneControls {...paneControlProps} />
         </div>
-        <DocumentViewer key={doc.id} documentId={doc.id} title={doc.title} mentions={documentMentions} />
+        <DocumentViewer key={doc.id} documentId={doc.id} mentions={documentMentions} />
       </div>
     )
   }
@@ -1173,7 +1171,7 @@ export default function OutputPanel({
             />
           </>
         )}
-        {activeTab === 'map' && chart.type === 'smoke_map' && <MapLibreSmokePanel payload={chart} />}
+        {activeTab === 'map' && chart.type === 'smoke_map' && <MapLibreSmokePanel ref={smokeMapRef} payload={chart} />}
         {activeTab === 'map' && chart.type === 'polygon_map' && <MapLibrePolygonPanel payload={chart} />}
         {activeTab === 'map' && chart.type === 'satellite_image' && <SatelliteImagePanel payload={chart} />}
         {activeTab === 'map' && chart.type === 'weather_chart' && <WeatherChartPanel payload={chart} />}
@@ -1194,12 +1192,6 @@ export default function OutputPanel({
           />
         )}
       </div>
-
-      {!POLYGON_TYPES.has(chart.type) && (activeTab === 'map' || activeTab === 'chart') && (
-        <div style={{ padding: '0 22px 14px', flexShrink: 0 }}>
-          <ChartToolbar chart={chart} plotRootRef={plotRootRef} />
-        </div>
-      )}
     </div>
   )
 }

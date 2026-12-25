@@ -6,8 +6,8 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { starterMessage } from '../utils/starterPrompts'
-import CardPreview from './CardPreview.jsx'
-import { outputLabel } from '../utils/outputList.js'
+import OutputCard from './OutputCard.jsx'
+import { outputDownloads } from '../utils/downloadOptions.js'
 import { compareBadgeLabel, isChartComparable, isSelectionFull, slotIndexOf } from '../utils/compareMode'
 import { reachableArtifacts } from '../utils/artifactReachability'
 import QuestionCard from './QuestionCard'
@@ -20,7 +20,6 @@ import { API_BASE } from '../config.js'
 import { PANEL_HEADER_HEIGHT } from '../utils/panelLayout.js'
 import { visiblePrompts } from '../utils/answeredPrompts.js'
 import { withoutQuestion } from '../utils/pausedQuestion.js'
-import { activateOnKey } from '../utils/keyboard.js'
 import AgentSteps from './AgentSteps.jsx'
 import { liveActivity } from '../utils/agentActivity.js'
 
@@ -30,66 +29,6 @@ const CHAT_COLUMN_MAX_WIDTH = 760
 // Prompts belong to the newest reply only: once a later message exists they
 // are answered or stale, and leave the transcript.
 const NO_PROMPTS = { question: null, followups: false }
-
-/* ── Compact output card — click opens the full view in the artifact
-    pane, or (while compare mode is active) toggles slot membership.
-    `inert` cards (wrong chart type while comparing) are dimmed and
-    unclickable; `slotBadge` shows which comparison slot a card occupies. ── */
-function OutputCard({ item, active, inert, slotBadge, onClick }) {
-  const { title, subtitle } = outputLabel(item)
-  return (
-    <div
-      role="button"
-      tabIndex={inert ? -1 : 0}
-      aria-disabled={inert || undefined}
-      aria-pressed={Boolean(active)}
-      aria-label={`Open ${title}`}
-      onClick={inert ? undefined : onClick}
-      onKeyDown={activateOnKey(inert ? null : onClick)}
-      style={{
-        display: 'flex', gap: '11px', alignItems: 'center',
-        border: `1px solid ${active || slotBadge ? 'var(--teal)' : 'var(--border)'}`,
-        borderRadius: '10px', padding: '10px', background: 'var(--bg-card)',
-        cursor: inert ? 'not-allowed' : 'pointer',
-        opacity: inert ? 0.45 : 1,
-        transition: 'border-color 0.15s, opacity 0.15s',
-      }}
-    >
-      <CardPreview item={item} />
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={{
-          fontSize: '12.5px', fontWeight: 700, color: 'var(--text-primary)',
-          overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-        }}>
-          {title}
-        </div>
-        {subtitle && (
-          <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '1px' }}>{subtitle}</div>
-        )}
-        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '5px' }}>
-          <ModeBadge badge={modeBadge(item.data.mode)} />
-          <div style={{
-            display: 'inline-block', fontSize: '10.5px', fontWeight: 700,
-            color: 'var(--teal-text)', background: 'var(--teal-light)',
-            borderRadius: '5px', padding: '2px 7px',
-          }}>
-            ✓ Completed
-          </div>
-          {slotBadge && (
-            <div style={{
-              display: 'inline-block', fontSize: '10.5px', fontWeight: 700,
-              color: 'var(--teal-text)', background: 'var(--bg-card)',
-              border: '1px solid var(--teal)',
-              borderRadius: '5px', padding: '2px 7px',
-            }}>
-              {slotBadge}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-}
 
 /* ── Loading indicator ── */
 function LoadingMessage({ statusMessage, workflowStage, startedAt }) {
@@ -170,6 +109,22 @@ function MessageBubble({
   // The card shows the question, so the text beside it does not repeat it.
   const content = withoutQuestion(msg.content, prompts.question)
   const comparing = compareMode === 'active'
+
+  // A chart's or artifact's card. A click opens it in the pane, or while comparing moves it in or out of a slot;
+  // outputs that cannot be compared are then dimmed.
+  const outputCard = (kind, data, key, onOpen) => {
+    const item = { kind, data }
+    const slot = comparing ? compareBadgeLabel(compareSelection, data) : null
+    return (
+      <OutputCard
+        key={key} item={item} onOpen={onOpen}
+        active={comparing ? Boolean(slot) : focusedOutput?.kind === kind && focusedOutput.data === data}
+        inert={comparing && !isChartComparable(data, compareSelection)}
+        downloads={comparing ? [] : outputDownloads(item)}
+        badges={<><ModeBadge badge={modeBadge(data.mode)} />{slot && <span className="output-card-slot">{slot}</span>}</>}
+      />
+    )
+  }
 
   const handleChartCardClick = (chart) => {
     if (!comparing) {
@@ -340,26 +295,10 @@ function MessageBubble({
             and ground-validation 'timeseries' artifacts (no matching chart)
             get their own card here. */}
         {!isUser && (msg.charts?.length > 0 || reachableArtifacts(msg).length > 0) && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
-            {msg.charts?.map((chart, i) => (
-              <OutputCard
-                key={`chart-${i}`}
-                item={{ kind: 'chart', data: chart }}
-                active={!comparing && focusedOutput?.kind === 'chart' && focusedOutput.data === chart}
-                inert={comparing && !isChartComparable(chart, compareSelection)}
-                slotBadge={comparing ? compareBadgeLabel(compareSelection, chart) : null}
-                onClick={() => handleChartCardClick(chart)}
-              />
-            ))}
+          <div className="output-list">
+            {msg.charts?.map((chart, i) => outputCard('chart', chart, `chart-${i}`, () => handleChartCardClick(chart)))}
             {reachableArtifacts(msg).map((artifact, i) => (
-              <OutputCard
-                key={artifact.id || `artifact-${i}`}
-                item={{ kind: 'artifact', data: artifact }}
-                active={!comparing && focusedOutput?.kind === 'artifact' && focusedOutput.data === artifact}
-                inert={comparing && !isChartComparable(artifact, compareSelection)}
-                slotBadge={comparing ? compareBadgeLabel(compareSelection, artifact) : null}
-                onClick={() => handleArtifactCardClick(artifact)}
-              />
+              outputCard('artifact', artifact, artifact.id || `artifact-${i}`, () => handleArtifactCardClick(artifact))
             ))}
           </div>
         )}

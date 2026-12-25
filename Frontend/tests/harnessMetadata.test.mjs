@@ -95,9 +95,9 @@ test('the chat no longer reads tool_call frames', () => {
 })
 
 test('the result archive is fetched through apiFetch, so it carries the session token', () => {
-  const component = read('components/ResultActions.jsx')
-  assert.match(component, /fetcher: apiFetch/)
-  assert.doesNotMatch(component, /\bfetch\(/)
+  const options = read('utils/downloadOptions.js')
+  assert.match(options, /fetchResultArchive\(\{[^}]*fetcher: apiFetch/)
+  assert.doesNotMatch(options, /\bfetch\(/)
 })
 
 test('a connector notice opens the connectors view for its connector', () => {

@@ -2,6 +2,7 @@
 import { reachableArtifacts } from './artifactReachability.js'
 import { harnessRunOf } from './chartExport.js'
 import { compactDateRange } from './displayFormat.js'
+import { updatedLabel } from './documentView.js'
 import { isGroundMapArtifact } from './groundMap.js'
 
 const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', table: 'Table' }
@@ -48,22 +49,31 @@ export function outputsOf(messages) {
 
 function chartTag(chart) {
   const type = String(chart.chart_type ?? chart.type ?? '').toLowerCase()
+  if (type === 'satellite_image') return 'Satellite image'
+  if (type === 'weather_chart') return 'Weather chart'
   if (type.includes('compar')) return 'Comparison'
   if (type.includes('map') || type.includes('heat')) return 'Map'
   if (type.includes('time') || type.includes('series') || type.includes('line')) return 'Time series'
   return 'Chart'
 }
 
-// { title, subtitle, tag } for a row.
+// { title, subtitle, tag } for a card. The subtitle starts with what the output is.
 export function outputLabel(item) {
+  if (item.kind === 'document') {
+    return { title: item.data.title || 'Report', subtitle: updatedLabel(item.data.updatedAt) || 'Document', tag: 'Document' }
+  }
+  if (item.kind === 'result') {
+    return { title: 'Full result', subtitle: 'Data, methods and provenance (.zip)', tag: 'Result' }
+  }
   if (item.kind === 'chart') {
     const chart = item.data
     const p = chart.provenance || {}
     const dateRange = compactDateRange(p.start_date, p.end_date)
+    const tag = chartTag(chart)
     return {
       title: chart.title || p.variable || chart.variable || 'Output',
-      subtitle: [p.region_name, dateRange].filter(Boolean).join(' · '),
-      tag: chartTag(chart),
+      subtitle: [tag, p.region_name, dateRange].filter(Boolean).join(' · '),
+      tag,
     }
   }
   const artifact = item.data
@@ -79,11 +89,6 @@ export function outputLabel(item) {
     }
   }
   return { title: artifact.title || 'Output', subtitle, tag }
-}
-
-// Whether the row offers a CSV download.
-export function canDownloadCsv(item) {
-  return item.kind === 'artifact' ? item.data?.id != null : chartKey(item.data) != null
 }
 
 // The download of the result that made an output (a chart or a table), from a

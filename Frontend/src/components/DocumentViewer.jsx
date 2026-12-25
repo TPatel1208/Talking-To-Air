@@ -2,7 +2,6 @@ import { Fragment, Suspense, lazy, useCallback, useEffect, useRef, useState } fr
 import QuestionCard from './QuestionCard'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
-import { useDocumentDownload } from '../hooks/useDocumentDownload.js'
 import {
   APPENDIX_ANCHOR,
   COMMENT_CATEGORIES,
@@ -833,21 +832,6 @@ function ReviewButton({ documentId, review, disabled, onStarted }) {
   )
 }
 
-function DownloadButtons({ documentId, title }) {
-  const { busy, error, download } = useDocumentDownload(documentId, title)
-  return (
-    <>
-      {error && <span role="alert" style={{ fontSize: '11px', color: 'var(--error)' }}>{error}</span>}
-      <button type="button" onClick={() => download('pdf')} disabled={!!busy} style={smallButtonStyle}>
-        {busy === 'pdf' ? 'Preparing…' : 'Download PDF'}
-      </button>
-      <button type="button" onClick={() => download('docx')} disabled={!!busy} style={primaryButtonStyle}>
-        {busy === 'docx' ? 'Preparing…' : 'Download Word'}
-      </button>
-    </>
-  )
-}
-
 // The references and methods of the text shown. They come after the page, since citations are looked up in NASA's
 // catalogue, and are read again when the text changes or `asked` does; the last ones stay until then, and after a failed read of the
 // same text.
@@ -888,11 +872,11 @@ function useDocumentPages(documentId, view, asked, ready) {
   return state.key === textKey ? state.pages : null
 }
 
-/* A document in the centre pane: a bar with Refresh, Review and the downloads over the scrolling page. Review checks
+/* A document in the centre pane: a bar with Refresh and Review over the scrolling page. Review checks
    the sections for statements that disagree, leaving reviewer comments and drafting fixes; each section
    takes comments, can be rewritten from one in the background (fetching any data the comment needs, asking here
    when a run has a question), and shows suggested rewrites to accept or reject. */
-export default function DocumentViewer({ documentId, title, mentions = 0 }) {
+export default function DocumentViewer({ documentId, mentions = 0 }) {
   const scrollRoot = useRef(null)
   const [nonce, setNonce] = useState(0)
   // A line per section saying how its last comment or rewrite went, kept across reloads.
@@ -943,7 +927,6 @@ export default function DocumentViewer({ documentId, title, mentions = 0 }) {
         </span>
         <button type="button" onClick={() => { setNonce(n => n + 1); setRefreshes(n => n + 1) }} disabled={loading} style={smallButtonStyle}>Refresh</button>
         <ReviewButton documentId={documentId} review={view?.review} disabled={!view} onStarted={() => setNonce(n => n + 1)} />
-        <DownloadButtons documentId={documentId} title={view?.title || title} />
       </div>
       <div ref={scrollRoot} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '22px', background: 'var(--bg-secondary)' }}>
         {loaded.error && !loading && <div role="alert" style={{ ...noticeStyle, maxWidth: '780px', margin: '0 auto 12px' }}>{loaded.error}</div>}

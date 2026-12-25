@@ -5,7 +5,7 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&ur
 import { fitSmokeMap, smokeMapStyle } from '../utils/hmsMap.js'
 import { fetchTileConfig } from '../utils/mapTiles.js'
 import { fetchUsStatesGeoJSON, isConusBounds } from '../utils/regionBorders.js'
-import { imageCorners, satelliteImageFilename } from '../utils/satelliteImage.js'
+import { imageCorners } from '../utils/satelliteImage.js'
 import { loadThumbnail } from '../utils/thumbnailSource.js'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
@@ -102,7 +102,6 @@ export default function SatelliteImagePanel({ payload }) {
     <p>{payload.caveat}</p>
     <p style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
       <span>{payload.attribution}</span>
-      {objectUrl && <a href={objectUrl} download={satelliteImageFilename(payload)}>Download image</a>}
       {sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer">Original at NASA</a>}
     </p>
   </section>
