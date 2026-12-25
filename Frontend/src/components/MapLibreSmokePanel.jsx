@@ -1,18 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import  * as maplibregl from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { fitSmokeMap, smokeMapBounds, smokeMapStyle } from '../utils/hmsMap.js'
 import { SMOKE_COLORS as COLORS, SMOKE_LEGEND, smokeMapPng } from '../utils/hmsMapExport.js'
 import { addPointOverlay, noFiresNotice, pointLegend } from '../utils/mapPoints.js'
+import { saveBlob } from '../utils/saveBlob.js'
 import PointLegend from './PointLegend.jsx'
 import { API_BASE } from '../config.js'
 
-export default function MapLibreSmokePanel({ payload }) {
+export default function MapLibreSmokePanel({ payload, ref }) {
   const container = useRef(null)
   const mapRef = useRef(null)
   const exportRef = useRef(null)
   const tileFailure = useRef(false)
-  const [exportState, setExportState] = useState(null)
   const [failure, setFailure] = useState(null)
   useEffect(() => {
     let map
@@ -89,30 +89,25 @@ export default function MapLibreSmokePanel({ payload }) {
     }
   }, [payload])
 
-  async function download() {
-    const map = mapRef.current
-    if (exportRef.current) return
-    const controller = new AbortController()
-    exportRef.current = controller
-    setExportState({ source: payload, busy: true })
-    try {
-      if (!map) throw new Error('The map is not ready yet.')
-      if (tileFailure.current) throw new Error('Basemap tiles failed to load. Reload the map before exporting PNG.')
-      const blob = await smokeMapPng(map, { signal: controller.signal, legend: pointLegend(payload) })
-      if (controller.signal.aborted) return
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `hms-smoke-${payload.date}.png`
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setExportState({ source: payload, busy: false })
-    } catch (error) {
-      if (!controller.signal.aborted) setExportState({ source: payload, busy: false, error: error.message })
-    } finally {
-      if (exportRef.current === controller) exportRef.current = null
-    }
-  }
+  // The pane's Download menu saves the map as drawn here.
+  useImperativeHandle(ref, () => ({
+    async savePng() {
+      const map = mapRef.current
+      if (exportRef.current) return
+      const controller = new AbortController()
+      exportRef.current = controller
+      try {
+        if (!map) throw new Error('The map is not ready yet.')
+        if (tileFailure.current) throw new Error('Basemap tiles failed to load. Reload the map before exporting PNG.')
+        const blob = await smokeMapPng(map, { signal: controller.signal, legend: pointLegend(payload) })
+        if (!controller.signal.aborted) saveBlob(`hms-smoke-${payload.date}.png`, blob)
+      } catch (error) {
+        if (!controller.signal.aborted) throw error
+      } finally {
+        if (exportRef.current === controller) exportRef.current = null
+      }
+    },
+  }), [payload])
 
   return <section>
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 12 }}>
@@ -120,14 +115,10 @@ export default function MapLibreSmokePanel({ payload }) {
         <span style={{ display: 'inline-block', width: 12, height: 12, background: color, marginRight: 5 }} />
         {label}
       </span>)}
-      <button type="button" onClick={download} disabled={exportState?.source === payload && exportState.busy}>
-        {exportState?.source === payload && exportState.busy ? 'Exporting PNG…' : 'Download PNG'}
-      </button>
     </div>
     <PointLegend chart={payload} />
     {noFiresNotice(payload) && <p>{noFiresNotice(payload)}</p>}
     {failure?.source === payload && <p role="alert">{failure.message}</p>}
-    {exportState?.source === payload && exportState.error && <p role="alert">{exportState.error}</p>}
     {!payload.feature_count && <p>No usable smoke polygons in this region. This does not mean smoke-free conditions.</p>}
     <div ref={container} aria-label="NOAA HMS smoke polygon map" style={{ height: 480, minHeight: 300, width: '100%', minWidth: 0 }} />
     <p>{payload.provenance?.caveat}</p>

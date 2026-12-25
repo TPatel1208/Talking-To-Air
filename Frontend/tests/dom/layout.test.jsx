@@ -126,7 +126,7 @@ describe('artifact pane', () => {
     const user = renderShell()
     await user.click(screen.getByRole('button', { name: 'Documents' }))
     await screen.findByText('July NO2 report')
-    await user.click(screen.getByRole('button', { name: 'Open' }))
+    await user.click(screen.getByRole('button', { name: 'Open July NO2 report' }))
 
     expect(pane()).toBeInTheDocument()
     expect(composer()).toBeVisible()
@@ -208,16 +208,16 @@ describe('links', () => {
     expect(pane()).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Documents' }))
     await screen.findByText('July NO2 report')
-    expect(screen.getByRole('button', { name: 'Opened' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Open July NO2 report' })).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('opening and closing a document moves the link with it', async () => {
     const user = renderShell('/chat/t1')
     await user.click(screen.getByRole('button', { name: 'Documents' }))
     await screen.findByText('July NO2 report')
-    await user.click(screen.getByRole('button', { name: 'Open' }))
+    await user.click(screen.getByRole('button', { name: 'Open July NO2 report' }))
     expect(currentPath()).toBe('/chat/t1/document/d1')
-    expect(screen.getByRole('button', { name: 'Opened' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Open July NO2 report' })).toHaveAttribute('aria-pressed', 'true')
 
     await user.click(pane())
     expect(pane()).not.toBeInTheDocument()
@@ -256,7 +256,7 @@ describe('history', () => {
     )
     await user.click(screen.getByRole('button', { name: 'Documents' }))
     await screen.findByText('July NO2 report')
-    await user.click(screen.getByRole('button', { name: 'Open' }))
+    await user.click(screen.getByRole('button', { name: 'Open July NO2 report' }))
     await user.click(pane())
     expect(currentPath()).toBe('/chat/t1')
 
