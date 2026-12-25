@@ -112,8 +112,8 @@ class ConnectorsEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res.status_code, 200)
         connectors = res.json()["connectors"]
-        self.assertEqual([c["connector_type"] for c in connectors], ["earthdata", "epa_aqs", "airnow"])
-        self.assertEqual([c["auth_method"] for c in connectors], ["token", "email_key", "api_key"])
+        self.assertEqual([c["connector_type"] for c in connectors], ["earthdata", "epa_aqs", "airnow", "firms"])
+        self.assertEqual([c["auth_method"] for c in connectors], ["token", "email_key", "api_key", "api_key"])
         for connector in connectors:
             self.assertEqual(connector["status"], "not_connected")
             self.assertIn("token_docs_url", connector)
@@ -404,6 +404,34 @@ class ConnectorsEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("AirNow didn't accept that key", res.json()["detail"])
         self.assertNotIn("my-airnow-key", res.text)
         self.assertNotIn(("user-1", "airnow"), self.store.rows)
+
+    async def test_a_firms_key_is_checked_against_firms_and_stored_encrypted(self):
+        from unittest.mock import AsyncMock
+
+        from tta_backend.domain.fires.firms import FirmsKeyRejected, FirmsUnavailable
+        from tta_backend.infrastructure.connector_crypto import decrypt_secret
+
+        for error, status, wording in (
+            (FirmsKeyRejected("no"), 422, "NASA FIRMS didn't accept that key"),
+            (FirmsUnavailable("down"), 502, "Couldn't reach NASA FIRMS"),
+            (None, 200, None),
+        ):
+            with self.subTest(status=status):
+                check = AsyncMock(side_effect=error)
+                patches = [
+                    *self._auth_patches(), *self._repo_patches(), *self._airnow_validator_patch(),
+                    patch("tta_backend.api.validate_firms_map_key", check),
+                ]
+                async with await self._client(patches) as client:
+                    res = await client.put("/connectors/firms/key", json={"key": " my-map-key "}, headers=self.auth_headers1)
+                self.assertEqual(res.status_code, status)
+                self.assertNotIn("my-map-key", res.text)
+                check.assert_awaited_once_with("my-map-key")
+                self.airnow_validator.assert_not_awaited()
+                if wording is not None:
+                    self.assertIn(wording, res.json()["detail"])
+                    self.assertNotIn(("user-1", "firms"), self.store.rows)
+        self.assertEqual(decrypt_secret(self.cipher, self.store.secrets[("user-1", "firms")]), "my-map-key")
 
     async def test_airnow_being_unreachable_is_a_502_and_nothing_is_stored(self):
         from tta_backend.domain.monitors.airnow import AirNowUnavailable

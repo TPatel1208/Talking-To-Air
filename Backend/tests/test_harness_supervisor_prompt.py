@@ -94,6 +94,9 @@ class SupervisorPromptTests(unittest.TestCase):
     def test_a_written_report_is_announced_not_restated(self) -> None:
         self.assertIn("Once a report is written, say it is ready to download; do not restate its contents.", self.prompt)
 
+    def test_coinciding_is_not_called_a_cause(self) -> None:
+        self.assertIn("never call one a cause, likely cause or contributor unless a result links them.", self.prompt)
+
     def test_rules_stay_short(self) -> None:
         self.assertLess(len(self.prompt) - len(self.index), MAX_RULES_CHARS)
 

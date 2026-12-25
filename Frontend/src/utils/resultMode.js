@@ -14,6 +14,7 @@ export const CONNECTOR_NAMES = {
   earthdata: 'NASA Earthdata',
   epa_aqs: 'EPA AQS',
   airnow: 'AirNow',
+  firms: 'NASA FIRMS',
 }
 
 const EXPORTABLE = new Set(['done', 'incomplete'])

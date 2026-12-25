@@ -390,6 +390,28 @@ def _draw_points(ax: Any, points: Sequence[Mapping[str, Any]], width_in: float) 
         )
 
 
+def _draw_fires(ax: Any, points: Sequence[Mapping[str, Any]], width_in: float) -> None:
+    """Fire detections in their own colours and in the payload's order, so the last is on top."""
+    placed = [p for p in points if _point_positions([p])]
+    if placed:
+        ax.scatter(
+            [float(p["lon"]) for p in placed], [float(p["lat"]) for p in placed], s=9 if _is_full(width_in) else 6,
+            c=[str(p.get("color") or NO_VALUE_COLOR) for p in placed], edgecolors=SITE_EDGE, linewidths=0.2,
+            transform=ccrs.PlateCarree(), zorder=4,
+        )
+
+
+def _fire_legend(payload: Mapping[str, Any]) -> tuple[str, list[tuple[str, str, bool]]] | None:
+    """The title and entries of a map's fire legend, or None when it draws no fires."""
+    overlays = payload.get("overlays")
+    layer = overlays.get("points") if isinstance(overlays, Mapping) else None
+    legend = layer.get("legend") if isinstance(layer, Mapping) and layer.get("style") == "fires" else None
+    if not isinstance(legend, Mapping):
+        return None
+    entries = [e for e in legend.get("entries") or [] if isinstance(e, Mapping)]
+    return str(legend.get("title") or ""), [(str(e.get("label")), str(e.get("color")), False) for e in entries]
+
+
 def _features(payload: Any) -> list[tuple[BaseGeometry, str]]:
     """Each polygon feature in a list of ``{"handle", "geojson"}`` groups, with its smoke density or ``unknown``."""
     found: list[tuple[BaseGeometry, str]] = []
@@ -663,12 +685,18 @@ def _draw_polygon_map(payload: Mapping[str, Any], width_in: float, extent: Exten
         return None
     layers = _smoke_layers(_features(payload.get("polygons")))
     keyed = _keyed_densities(d for d, _ in layers) if legend else []
-    below = _key_height(len(keyed), 4, width_in, titled=False) if keyed else 0.0
+    fires = _fire_legend(payload)
+    handles, columns, title = _smoke_handles(keyed), max(len(keyed), 1), None
+    if fires is not None and legend:
+        title = fires[0]
+        handles += _monitor_handles(fires[1], _is_full(width_in))
+        columns = _key_columns([h.get_label() for h in handles], width_in)
+    below = _key_height(len(handles), columns, width_in, titled=title is not None) if handles else 0.0
     fig, ax = _map_axes(width_in, extent, below)
     _draw_polygons(ax, layers)
-    _draw_points(ax, _overlay_points(payload), width_in)
-    if keyed:
-        _figure_legend(fig, _smoke_handles(keyed), width_in, len(keyed), None)
+    (_draw_points if fires is None else _draw_fires)(ax, _overlay_points(payload), width_in)
+    if handles:
+        _figure_legend(fig, handles, width_in, columns, title)
     return fig
 
 
@@ -693,6 +721,9 @@ def map_key(payloads: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
             "entries": [{"label": label, "color": color, "hollow": hollow, "mark": "site"} for label, color, hollow in entries],
         }
     if kinds == {"polygon_map"}:
+        # Each map's fires are timed from its own period, so each keeps its own legend.
+        if any(_fire_legend(p) is not None for p in payloads):
+            return None
         densities = _keyed_densities(d for p in payloads for d, _ in _smoke_layers(_features(p.get("polygons"))))
         if not densities:
             return None

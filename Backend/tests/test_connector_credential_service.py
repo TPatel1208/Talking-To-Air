@@ -260,6 +260,23 @@ class AqsCredentialInjectorTests(unittest.IsolatedAsyncioTestCase):
         set_status.assert_awaited_once_with("user-1", "epa_aqs", "error")
 
 
+class FirmsKeyInjectorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_key_comes_from_the_users_firms_row_and_a_rejected_one_flips_it(self):
+        from tta_backend.services.connector_credential_service import FirmsKeyInjector
+
+        settings = _settings_with_key()
+        fetch = AsyncMock(return_value=_aqs_row(settings, secret="my-map-key"))
+        set_status = AsyncMock()
+        module = "tta_backend.services.connector_credential_service"
+        with patch(f"{module}.get_connector_secret_row", fetch), patch(f"{module}.set_connector_status", set_status):
+            injector = FirmsKeyInjector(settings)
+            self.assertEqual(await injector.resolve_key("user-1"), "my-map-key")
+            await injector.mark_invalid("user-1")
+
+        fetch.assert_awaited_once_with("user-1", "firms")
+        set_status.assert_awaited_once_with("user-1", "firms", "error")
+
+
 class AirNowKeyInjectorTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolves_the_users_bare_key_from_their_airnow_row(self):
         from tta_backend.services.connector_credential_service import AirNowKeyInjector

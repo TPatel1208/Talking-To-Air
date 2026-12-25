@@ -64,6 +64,8 @@ WORKFLOWS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         "sources.merra2.get_data", "operations.aggregate_time", "operations.statistic", "render.map")),
     "smoke with monitors": (("sources.smoke", "sources.monitors"), (
         "sources.smoke.get_extent", "sources.monitors.find", "render.polygon_map")),
+    "fires with smoke": (("sources.fires", "sources.smoke"), (
+        "sources.areas.resolve", "sources.fires.detections", "sources.smoke.get_extent", "render.polygon_map")),
     "satellite map": (("sources.satellite",), (
         "sources.satellite.get_data", "sources.satellite.check_availability", "operations.statistic", "render.map")),
     "satellite against monitors": (("sources.satellite", "sources.monitors"), (

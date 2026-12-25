@@ -32,6 +32,9 @@ ORDERS: dict[str, tuple[str, ...]] = {
         "too_few_kept", "event_mean", "baseline_mean", "diff", "figure",
     ),
     "aqi-forecast": ("forecast", "figure"),
+    "fire-map": ("fires", "figure"),
+    "smoke-fire-map": ("extent", "fires", "figure"),
+    "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
 }
 CONNECTORS: dict[str, frozenset[str]] = {
     "map": frozenset({"earthdata"}),
@@ -43,12 +46,16 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "satellite-vs-monitor": frozenset({"earthdata", "epa_aqs"}),
     "event-vs-baseline": frozenset({"earthdata"}),
     "aqi-forecast": frozenset(),
+    "fire-map": frozenset({"firms"}),
+    "smoke-fire-map": frozenset({"firms"}),
+    "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
 }
 # Connectors that differ in a later version, by (name, version).
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
     ("monitor-readings", 4): frozenset({"epa_aqs", "airnow"}),
     ("monitor-readings", 5): frozenset({"epa_aqs", "airnow"}),
     ("monitor-readings", 6): frozenset({"epa_aqs", "airnow"}),
+    ("monitor-readings", 7): frozenset({"epa_aqs", "airnow"}),
 }
 
 # What each capability a spec reads sets, read from the capability code. A name under
@@ -110,6 +117,13 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         }),
         "values": frozenset({"pairing", "ground_unit", "pollutant", "situation"}),
     },
+    "operations.match_fire_days": {
+        "summary": frozenset({
+            "days_with_readings", "days_above_standard", "above_with_fires", "above_without_fires", "fires_not_above",
+            "busiest_fires_not_above", "busiest_fire_day",
+        }),
+        "values": frozenset({"pollutant"}),
+    },
     "operations.vertical_profile": {
         "summary": frozenset({"layers", "vertical_dim", "axes", "default_axis", "layer_order", "timesteps", "aggregation"}),
     },
@@ -127,7 +141,7 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
     },
     "sources.monitors.exceedance_days": {
         "summary": frozenset({"exceedance_days", "monitor_days_exceeding", "monitor_days_checked", "monitors", "max", "period"}),
-        "values": frozenset({"standard", "level", "value", "days", "days_truncated"}),
+        "values": frozenset({"standard", "level", "value", "days", "days_truncated", "highest_by_day"}),
     },
     "sources.monitors.choose_network": {
         "summary": frozenset({"named", "connected", "recent", "days", "monitors", "tail_start", "tail_days_with_readings"}),
@@ -152,6 +166,13 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         }),
         "values": frozenset({"reporting_areas", "files"}),
     },
+    "sources.fires.detections": {
+        "summary": frozenset({
+            "detections", "by_utc_day", "max_frp", "max_frp_utc_day", "first", "last", "by_confidence", "by_satellite", "clusters", "top_clusters",
+        }),
+        "values": frozenset({"sources", "area_name", "period_text", "unread_days"}),
+        "quality": frozenset({"requests", "failed_requests", "skipped_rows"}),
+    },
     "sources.smoke.get_extent": {
         "summary": frozenset({"plumes", "by_density", "area_km2", "first_start", "last_end"}),
         "values": frozenset({"source_url", "sha256"}),
@@ -162,7 +183,7 @@ RESULT_FIELDS = frozenset(CapabilityResult.model_fields)
 
 # Latest version of each workflow. Version 2 of the three below adds the optional cadence input.
 LATEST: dict[str, int] = {name: 1 for name in ORDERS} | {
-    "map": 4, "timeseries": 2, "period-comparison": 2, "monitor-readings": 6,
+    "map": 4, "timeseries": 2, "period-comparison": 2, "monitor-readings": 7,
 }
 # Step orders that differ in a later version, by (name, version).
 VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
@@ -200,8 +221,9 @@ VERSION_ORDERS: dict[tuple[str, int], tuple[str, ...]] = {
         "airnow_no_view", "airnow_no_exceedances",
     ),
 }
-# Version 6 adds only a finding.
+# Versions 6 and 7 each add only a finding.
 VERSION_ORDERS[("monitor-readings", 6)] = VERSION_ORDERS[("monitor-readings", 5)]
+VERSION_ORDERS[("monitor-readings", 7)] = VERSION_ORDERS[("monitor-readings", 5)]
 CADENCE_STEPS = {
     "map": ("data",),
     "timeseries": ("data", "point"),

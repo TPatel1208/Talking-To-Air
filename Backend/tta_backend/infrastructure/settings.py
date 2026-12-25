@@ -389,6 +389,11 @@ class Settings:
     airnow_requests_per_hour: int = field(
         default_factory=lambda: max(1, _int_env("AIRNOW_REQUESTS_PER_HOUR", 200))
     )
+    # Transactions per FIRMS MAP_KEY per 10 minutes, counted by our own window, where a request of n days counts
+    # as n. FIRMS allows 5000 and weighs longer requests more, by an amount it does not publish.
+    firms_transactions_per_10_minutes: int = field(
+        default_factory=lambda: max(1, _int_env("FIRMS_TRANSACTIONS_PER_10_MINUTES", 1000))
+    )
     # The AirNow file store (domain/monitors/airnow_files.py): the site list,
     # daily values and forecast files, shared by every user since they are
     # public. A backend-only Docker named volume, like cube_store.

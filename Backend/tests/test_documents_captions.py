@@ -106,6 +106,15 @@ class LineageTests(unittest.TestCase):
                  "provenance": {"sources": [source(product="NOAA HMS smoke", quantity="Smoke extent")]}}
         self.assertEqual(lineage([chart]), "Smoke extent, 3 polygons, July 15–17, 2026. Source: NOAA HMS smoke.")
 
+    def test_a_fire_map_counts_no_polygons_and_smoke_with_fires_does(self):
+        fires = source(product="NASA FIRMS active fires", quantity="fire_radiative_power")
+        chart = {"type": "polygon_map", "feature_count": 0, "polygons": [], "overlays": {"points": {}},
+                 "provenance": {"sources": [fires]}}
+        self.assertEqual(lineage([chart]), "Active fire detections, July 15–17, 2026. Source: NASA FIRMS active fires.")
+        both = {**chart, "feature_count": 3, "polygons": [{}],
+                "provenance": {"sources": [source(product="NOAA HMS smoke", quantity="smoke_extent"), fires]}}
+        self.assertIn("Smoke extent and active fire detections, 3 polygons", lineage([both]))
+
     def test_nothing_recorded_gives_nothing(self):
         self.assertEqual(lineage([{"type": "heatmap"}]), "")
 

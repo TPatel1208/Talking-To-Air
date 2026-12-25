@@ -87,7 +87,12 @@ export function overlayPointsGeoJSON(chart) {
       .map(point => ({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [point.lon, point.lat] },
-        properties: { id: point.id, name: point.name ?? null, value: point.value ?? null },
+        properties: {
+          id: point.id, name: point.name ?? null, value: point.value ?? null,
+          ...(point.color != null && { color: point.color }),
+          ...(point.time != null && { time: point.time }),
+          ...(point.confidence != null && { confidence: point.confidence }),
+        },
       })),
   }
 }

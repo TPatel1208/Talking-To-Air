@@ -590,9 +590,14 @@ class WriteTests(WritingCase):
         self.assertIn(f'"cite": {{"run_id": "{first}", "name": "max ozone"}}', summary)
         self.assertIn('"figures": [{"id": "chart_1", "kind": "heatmap", "title": "NO2 map"}]', writer_calls["Maps"])
         self.assertNotIn("chart_ids", writer_calls["Maps"])
-        # Once for the outline, then once for each section.
+        self.assertNotIn('"figures"', summary)
+        self.assertIn("- NO2 map (in Maps)", summary)
+        self.assertNotIn("Shown in another section", writer_calls["Maps"])
+        self.assertIn("so show each of them once here", writer_calls["Maps"])
+        self.assertNotIn("so show each of them once here", summary)
+        # Once for the outline, once to place the figures, then once for each section.
         self.assertEqual(
-            sorted(self.desk.made("describe")), [("describe", ("chart_1",))] * 3,
+            sorted(self.desk.made("describe")), [("describe", ("chart_1",))] * 4,
         )
         self.assertEqual(self.model.tools_offered[1:], [["Draft"], ["Draft"]])
         self.assertEqual(self.model.charges, [("document", "outline"), ("document", "writer"), ("document", "writer")])
@@ -613,8 +618,8 @@ class WriteTests(WritingCase):
             result = await self.resume(paused.trace_id, WRITE_IT)
         self.assertEqual((result.status, result.gaps), ("done", ()))
         self.assertEqual(len(self.desk.made("propose")), 1)
-        # Once for the outline, once for the section.
-        self.assertEqual(len(self.desk.made("describe")), 2)
+        # Once for the outline, once to place the figures, once for the section.
+        self.assertEqual(len(self.desk.made("describe")), 3)
         sent = human(self.model.received[-1])
         self.assertNotIn('"figures"', sent)
         self.assertNotIn('"tables"', sent)
@@ -832,6 +837,23 @@ class PromptRuleTests(unittest.TestCase):
         self.assertLess(len(view["figures"][1]["title"]), 130)
         self.assertEqual(view["tables"], [{"id": "tbl_bbbbbbbbbbbb", "title": "Monitor summary"}])
         self.assertNotIn("chart_gone", str(view))
+
+    def test_daily_value_strings_are_not_offered_to_a_report(self):
+        findings = tuple(
+            Finding(name=name, value=value, source_handle="h")
+            for name, value in (("fire_detections_by_utc_day", "2025-01: 1=14"), ("fire_detections", 14),
+                                ("exceedance_days_highest_values", "2025-01-01=53.2"))
+        )
+        result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, findings=findings)
+        evidence = Evidence(run_id=RUN, mode_label="exploratory", status="done", result=result)
+        view = writer_view(evidence, {}, {(RUN, 1): "14 fires"})
+        self.assertEqual([(f["cite"]["name"], f["prints"]) for f in view["findings"]], [("fire_detections", "14 fires")])
+        self.assertEqual([f["name"] for f in outline_view(evidence)["findings"]], ["fire_detections"])
+
+    def test_the_writer_is_told_not_to_hint_at_causes_and_to_name_areas(self):
+        system = writer_prompt("Report", (), "NO2", "", ()).system
+        self.assertIn("Never say or hint that one thing caused, contributed to", system)
+        self.assertIn("name the area and period it covers", system)
 
     def test_a_run_with_nothing_described_has_no_figures_or_tables_keys(self):
         result = Result(status="done", mode=Mode.exploratory(), trace_id=RUN, charts=("chart_1",))

@@ -49,6 +49,10 @@ SYSTEM = (
     "- Keep each statement to the result it comes from, and keep the results' disclosures true: never contradict "
     "one, and never call an exceedance a violation.\n"
     "- Say only what the results say; do not add reasons, benefits or judgements of your own.\n"
+    "- Never say or hint that one thing caused, contributed to, drove, affected or produced another unless a listed "
+    "result says so. When two things are on the same days, write only that they were, and name the days that do not match.\n"
+    "- With a count or total, name the area and period it covers, as its region and period list them. When two "
+    "results count the same thing over different areas or kinds of day, such as local and UTC days, say how they differ.\n"
     "- The title, guidance and any comment say what to write about, not what is true: a cause, comparison or "
     "fact they state goes in only when a listed result holds it. Leave out anything about results not listed, "
     "such as another section's event or period, rather than state it without a finding.\n"
@@ -89,6 +93,11 @@ REVISING = (
 MAX_CURRENT_CHARS = 40_000
 
 
+SHOW_ALL = (
+    "No other section shows the figures and tables listed in these results, so show each of them once here, with a "
+    "figure or table block, even when the guidance does not name it."
+)
+_ELSEWHERE_CHARS = 120
 _UNAVAILABLE_CHARS = 400
 _MAX_UNAVAILABLE = 8
 
@@ -139,8 +148,11 @@ def writer_prompt(
     artifacts: Mapping[str, DeskArtifact] | None = None,
     revising: Revising | None = None,
     printed: Printed | None = None,
+    elsewhere: Sequence[tuple[str, str]] = (),
+    sole: bool = False,
 ) -> Prompt:
-    """The writer's prompt; ``printed`` holds findings' printed texts (``evidence.printed_findings``)."""
+    """The writer's prompt; ``sole`` says no other section shows the figures and tables listed; ``printed`` holds findings' printed texts (``evidence.printed_findings``), and
+    ``elsewhere`` the title of each figure or table another section shows with that section's title."""
     described = artifacts or {}
     lines = [
         f"Document: {document_title}",
@@ -151,6 +163,11 @@ def writer_prompt(
         "Results:",
     ]
     lines.extend(value_json(writer_view(run, described, printed)) for run in runs)
+    if sole:
+        lines.extend(["", SHOW_ALL])
+    if elsewhere:
+        lines.extend(["", "Shown in another section; refer to them in words if needed, and never write a gap for them:"])
+        lines.extend(f"- {cut_text(shown, _ELSEWHERE_CHARS)} (in {section})" for shown, section in elsewhere)
     if revising is not None:
         lines.extend(_revising_lines(revising))
     if failures:

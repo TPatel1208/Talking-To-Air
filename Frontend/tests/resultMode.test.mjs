@@ -139,3 +139,9 @@ test('a failed archive fetch throws the server detail, or the status', async () 
     /status 500/,
   )
 })
+
+test('a FIRMS notice names the connector', () => {
+  const [notice] = connectorNotices([{ run_id: 'r1', connector: 'firms' }])
+  assert.equal(notice.connectorName, 'NASA FIRMS')
+  assert.equal(notice.reason, 'NASA FIRMS is not connected.')
+})

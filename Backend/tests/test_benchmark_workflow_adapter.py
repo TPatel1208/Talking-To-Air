@@ -265,7 +265,7 @@ class WorkflowAdapterRunTests(unittest.TestCase):
 
         self.assertTrue(outcome.done)
         self.assertIsNone(outcome.error)
-        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v6")
+        self.assertEqual(outcome.mode, "Draft workflow: monitor-readings v7")
         self.assertEqual(outcome.tokens, {})
         self.assertEqual(outcome.stages[0], "workflow.monitor-readings")
         # AQS has the day asked about, so the run stays on AQS and AirNow is never asked.

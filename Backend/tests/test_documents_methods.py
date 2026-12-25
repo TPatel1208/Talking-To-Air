@@ -28,7 +28,7 @@ from tta_backend.documents.nodes import FigureAttrs, FigureRef, SectionBody
 from tta_backend.documents.references import FIXED_REFERENCES, reference_text
 from tta_backend.documents.render_docx import StoresReader, render_docx
 from tta_backend.documents.view import methods_view
-from tta_backend.harness.capabilities.sources import airnow, airnow_weather, hrrr, monitors, noaa_stations, satellite, smoke
+from tta_backend.harness.capabilities.sources import airnow, airnow_weather, fires, hrrr, monitors, noaa_stations, satellite, smoke
 from tta_backend.harness.results import Mode, Result
 from tta_backend.harness.testing import FakeEarthdata
 from tta_backend.harness.trace import NewEntry, Run, new_run_id
@@ -85,7 +85,7 @@ class ReferenceTextTests(unittest.TestCase):
             self.assertEqual(shown(title).lower().count("version 1"), title.count("version 1"))
 
     def test_every_product_a_source_records_has_a_reference(self):
-        self.assertEqual({airnow.PRODUCT, airnow_weather.PRODUCT, monitors.PRODUCT, smoke.PRODUCT, noaa_stations.PRODUCT, hrrr.PRODUCT}, set(FIXED_REFERENCES))
+        self.assertEqual({airnow.PRODUCT, airnow_weather.PRODUCT, monitors.PRODUCT, smoke.PRODUCT, noaa_stations.PRODUCT, hrrr.PRODUCT, fires.PRODUCT}, set(FIXED_REFERENCES))
         for product in (*FIXED_REFERENCES, *load_registry()):
             self.assertGreater(len(reference_text(product, None, [])), len(product) + 20)
 

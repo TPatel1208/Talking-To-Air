@@ -1,0 +1,51 @@
+name: fires-vs-monitors
+version: 1
+status: draft
+description: Compare NASA FIRMS fires with EPA AQS monitor readings day by day around an area, for up to 31 days; shows which days above the standard had fires detected nearby and which did not.
+examples:
+  - Were fires burning near Los Angeles when PM2.5 was high in January 2025?
+  - Did high ozone days around Sacramento in August 2024 line up with nearby fires?
+
+inputs:
+  area:      {type: area, ask: "Which area?"}
+  dates:     {type: date_range, ask: "Which dates?"}
+  pollutant: {type: choice, options: [pm25, o3, pm10, no2, so2, co], default: pm25}
+
+steps:
+  - id: find
+    use: sources.monitors.find
+    with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, area: $area}
+  - id: readings
+    use: sources.monitors.readings
+    with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, points: $find, frequency: daily}
+  - id: exceedances
+    use: sources.monitors.exceedance_days
+    with: {pollutant: $pollutant, start: $dates.start, end: $dates.end, points: $find}
+  # The monitors listed can lie outside the area, so fires are searched for around it too.
+  - id: fires
+    use: sources.fires.detections
+    with: {area: $area, nearby_km: 50, start: $dates.start, end: $dates.end}
+  - id: matched
+    use: operations.match_fire_days
+    with: {fires: $fires, readings: $readings, exceedances: $exceedances, monitors: $find, start: $dates.start, end: $dates.end, unread_days: $fires.unread_days}
+  - id: figure_table
+    use: render.table
+    with: {table: $matched}
+  - id: figure_map
+    use: render.polygon_map
+    with: {points: $fires}
+
+outputs:
+  findings:
+    - {name: days_above_standard, value: $matched.summary.days_above_standard, unit: days}
+    - {name: days_above_standard_with_fires, value: $matched.summary.above_with_fires}
+    - {name: days_above_standard_without_fires, value: $matched.summary.above_without_fires}
+    - {name: days_with_fires_not_above_standard, value: $matched.summary.fires_not_above}
+    - {name: busiest_fire_day, value: $matched.summary.busiest_fire_day, optional: true}
+    - {name: busiest_fire_day_among_days_not_above_standard, value: $matched.summary.busiest_fires_not_above, optional: true}
+    - {name: highest_exceeding_value, value: $exceedances.summary.max, unit: $exceedances.unit, optional: true}
+    - {name: fire_detections, value: $fires.summary.detections, unit: detections within 50 km of the area}
+    - {name: highest_fire_radiative_power, value: $fires.summary.max_frp, unit: MW, optional: true}
+    - {name: highest_fire_radiative_power_utc_day, value: $fires.summary.max_frp_utc_day, optional: true}
+  figures: [$figure_table, $figure_map]
+  data: [$matched, $fires, $readings, $exceedances, $find]

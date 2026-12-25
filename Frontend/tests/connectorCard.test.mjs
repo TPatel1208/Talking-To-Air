@@ -111,3 +111,9 @@ test('errorDetail passes a server message through and turns field-validation lis
   assert.equal(errorDetail({ detail: [{ loc: ['body', 'key'], msg: 'too short' }] }), 'Check the key.')
   assert.equal(errorDetail(null), '')
 })
+
+test('each api_key connector names its own key in the field', () => {
+  const placeholder = connector_type => credentialFields({ connector_type, auth_method: 'api_key' })[0].placeholder
+  assert.equal(placeholder('firms'), 'MAP_KEY NASA FIRMS emailed you')
+  assert.equal(placeholder('airnow'), 'API key AirNow emailed you')
+})

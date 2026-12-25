@@ -62,10 +62,12 @@ from tta_backend.services import cube_cache, frame_store, overlay_store, turn_re
 from tta_backend.services.open_handle import OPEN_PIPELINE_VERSION, sweep_extract_cache
 from tta_backend.services.connector_credential_service import (
     CONNECTOR_TYPE_AIRNOW,
+    CONNECTOR_TYPE_FIRMS,
     CONNECTOR_TYPE_EARTHDATA,
     CONNECTOR_TYPE_EPA_AQS,
     EdlCredentialInjector,
     get_airnow_key_injector,
+    get_firms_key_injector,
     get_aqs_credential_injector,
 )
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
@@ -169,6 +171,8 @@ from tta_backend.domain.monitors.aqs import (
     AqsUnavailable,
     validate_credentials,
 )
+from tta_backend.domain.fires.firms import FirmsKeyRejected, FirmsUnavailable
+from tta_backend.domain.fires.firms import validate_key as validate_firms_key
 from tta_backend.domain.monitors.airnow import AirNowKeyRejected, AirNowUnavailable
 from tta_backend.domain.monitors.airnow import validate_key as validate_airnow_key
 from tta_backend.utils.streaming import current_user_id, iter_with_user_id, user_id_context
@@ -215,6 +219,7 @@ edl_credential_injector = EdlCredentialInjector(settings)
 # invalidating it here reaches the next monitor call.
 aqs_credential_injector = get_aqs_credential_injector()
 airnow_key_injector = get_airnow_key_injector()
+firms_key_injector = get_firms_key_injector()
 earthdata_mcp_manager = EarthdataMCPConnectionManager(
     settings, current_user_id, on_ready=_on_earthdata_mcp_ready, edl_injector=edl_credential_injector,
 )
@@ -295,6 +300,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         edl=edl_credential_injector,
         aqs=aqs_credential_injector,
         airnow=airnow_key_injector,
+        firms=firms_key_injector,
     )
     app.state.agent = agent
     LEDGER.start(pg_connection)
@@ -768,6 +774,8 @@ def _invalidate_connector_cache(connector_type: str, user_id: str) -> None:
         aqs_credential_injector.invalidate(user_id)
     elif connector_type == CONNECTOR_TYPE_AIRNOW:
         airnow_key_injector.invalidate(user_id)
+    elif connector_type == CONNECTOR_TYPE_FIRMS:
+        firms_key_injector.invalidate(user_id)
 
 
 @app.get("/connectors")
@@ -842,27 +850,38 @@ async def validate_airnow_api_key(key: str) -> None:
     await validate_airnow_key(key)
 
 
+async def validate_firms_map_key(key: str) -> None:
+    """The one live check of a NASA FIRMS MAP_KEY; tests patch this seam.
+
+    Raises FirmsKeyRejected for a bad key, FirmsUnavailable when FIRMS gives no verdict."""
+    await validate_firms_key(key)
+
+
 @app.put("/connectors/{connector_type}/key")
 @limiter.limit("5/minute")
 async def set_connector_key_endpoint(
     connector_type: ConnectorType, req: SetConnectorKeyRequest, request: Request,
 ) -> ConnectorStatusView:
-    """Stores one API key (AirNow) after one live check against the service.
-    AirNow keys never expire, so the row has no expires_at."""
+    """Stores one API key (AirNow, NASA FIRMS) after one live check against the service.
+    Neither kind expires, so the row has no expires_at."""
     cipher = _require_connector_cipher()
     entry = _connector_registry_entry(connector_type)
     _require_auth_method(entry, "api_key")
+    name = entry["display_name"]
     try:
-        await validate_airnow_api_key(req.key)
-    except AirNowKeyRejected as exc:
+        if connector_type == CONNECTOR_TYPE_FIRMS:
+            await validate_firms_map_key(req.key)
+        else:
+            await validate_airnow_api_key(req.key)
+    except (AirNowKeyRejected, FirmsKeyRejected) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="AirNow didn't accept that key. Check it matches the key AirNow emailed you.",
+            detail=f"{name} didn't accept that key. Check it matches the key {name} emailed you.",
         ) from exc
-    except AirNowUnavailable as exc:
+    except (AirNowUnavailable, FirmsUnavailable) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Couldn't reach AirNow to check that key. Try again in a minute.",
+            detail=f"Couldn't reach {name} to check that key. Try again in a minute.",
         ) from exc
 
     row = await upsert_connector(

@@ -13,7 +13,10 @@ from tta_backend.infrastructure.settings import Settings, get_settings
 # request line, in the Header EPA echoes back, and in httpx exception
 # messages. Only the values go; the rest of the query stays readable for
 # debugging. The [?&] anchor keeps look-alikes such as monkey= untouched.
-_CREDENTIAL_QUERY_PARAM = re.compile(r"([?&](?:email|key|api_key)=)[^&\s'\"#]+", re.IGNORECASE)
+_CREDENTIAL_QUERY_PARAM = re.compile(r"([?&](?:email|key|api_key|map_key)=)[^&\s'\"#]+", re.IGNORECASE)
+# NASA FIRMS takes its MAP_KEY as the path segment after the format, as in /api/area/csv/<key>/...; the rest
+# of the path stays readable.
+_CREDENTIAL_PATH_SEGMENT = re.compile(r"(firms[^\s'\"]*/api/[a-z_]+/[a-z]+/)[^/\s'\"?#]+", re.IGNORECASE)
 
 # Loggers whose records can carry request URLs. A filter here redacts the
 # record itself, so it holds for every handler, including ones added later.
@@ -23,11 +26,11 @@ _REDACTED_LOGGERS = ("httpx", "httpcore", "uvicorn.error")
 
 
 def redact_credentials(text: str) -> str:
-    return _CREDENTIAL_QUERY_PARAM.sub(r"\1REDACTED", text)
+    return _CREDENTIAL_PATH_SEGMENT.sub(r"\1REDACTED", _CREDENTIAL_QUERY_PARAM.sub(r"\1REDACTED", text))
 
 
 class RedactCredentialsFilter(logging.Filter):
-    """Rewrites a record's message and traceback with credential query
+    """Rewrites a record's message and traceback with credential
     values replaced by REDACTED. Never drops a record."""
 
     _traceback_formatter = logging.Formatter()

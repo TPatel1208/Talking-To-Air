@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -58,6 +59,7 @@ from tta_backend.harness.writing.outline import OUTLINE_STEP, Outline, OutlineSe
 from tta_backend.harness.writing.port import DeskArtifact, DeskSection, DocumentDesk, SectionBusy
 from tta_backend.harness.writing.recording import cut_text, fits
 from tta_backend.harness.capabilities.common import counted
+from tta_backend.harness.writing.placing import place
 from tta_backend.harness.writing.writer import draft_section, writer_prompt
 from tta_backend.infrastructure.llm_usage import charged_to
 
@@ -288,13 +290,21 @@ async def _write(env: RunEnv, outline: Outline, backoff: Backoff) -> Result:
         placed.append(await desk.add_section(
             document_id, key=f"s{index}", title=section.title, guidance=section.guidance,
         ))
+    drawn = [run for run in runs.values() if any(run.run_id in section.run_ids for section in outline.sections)]
+    artifacts = await _describe(desk, drawn, "the report", env.run_id)
+    places = place(outline.sections, runs, artifacts)
     slots = asyncio.Semaphore(MAX_PARALLEL_SECTIONS)
     # Per section index, the typed numbers its stored text has marked unverified.
     flagged: dict[int, int] = {}
 
     async def bounded(index: int, section: OutlineSection, desk_section: DeskSection) -> str | None:
+        # What other sections show, by artifact id.
+        elsewhere = {i: outline.sections[at].title for i, at in places.items() if at != index - 1}
+        placed_here = [i for i, at in places.items() if at == index - 1]
         async with slots:
-            return await _write_section(env, desk, outline, index, section, desk_section, runs, backoff, flagged)
+            return await _write_section(
+                env, desk, outline, index, section, desk_section, runs, backoff, flagged, elsewhere, placed_here,
+            )
 
     reasons = await asyncio.gather(*(
         bounded(index, section, desk_section)
@@ -325,6 +335,8 @@ async def _write_section(
     runs: Mapping[str, Evidence],
     backoff: Backoff,
     flagged: dict[int, int],
+    elsewhere: Mapping[str, str],
+    placed: Collection[str],
 ) -> str | None:
     """Fill one section under its lease; the reason it became a gap, or None when the writer's draft was taken.
     A count of typed numbers stored marked unverified goes into ``flagged`` under the section's index."""
@@ -342,7 +354,7 @@ async def _write_section(
         logger.error("section %s of run %s could not be claimed: %s", key, env.run_id, type(exc).__name__)
         return SECTION_FAILED
     try:
-        return await _fill(env, desk, outline, index, section, lease, runs, backoff, flagged)
+        return await _fill(env, desk, outline, index, section, lease, runs, backoff, flagged, elsewhere, placed)
     except Exception as exc:
         logger.error("section %s of run %s hit an internal error: %s", key, env.run_id, type(exc).__name__)
         return SECTION_FAILED
@@ -370,11 +382,14 @@ async def _fill(
     runs: Mapping[str, Evidence],
     backoff: Backoff,
     flagged: dict[int, int],
+    elsewhere: Mapping[str, str],
+    placed: Collection[str],
 ) -> str | None:
     others = [other.title for number, other in enumerate(outline.sections, 1) if number != index]
     reason, count = await fill_section(
         env, desk, lease, key=f"s{index}", document_title=outline.title, title=section.title,
         guidance=section.guidance, others=others, run_ids=section.run_ids, runs=runs, backoff=backoff,
+        elsewhere=elsewhere, placed=placed,
     )
     if count:
         flagged[index] = count
@@ -394,8 +409,11 @@ async def fill_section(
     run_ids: Sequence[str],
     runs: Mapping[str, Evidence],
     backoff: Backoff,
+    elsewhere: Mapping[str, str] = MappingProxyType({}),
+    placed: Collection[str] = (),
 ) -> tuple[str | None, int]:
-    """Write the leased section from ``run_ids``, or store a gap written by code: the reason it became a gap, or
+    """Write the leased section from ``run_ids``, leaving out the figures and tables ``elsewhere`` gives to
+    another section (artifact id to that section's title) and asking for those in ``placed``, which only it shows, or store a gap written by code: the reason it became a gap, or
     None when the writer's draft was taken, and the typed numbers its stored text has marked unverified."""
 
     async def gap(missing: str, reason: str) -> tuple[str, int]:
@@ -413,10 +431,13 @@ async def fill_section(
     listed = ", ".join(run_ids)
     artifacts = await _describe(desk, chosen, f"section {key}", env.run_id)
     printed = await _printed(env.context, chosen, f"section {key}", env.run_id)
+    shown = [(a.title, elsewhere[i]) for i, a in artifacts.items() if i in elsewhere]
+    artifacts = {i: a for i, a in artifacts.items() if i not in elsewhere}
     failures: tuple[str, ...] = ()
     for attempt in (1, 2):
         prompt = writer_prompt(
-            document_title, others, title, guidance, chosen, failures, artifacts, printed=printed,
+            document_title, others, title, guidance, chosen, failures, artifacts, printed=printed, elsewhere=shown,
+            sole=bool(artifacts) and all(i in placed for i in artifacts),
         )
         draft = await draft_section(
             env, prompt, key=key, attempt=attempt, run_ids=[run.run_id for run in chosen], backoff=backoff,
