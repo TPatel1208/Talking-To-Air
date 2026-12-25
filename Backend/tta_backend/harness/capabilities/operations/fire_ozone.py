@@ -27,12 +27,14 @@ from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.ember import MODERATE
 from tta_backend.harness.handles.model import Period
+from tta_backend.harness.results import BELOW_STANDARD, FLAGGED_EVENTS, MODEL_TOO_LOW
 
 __all__ = ["CAPABILITIES", "GROUP", "match_fire_ozone"]
 
 NONE = "none"
 # What is listed one by one, and how much of a monitor's name; a step's whole result must fit the trace's 4 KB.
-MAX_DAYS_LISTED = 4
+MAX_DAYS_LISTED = 3
+MAX_LOW_DAYS_LISTED = 1
 MAX_FLAGGED_LISTED = 4
 MAX_NAME_CHARS = 32
 UNIT = "ppb"
@@ -66,13 +68,18 @@ LARGEST = "The largest modelled fire part was {largest}."
 BIAS = "EMBER's ozone was on average {bias} over {pairs} with both{above}."
 BIAS_ABOVE = ", and {bias} over the {pairs} above the standard"
 NO_CHECK = "with no reading there to check the model against"
-TOO_LOW = (
-    "On {dates}, the model was at least {least:g} ppb too low at a monitor above the standard, enough to hide a moderate "
-    "fire effect, so a small modelled fire part then does not rule fires out."
+TOO_LOW = MODEL_TOO_LOW + (
+    "on {dates}, EMBER's ozone was at least {least:g} ppb lower than measured at a monitor above the standard, enough to "
+    "hide a moderate fire effect there, so a small modelled fire part does not rule fires out."
 )
-FLAGGED = (
+FLAGGED = FLAGGED_EVENTS + (
     "AQS holds flagged exceptional-event data for readings above the standard on {dates}; the daily data does not say what "
-    "kind of event."
+    "kind of event, so the flag alone is not evidence of smoke."
+)
+# Fires can add ozone on a day that stays under the standard.
+STAYED_BELOW = BELOW_STANDARD + (
+    "no reading was above it on {days}, which alone is not evidence that fires added no ozone. Modelled fire part "
+    "{which}: {parts}."
 )
 NOT_SUBTRACTED = (
     "The modelled fire part is not taken from the measured ozone: the two come from different sources and the "
@@ -171,14 +178,14 @@ def _part(row: pd.Series, labels: dict[str, str]) -> tuple[str, str]:
     return f"{float(np.round(row['fire_ozone'], 1)):.1f} ppb ({BANDS[str(row['band'])]})", f"at {_named(site, labels)}, {fit}"
 
 
-def _parts_by_day(high: pd.DataFrame, labels: dict[str, str]) -> tuple[str, str]:
-    """The largest fire part among the monitors above the standard on each day, and which days are listed:
-    those with the highest readings when there are more than MAX_DAYS_LISTED."""
-    known = high.dropna(subset=["fire_ozone"])
+def _parts_by_day(rows: pd.DataFrame, labels: dict[str, str], most: int) -> tuple[str, str]:
+    """The largest fire part among the rows of each day, and which days are listed: those with the highest
+    readings when there are more than ``most``."""
+    known = rows.dropna(subset=["fire_ozone"])
     if known.empty:
         return NONE, ""
-    listed = known.groupby("date")["measured"].max().nlargest(MAX_DAYS_LISTED).index
-    which = "by day" if known["date"].nunique() <= MAX_DAYS_LISTED else f"on the {MAX_DAYS_LISTED} days with the highest readings"
+    listed = known.groupby("date")["measured"].max().nlargest(most).index
+    which = "by day" if known["date"].nunique() <= most else f"on the {counted(most, 'day') if most > 1 else 'day'} with the highest readings"
     kept = known[known["date"].isin(listed)]
     texts = []
     for index in kept.groupby("date")["fire_ozone"].idxmax():
@@ -234,7 +241,9 @@ async def _match_ozone(call: Call[MatchParams]) -> CapabilityResult:
     top_day = str(top["date"])
     top_size, top_where = _part(top, labels)
     largest = f"{top_size} on {_prose([top_day])} {top_where}"
-    parts, which = _parts_by_day(high, labels)
+    parts, which = _parts_by_day(high, labels, MAX_DAYS_LISTED)
+    low = frame[has_reading & ~frame["date"].isin(high_days)]
+    low_parts, low_which = _parts_by_day(low, labels, MAX_LOW_DAYS_LISTED)
     above_differences = high["difference"].dropna()
     low_days = _too_low(high)
     flagged_days, flagged = _flagged(high, call.handle("exceedances").parameters.get("event_flagged"), labels)
@@ -255,6 +264,8 @@ async def _match_ozone(call: Call[MatchParams]) -> CapabilityResult:
             disclosures.append(SOME_NOT_MODELLED.format(dates=_prose(partly)))
     else:
         disclosures = [NO_HIGH.format(read=readings_text)]
+    if low_parts != NONE:
+        disclosures.append(STAYED_BELOW.format(days=counted(low["date"].nunique(), "day"), which=low_which, parts=low_parts))
     disclosures += [LARGEST.format(largest=largest), _bias(differences, above_differences)]
     for template, count in (
         (NOT_COVERED, int((has_reading & ~has_model).sum())), (NO_READING, int((~has_reading & has_model).sum())),

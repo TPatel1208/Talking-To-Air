@@ -3,6 +3,23 @@ import unittest
 from pydantic import ValidationError
 
 
+class BuildArtifactReferenceRankedTests(unittest.TestCase):
+    def test_builds_a_ranked_artifact(self):
+        from tta_backend.services.artifact_registry import build_artifact_reference
+
+        payload = {
+            "chart_id": "c1", "type": "ranked", "title": "Ozone", "variable": "ozone", "units": "ppm",
+            "values": [0.09, 0.05], "dates": ["2023-06-07", "2023-06-01"],
+            "highlighted": [{"date": "2023-06-07", "value": 0.09, "position": 1}],
+            "reference": {"label": "99th percentile", "value": 0.08}, "metadata": {"source_handles": ["series_1"]},
+        }
+        ref = build_artifact_reference(payload)
+        self.assertEqual((ref.type, ref.metadata["day_count"], ref.metadata["event_days"]), ("ranked", 2, ["2023-06-07"]))
+        self.assertEqual(ref.metadata["reference"], {"label": "99th percentile", "value": 0.08})
+        with self.assertRaises(ValidationError):
+            build_artifact_reference({**payload, "values": []})
+
+
 class BuildArtifactReferenceMapTests(unittest.TestCase):
     def test_builds_a_map_artifact_from_a_heatmap_payload(self):
         from tta_backend.services.artifact_registry import build_artifact_reference

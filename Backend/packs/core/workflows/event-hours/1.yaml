@@ -1,0 +1,59 @@
+name: event-hours
+version: 1
+status: draft
+description: Chart hourly ozone and PM2.5 together at up to 4 named EPA AQS monitors for up to 31 days, in local standard time, to see when smoke or ozone arrived.
+examples:
+  - Show hourly ozone and PM2.5 at the Groton, Connecticut monitor from July 10 to 14, 2023.
+  - When did PM2.5 rise at the Newark monitors on June 7, 2023, and what did ozone do?
+
+inputs:
+  dates:    {type: date_range, ask: "Which dates?"}
+  # One of the two: monitor ids, or a place whose monitors are listed for the user to pick from.
+  monitors: {type: monitor_list, default: null}
+  area:     {type: area, default: null}
+
+steps:
+  - id: chosen
+    use: sources.monitors.choose
+    with: {pollutant: o3, also: pm25, monitors: $monitors, area: $area, limit: 4, start: $dates.start, end: $dates.end}
+  # Many ozone monitors have no hourly PM2.5, so each is optional and a missing one is a stated gap.
+  - id: ozone
+    use: sources.monitors.local_hours
+    required: false
+    with: {pollutant: o3, monitors: $chosen.monitor_ids, names: $chosen.names, start: $dates.start, end: $dates.end}
+  - id: particles
+    use: sources.monitors.local_hours
+    required: false
+    with: {pollutant: pm25, monitors: $chosen.monitor_ids, names: $chosen.names, start: $dates.start, end: $dates.end}
+  - id: neither
+    stop: insufficient_evidence
+    after: [ozone, particles]
+    when: not exists($ozone.handle) and not exists($particles.handle)
+    reason: No hourly ozone or PM2.5 could be read at {chosen.monitor_names} for these dates; the gaps say why for each.
+  - id: figure_both
+    use: render.timeseries
+    after: [neither]
+    when: exists($ozone.handle) and exists($particles.handle)
+    with: {series: [$ozone, $particles], title: $chosen.hourly_title}
+  - id: figure_ozone
+    use: render.timeseries
+    after: [neither]
+    when: exists($ozone.handle) and not exists($particles.handle)
+    with: {series: [$ozone], title: $chosen.hourly_title}
+  - id: figure_particles
+    use: render.timeseries
+    after: [neither]
+    when: exists($particles.handle) and not exists($ozone.handle)
+    with: {series: [$particles], title: $chosen.hourly_title}
+
+outputs:
+  findings:
+    - {name: highest_hourly_ozone, value: $ozone.summary.peaks, optional: true}
+    - {name: highest_hourly_pm25, value: $particles.summary.peaks, optional: true}
+  figures:
+    - {from: $figure_both, optional: true}
+    - {from: $figure_ozone, optional: true}
+    - {from: $figure_particles, optional: true}
+  data:
+    - {from: $ozone, optional: true}
+    - {from: $particles, optional: true}

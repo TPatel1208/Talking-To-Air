@@ -2,10 +2,11 @@
 
 A chart a harness run drew may render a handle the backend derived, which
 the data service cannot open, so these read nothing but the payload: a PNG of
-a heatmap from the grid the payload carries, of a time series from its lines
-and of a profile from its layers; CSV rows of a time series's lines and of a
-profile's layers, which the payload holds in full. Any other chart type has
-neither, and the functions say so by returning None.
+a heatmap from the grid the payload carries, of a time series from its lines,
+of a profile from its layers and of ranked days from its days; CSV rows of a
+time series's lines, of a profile's layers and of ranked days, which the
+payload holds in full. Any other chart type has neither, and the functions say
+so by returning None.
 """
 from __future__ import annotations
 
@@ -26,11 +27,12 @@ from matplotlib.figure import Figure
 from tta_backend.datasets.printing import quantity_name
 from tta_backend.services import overlay_store
 from tta_backend.services.export_service import ExportService
+from tta_backend.services.ranked_figure import draw_ranked
 from tta_backend.utils.csv_cells import safe_cell
 
 # Chart types each function can draw or tabulate from the payload.
-FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile", "satellite_image", "weather_chart"})
-ROW_TYPES = frozenset({"timeseries", "profile"})
+FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile", "ranked", "satellite_image", "weather_chart"})
+ROW_TYPES = frozenset({"timeseries", "profile", "ranked"})
 # A time series line with at most this many points marks each one.
 MARKED_POINTS = 60
 
@@ -203,6 +205,26 @@ def _timeseries(payload: dict[str, Any]) -> bytes | None:
     return None if fig is None else _png(fig)
 
 
+def _ranked(payload: dict[str, Any]) -> bytes | None:
+    fig = draw_ranked(payload, 10, 5.5)
+    if fig is None:
+        return None
+    output = io.BytesIO()
+    fig.savefig(output, format="png")
+    return output.getvalue()
+
+
+def _ranked_rows(payload: dict[str, Any]) -> list[list[Any]]:
+    """One row per day, highest first; days of equal value share a rank."""
+    values, dates = payload.get("values") or [], payload.get("dates") or []
+    events = {day.get("date") for day in payload.get("highlighted") or []}
+    first = {value: rank for rank, value in reversed(list(enumerate(values, start=1)))}
+    rows: list[list[Any]] = [["rank", "date", "value", "units", "event day"]]
+    for date, value in zip(dates, values, strict=True):
+        rows.append([first[value], date, value, payload.get("units") or "", "yes" if date in events else "no"])
+    return rows
+
+
 def stored_picture(payload: Mapping[str, Any]) -> bytes | None:
     """The PNG a chart carries as its ``image``, or None when it holds none."""
     image = payload.get("image")
@@ -219,6 +241,8 @@ async def figure_png(payload: dict[str, Any]) -> bytes | None:
         return await asyncio.to_thread(_heatmap, payload)
     if chart_type == "timeseries":
         return await asyncio.to_thread(_timeseries, payload)
+    if chart_type == "ranked":
+        return await asyncio.to_thread(_ranked, payload)
     if chart_type == "profile" and payload.get("export"):
         return await _PROFILES.build_chart_png(payload, {})
     if chart_type == "weather_chart":
@@ -239,6 +263,8 @@ async def chart_rows(payload: dict[str, Any]) -> list[list[Any]] | None:
         return rows
     if chart_type == "profile" and payload.get("export"):
         return [row async for row in _PROFILES.iter_chart_csv_rows(payload, {})]
+    if chart_type == "ranked":
+        return _ranked_rows(payload)
     return None
 
 

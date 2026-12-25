@@ -1,0 +1,51 @@
+name: monitor-history
+version: 1
+status: draft
+description: Show how unusual chosen days were at one EPA AQS monitor, as percentiles among five years of season days and ranks within the year, with a five-year chart and a ranked chart. For exceptional event questions.
+examples:
+  - How unusual was ozone at the Groton, Connecticut monitor on July 12, 2023 compared with the last five years?
+  - Were the June 6 to 8, 2023 PM2.5 readings in Newark above the 99th percentile?
+
+inputs:
+  days:        {type: date_list, ask: "Which days?"}
+  year:        {type: number, min: 1984, max: 2100, ask: "Which year should the five years end with?"}
+  pollutant:   {type: choice, options: [o3, pm25], default: o3}
+  # One of the two: a monitor id, or a place whose monitors are listed for the user to pick from.
+  monitor:     {type: monitor, default: null}
+  area:        {type: area, default: null}
+  # The season's first and last month; absent uses the state's ozone season, and the whole year for PM2.5.
+  first_month: {type: number, min: 1, max: 12, default: null}
+  last_month:  {type: number, min: 1, max: 12, default: null}
+
+steps:
+  - id: chosen
+    use: sources.monitors.choose
+    with: {pollutant: $pollutant, monitor: $monitor, area: $area, limit: 1, year: $year, years: 5, days: $days}
+  - id: readings
+    use: sources.monitors.site_days
+    with: {pollutant: $pollutant, monitors: $chosen.monitor_ids, names: $chosen.names, start: $chosen.start, end: $chosen.end}
+  - id: season
+    use: operations.season_days
+    with: {readings: $readings, pollutant: $pollutant, first_month: $first_month, last_month: $last_month, subject: $chosen.monitor_names}
+  - id: ranks
+    use: operations.day_ranks
+    with: {readings: $readings, season: $season, days: $days, first_year: $chosen.start, last_year: $chosen.end}
+  - id: figure_ranked
+    use: render.ranked
+    with: {series: $season, days: $days, reference: $ranks.p99, period: $season.label, subject: $chosen.monitor_names}
+  - id: figure_years
+    use: render.timeseries
+    with: {series: [$season], title: $season.title}
+  - id: figure_table
+    use: render.table
+    with: {table: $ranks}
+
+outputs:
+  findings:
+    - {name: percentile_99, value: $ranks.summary.percentile_99, where: $chosen.monitor_names}
+    - {name: days_above_the_99th_percentile, value: $ranks.summary.above_99th, where: $chosen.monitor_names}
+    - {name: days_among_the_4_highest_of_their_year, value: $ranks.summary.among_four_highest, where: $chosen.monitor_names}
+    - {name: each_day, value: $ranks.summary.day_values, where: $chosen.monitor_names}
+    - {name: season_days_compared, value: $ranks.summary.season_days, unit: days, where: $chosen.monitor_names}
+  figures: [$figure_table, $figure_ranked, $figure_years]
+  data: [$ranks, $season, $readings]

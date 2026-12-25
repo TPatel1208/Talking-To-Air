@@ -44,6 +44,16 @@ def daily_peaks_grid(da: xr.DataArray) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=GRID_PEAK_COLUMNS)
 
 
+def daily_line_means(frame: pd.DataFrame) -> pd.DataFrame:
+    """One row per day with a valid value: the mean over the lines of each line's own mean that day, so each line
+    counts the same, and how many lines it is of."""
+    valid = frame[np.isfinite(frame["value"].astype(float))]
+    dates = pd.to_datetime(valid["time"], utc=True).dt.strftime("%Y-%m-%d").rename("date")
+    per_line = valid.groupby([dates, "series"])["value"].mean()
+    days = per_line.groupby("date").agg(value="mean", lines="size").reset_index()
+    return days.assign(time=days["date"], series="mean of the lines")[[*SERIES_PEAK_COLUMNS, "lines"]]
+
+
 def daily_peaks_series(frame: pd.DataFrame) -> pd.DataFrame:
     """One row per day with a valid value: the highest reading across every line,
     its time, and the line it belongs to. Days are UTC dates."""

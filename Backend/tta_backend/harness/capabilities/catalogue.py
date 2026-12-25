@@ -2,16 +2,40 @@
 from __future__ import annotations
 
 from tta_backend.harness.capabilities import explain
-from tta_backend.harness.capabilities.operations import compare, days, events, fire_days, fire_ozone, pair, profile, ratio, reduce, wind
+from tta_backend.harness.capabilities.operations import (
+    chosen_days,
+    compare,
+    days,
+    design_values,
+    event_history,
+    events,
+    fire_days,
+    fire_ozone,
+    pair,
+    profile,
+    ratio,
+    reduce,
+    wind,
+)
 from tta_backend.harness.capabilities.operations import group as operations_group
 from tta_backend.harness.capabilities.registry import CapabilityRegistry
-from tta_backend.harness.capabilities.render import maps, monitor_map, polygon_map, profiles, tables, timeseries, upper_air
+from tta_backend.harness.capabilities.render import (
+    maps,
+    monitor_map,
+    polygon_map,
+    profiles,
+    ranked,
+    tables,
+    timeseries,
+    upper_air,
+)
 from tta_backend.harness.capabilities.render import group as render_group
 from tta_backend.harness.capabilities.sources import (
     airnow,
     airnow_weather,
     areas,
     ember,
+    event_monitors,
     fires,
     hrrr,
     imagery,
@@ -51,6 +75,7 @@ def build_registry() -> CapabilityRegistry:
         areas.CAPABILITIES,
         satellite.CAPABILITIES,
         monitors.CAPABILITIES,
+        event_monitors.CAPABILITIES,
         airnow.CAPABILITIES,
         smoke.CAPABILITIES,
         fires.CAPABILITIES,
@@ -67,8 +92,11 @@ def build_registry() -> CapabilityRegistry:
         ratio.CAPABILITIES,
         days.CAPABILITIES,
         events.CAPABILITIES,
+        chosen_days.CAPABILITIES,
         pair.CAPABILITIES,
         fire_days.CAPABILITIES,
+        design_values.CAPABILITIES,
+        event_history.CAPABILITIES,
         fire_ozone.CAPABILITIES,
         profile.CAPABILITIES,
         wind.CAPABILITIES,
@@ -77,6 +105,7 @@ def build_registry() -> CapabilityRegistry:
         polygon_map.CAPABILITIES,
         timeseries.CAPABILITIES,
         profiles.CAPABILITIES,
+        ranked.CAPABILITIES,
         tables.CAPABILITIES,
         upper_air.CAPABILITIES,
         explain.CAPABILITIES,

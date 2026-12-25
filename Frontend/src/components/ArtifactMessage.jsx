@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { sortArtifactRows } from '../utils/artifactTable'
 import { apiFetch } from '../utils/apiFetch.js'
-import { formatUnits } from '../utils/displayFormat.js'
+import { formatStatValue, formatUnits } from '../utils/displayFormat.js'
 import SciText from './SciText.jsx'
 import { API_BASE } from '../config.js'
 
@@ -14,7 +14,7 @@ function formatCell(value) {
   return String(value)
 }
 
-const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series' }
+const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', ranked: 'Ranked days' }
 
 function TypeBadge({ type }) {
   return (
@@ -90,6 +90,21 @@ function ProfileArtifactCard({ artifact }) {
         value={meta.vertical_axis && `${meta.vertical_axis}${meta.vertical_units ? ` (${formatUnits(meta.vertical_units)})` : ''}`}
       />
       <MetaRow label="Layer order" value={meta.layer_order} />
+      <MetaRow label="Source handles" value={meta.source_handles?.join(', ')} />
+    </CardShell>
+  )
+}
+
+function RankedArtifactCard({ artifact }) {
+  const meta = artifact.metadata || {}
+  const reference = meta.reference
+  return (
+    <CardShell artifact={artifact}>
+      <MetaRow label="Variable" value={meta.variable} />
+      <MetaRow label="Units" value={formatUnits(meta.units)} />
+      <MetaRow label="Days ranked" value={meta.day_count} />
+      <MetaRow label="Event days" value={meta.event_days?.join(', ')} />
+      <MetaRow label={reference?.label || 'Reference'} value={reference ? formatStatValue(reference.value, meta.units) : null} />
       <MetaRow label="Source handles" value={meta.source_handles?.join(', ')} />
     </CardShell>
   )
@@ -293,6 +308,7 @@ export default function ArtifactMessage({ artifact }) {
     case 'comparison': return <ComparisonArtifactCard artifact={artifact} />
     case 'timeseries': return <TimeseriesArtifactCard artifact={artifact} />
     case 'profile': return <ProfileArtifactCard artifact={artifact} />
+    case 'ranked': return <RankedArtifactCard artifact={artifact} />
     default: return null
   }
 }

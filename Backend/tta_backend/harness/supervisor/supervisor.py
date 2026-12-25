@@ -85,6 +85,7 @@ from tta_backend.harness.supervisor.answer import (
     appended,
     clean_prose,
     data_sources,
+    findings_text,
     result_view,
     sources_line,
     unmatched_numbers,
@@ -123,6 +124,9 @@ LIMIT_WORDING = "This answer stopped at the limit of {limit} model calls for one
 FAILED_WORDING = "The language model could not be reached, so this answer was not finished; what had already run is kept."
 INTERNAL_WORDING = "The answer stopped on an internal error; what had already run is kept."
 BLANK_WORDING = "No answer was written for this message. Send it again, or ask it another way."
+BLANK_WITH_FINDINGS = (
+    "The model wrote no answer for this message. This is what its steps found, which may not cover everything you asked:"
+)
 WRITE_NOW = "Your last reply was empty. Write the answer to the user's message now, saying plainly what could not be done."
 UNFINISHED_CALL = "This call did not finish."
 TOOL_LIMIT = "The limit of {limit} tool calls for this turn is reached, so this call was not run. Answer from what you have."
@@ -147,7 +151,7 @@ class SupervisorLimits:
     """Per-turn budgets and the history sizes past which context is cut down."""
 
     model_calls: int = 6
-    tool_calls: int = 4
+    tool_calls: int = 8
     # Nothing else edits older messages: any change to them makes the prompt cache miss from there on.
     # Sizes of the saved messages alone. The gap between the two is what the
     # conversation can grow by before older messages are replaced again, which
@@ -737,7 +741,8 @@ class Supervisor:
             await asyncio.shield(tools.close())
             raise
         if wording is None and not clean_prose(prose).strip() and not any(r.question for r in tools.results):
-            wording = BLANK_WORDING
+            found = findings_text([*tools.results, *tools.recalled])
+            wording = f"{BLANK_WITH_FINDINGS}\n\n{found}" if found else BLANK_WORDING
         unmatched = unmatched_numbers(prose, [*tools.results, *tools.recalled], message)
         if unmatched:
             await self._record_numbers(tools, unmatched)

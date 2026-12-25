@@ -187,6 +187,11 @@ def masking_of(record: HandleRecord) -> JsonValue:
     return record.descriptor.masking
 
 
+def valid_days(frame: pd.DataFrame) -> pd.Series:
+    """Which daily readings had enough hours measured to count; all of them when the series does not say."""
+    return frame["valid"].astype(bool) if "valid" in frame else pd.Series(True, index=frame.index)
+
+
 def derived(source: HandleRecord, summary: str, **fields: Any) -> Descriptor:
     """A descriptor that carries ``source``'s quantity, unit, product, region,
     period and masking unless ``fields`` replaces them."""

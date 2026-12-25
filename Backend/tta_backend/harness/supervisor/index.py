@@ -42,7 +42,8 @@ _FORMATS = {
         "out when maps is daily, as each map's day is added. Give one whenever the figure goes in a document."
     ),
     "number": "number: a plain number.",
-    "monitor": "monitor: a monitor id from the session ledger.",
+    "monitor": "monitor: a monitor id from the user or the session ledger, like 09-011-0124; never guess one, give the area instead.",
+    "monitor_list": "monitor_list: a list of monitor ids, under the same rule.",
 }
 
 

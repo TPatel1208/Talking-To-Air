@@ -22,9 +22,10 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from tta_backend.datasets.printing import printed_finding
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.registry import HandleRegistry
-from tta_backend.harness.results import Result
+from tta_backend.harness.results import Result, cautions
 from tta_backend.harness.run_context import source_name
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ _NO_SOURCES = frozenset({"failed", "cancelled"})
 _MAX_ANCESTORS = 200
 _OPTION_CHARS = 80
 _MAX_UNMATCHED = 20
+_MAX_LISTED_FINDINGS = 15
+MORE_FINDINGS = "- and {count} more, in the results"
 
 
 def _line(text: str) -> str:
@@ -88,6 +91,8 @@ def view_of(result: Result) -> dict[str, Any]:
         view["question"] = result.question
     if result.interpretation is not None:
         view["interpretation"] = result.interpretation
+    if limits := cautions(result.disclosures):
+        view["answer_must_agree_with"] = limits
     if result.followups:
         view["followups"] = list(result.followups)
     if result.documents:
@@ -99,7 +104,7 @@ def result_view(result: Result) -> str:
     """What the supervisor's model sees of a result: status, mode label,
     findings, handles, chart references, the fixed reason or question,
     interpretation, follow-ups and the ids of documents it wrote. Disclosures and gaps are left out, since
-    code appends them to the answer."""
+    code appends them to the answer, except the cautions, which the answer must agree with."""
     return dumps(view_of(result))
 
 
@@ -234,6 +239,23 @@ def _question_lines(question: dict[str, Any]) -> list[str]:
 def unavailable_wording(connector: str) -> str:
     """The fixed wording of work refused because ``connector``'s service is down."""
     return UNAVAILABLE.format(source=source_name(connector))
+
+
+def findings_text(results: Sequence[Result]) -> str:
+    """What the results established, written by code for a turn whose model wrote nothing: each summary, then each
+    finding once. Empty when no result has either."""
+    summaries = dict.fromkeys(_line(r.interpretation) for r in results if r.interpretation)
+    findings: dict[str, None] = {}
+    for result in results:
+        for f in result.findings:
+            of = ", ".join(part for part in (f.region, f.period) if part)
+            value = printed_finding(f.value, f.unit)
+            findings[f"- {_line(f.name.replace('_', ' '))}{f' ({_line(of)})' if of else ''}: {_line(value)}"] = None
+    listed = list(findings)[:_MAX_LISTED_FINDINGS]
+    left = len(findings) - len(listed)
+    if left:
+        listed.append(MORE_FINDINGS.format(count=left))
+    return "\n\n".join(part for part in (*summaries, "\n".join(listed)) if part)
 
 
 def appended(results: Sequence[Result], unavailable: Sequence[str] = ()) -> str:

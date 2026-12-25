@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path'
 // the source.
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
-const PLOTLY_LAYOUT_FILES = ['components/ChartMessage.jsx', 'utils/verticalProfile.js']
+const PLOTLY_LAYOUT_FILES = ['components/ChartMessage.jsx', 'utils/verticalProfile.js', 'utils/rankedDays.js']
 
 test('no plotly layout passes a bare string as a title', () => {
   for (const file of PLOTLY_LAYOUT_FILES) {

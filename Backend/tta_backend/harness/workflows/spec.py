@@ -84,7 +84,7 @@ from tta_backend.harness.workflows.expressions import (
 if TYPE_CHECKING:
     from tta_backend.harness.capabilities.registry import CapabilityRegistry
 
-InputType = Literal["quantity", "area", "date", "date_range", "date_list", "monitor", "choice", "number", "text", "handle"]
+InputType = Literal["quantity", "area", "date", "date_range", "date_list", "monitor", "monitor_list", "choice", "number", "text", "handle"]
 StepKind = Literal["use", "ask", "agent", "workflow", "stop"]
 StopStatus = Literal["insufficient_evidence", "failed"]
 SpecStatus = Literal["draft", "validated"]
@@ -259,6 +259,8 @@ class Input(_Model):
         elif self.type == "date_list":
             if not (isinstance(value, list) and value and all(_is_date(v) for v in value)):
                 raise ValueError("the default of a date_list input is a non-empty list of ISO dates")
+        elif self.type == "monitor_list":
+            raise ValueError("a monitor_list input has no default other than null")
         elif self.type == "monitor" and not isinstance(value, str):
             raise ValueError("the default of a monitor input is a monitor id")
 

@@ -115,6 +115,7 @@ MODEL_BUDGET = (
 TOOL_BUDGET = (
     "The exploration reached its limit of {limit} tool calls before it finished; what it found so far is kept."
 )
+SUMMED_UP = "The exploration reached its limit of calls and summed up what it had found, so parts of it may be missing."
 UNKNOWN_HANDLE = "This exploration was given a handle that does not exist."
 INPUTS_UNRECORDABLE = "This exploration's inputs are too large to record."
 INTERNAL_REASON = "The exploration stopped on an internal error."
@@ -356,7 +357,7 @@ class _Task:
         inputs = self.state.inputs()
         start_notes = notes_in_play(self.notes, inputs)
         self.state.shown_notes.update(note.id for note in start_notes)
-        guard = AnswerGuard(self.state)
+        guard = AnswerGuard(self.state, self.limits.model_calls)
         offered, groups = self._offered()
         tools = capability_tools(offered, caller)
         used = self.answered.used if self.answered is not None else frozenset()
@@ -399,6 +400,8 @@ class _Task:
             logger.warning("every model failed in exploration run %s: %s", self.env.run_id, type(exc).__name__)
             category, wording = failures.MODEL_FAILED
             return outcome("failed", category=category, reason=wording.format(name=TASK_NAME))
+        if guard.closed:
+            return self._incomplete(outcome, guard, SUMMED_UP)
         answer = accepted(guard.attempts) or salvage(guard.attempts, self.state)
         if answer is None:
             category, wording = failures.MODEL_ANSWER_INVALID
@@ -406,7 +409,7 @@ class _Task:
         return outcome("done", answer=answer)
 
     def _incomplete(self, outcome: Callable[..., _Outcome], guard: AnswerGuard, reason: str) -> _Outcome:
-        answer = salvage(guard.attempts, self.state)
+        answer = accepted(guard.attempts) or salvage(guard.attempts, self.state)
         findings = answer.findings if answer is not None and answer.findings else _scalar_findings(self.state)
         return outcome("incomplete", reason=reason, answer=answer, findings=findings)
 

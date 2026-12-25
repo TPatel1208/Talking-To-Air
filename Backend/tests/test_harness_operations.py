@@ -454,6 +454,33 @@ class DailyPeakTests(OperationsCase):
         self.assertEqual(result.summary["max_location"], "a")
         self.assertEqual(result.values["dates"], ["2024-06-01", "2024-06-02"])
 
+    async def test_the_worst_and_cleanest_days_come_in_order_with_their_values(self):
+        values = [8.0, 42.0, 3.0, 12.5, 3.0, 26.4, 5.0, 9.0, 10.0, 11.0, 7.0, 6.0]
+        frame = pd.DataFrame({
+            "time": [f"2024-01-{day:02d}T00Z" for day in range(1, 13)] * 2, "value": values + [1.0] * 12,
+            "series": ["a"] * 12 + ["b"] * 12,
+        })
+        result = await invoke(self.env, events.daily_peak, {"data": await self.series(frame)})
+        self.assertEqual(result.values["highest_days"][:3], ["2024-01-02=42.0", "2024-01-06=26.4", "2024-01-04=12.5"])
+        self.assertEqual(result.values["lowest_days"][:3], ["2024-01-03=3.0", "2024-01-05=3.0", "2024-01-07=5.0"])
+        self.assertEqual((len(result.values["highest_days"]), len(result.values["lowest_days"])), (10, 10))
+        self.assert_bounded(result)
+
+    async def test_ranking_by_the_mean_of_the_lines_differs_from_the_highest_and_says_which(self):
+        frame = pd.DataFrame({
+            "time": ["2024-01-01", "2024-01-02", "2024-01-03"] * 2, "value": [40.0, 25.0, 2.0, 2.0, 24.0, np.nan],
+            "series": ["a"] * 3 + ["b"] * 3,
+        })
+        data = await self.series(frame)
+        highest = await invoke(self.env, events.daily_peak, {"data": data})
+        self.assertEqual(highest.values["highest_days"][0], "2024-01-01=40.0")
+        self.assertIn("the highest of its 2 lines", highest.disclosures[0])
+        mean = await invoke(self.env, events.daily_peak, {"data": data, "across": "mean"})
+        self.assertEqual(mean.values["highest_days"], ["2024-01-02=24.5", "2024-01-01=21.0", "2024-01-03=2.0"])
+        self.assertIn("1 day had fewer than 2 lines", mean.disclosures[1])
+        failure = await self.refusal(events.daily_peak, {"data": await self.grid(cube(np.ones((3, 2, 3)), THREE_DAYS)), "across": "mean"})
+        self.assertEqual(failure.result, {"refusal": "mean_of_grid"})
+
     async def test_a_grid_without_time_is_refused(self):
         failure = await self.refusal(events.daily_peak, {"data": await self.grid(flat(np.ones((2, 3))))})
         self.assertEqual(failure.result, {"refusal": "no_time_axis"})

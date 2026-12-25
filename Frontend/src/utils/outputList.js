@@ -5,7 +5,7 @@ import { compactDateRange } from './displayFormat.js'
 import { updatedLabel } from './documentView.js'
 import { isGroundMapArtifact } from './groundMap.js'
 
-const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', table: 'Table' }
+const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series', ranked: 'Ranked days', table: 'Table' }
 
 function chartKey(chart) {
   return chart?.chart_id ?? chart?.id ?? null
@@ -49,6 +49,7 @@ export function outputsOf(messages) {
 
 function chartTag(chart) {
   const type = String(chart.chart_type ?? chart.type ?? '').toLowerCase()
+  if (type === 'ranked') return 'Ranked days'
   if (type === 'satellite_image') return 'Satellite image'
   if (type === 'weather_chart') return 'Weather chart'
   if (type.includes('compar')) return 'Comparison'

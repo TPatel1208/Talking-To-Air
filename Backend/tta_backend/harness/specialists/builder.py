@@ -45,9 +45,10 @@ from tta_backend.harness.specialists.task import ExploreLimits
 class ToolCallBudget(AgentMiddleware[Any, Any, Any]):
     """At most ``limit`` capability tool calls per run; build one per run.
 
-    After each model turn it counts the turn's tool calls and raises
-    ``ToolCallLimitExceededError`` before any of them runs when they would go
-    over the limit. A turn that answers is not counted: the answer is not a
+    After each model turn it counts the turn's tool calls. The first turn that
+    would go over the limit sets ``overflowed``, on which the guard runs none of
+    its calls and asks for the answer; a second raises
+    ``ToolCallLimitExceededError``. A turn that answers is not counted: the answer is not a
     tool call, and the guard runs none of the turn's other calls. Nor is adding
     sources, which runs no capability.
     """
@@ -58,6 +59,7 @@ class ToolCallBudget(AgentMiddleware[Any, Any, Any]):
             raise ValueError("limit is at least 1")
         self._limit = limit
         self._count = 0
+        self.overflowed = False
 
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         messages = state.get("messages") or []
@@ -65,6 +67,9 @@ class ToolCallBudget(AgentMiddleware[Any, Any, Any]):
         if last is None or any(call["name"] == ANSWER_TOOL for call in last.tool_calls):
             return None
         wanted = self._count + sum(call["name"] != ADD_SOURCES for call in last.tool_calls)
+        if wanted > self._limit and not self.overflowed:
+            self.overflowed = True
+            return None
         if wanted > self._limit:
             raise ToolCallLimitExceededError(
                 thread_count=wanted, run_count=wanted, thread_limit=None, run_limit=self._limit,
@@ -94,13 +99,15 @@ def build_specialist(
     backoff: Backoff = DEFAULT_BACKOFF,
 ) -> Specialist:
     meter = UsageMeter(choice)
+    budget = ToolCallBudget(limits.tool_calls)
+    guard.tools_spent = lambda: budget.overflowed
     middleware = [
         *resilience_middleware(choice, max_retries=max_retries, backoff=backoff),
         meter,
         *([selection] if selection is not None else []),
         guard,
         ModelCallLimitMiddleware(run_limit=limits.model_calls, exit_behavior="error"),
-        ToolCallBudget(limits.tool_calls),
+        budget,
     ]
     agent = create_agent(
         choice.model,

@@ -1,0 +1,56 @@
+name: design-value-exclusion
+version: 1
+status: draft
+description: Work out ozone design values at up to 4 EPA AQS monitors, with and without chosen days such as wildfire smoke days, and the critical value that would still meet the 2015 standard. For exceptional event questions.
+examples:
+  - What would Groton's 2023 ozone design value be without the smoke days of June 30 and July 1, 2023?
+  - Which 2023 days would have to be excluded for the Cornwall, Connecticut monitor to meet the ozone standard?
+  - What is the 2024 ozone design value at monitor 34-003-0010?
+
+inputs:
+  year:     {type: number, min: 1982, max: 2100, ask: "Which year should the three-year design value end with?"}
+  # One of the two: monitor ids, or a place whose monitors are listed for the user to pick from.
+  monitors: {type: monitor_list, default: null}
+  area:     {type: area, default: null}
+  # Days to leave out; absent gives the design and critical values as they stand.
+  days:     {type: date_list, default: null}
+
+steps:
+  - id: chosen
+    use: sources.monitors.choose
+    with: {pollutant: o3, monitors: $monitors, area: $area, limit: 4, year: $year, years: 3, days: $days}
+  - id: readings
+    use: sources.monitors.site_days
+    with: {pollutant: o3, monitors: $chosen.monitor_ids, names: $chosen.names, start: $chosen.start, end: $chosen.end}
+  - id: published
+    use: sources.monitors.annual_highs
+    with: {monitors: $chosen.monitor_ids, names: $chosen.names, start: $chosen.start, end: $chosen.end}
+  - id: values
+    use: operations.design_values
+    with: {readings: $readings, published: $published, names: $chosen.names, year: $year, without: $days}
+  - id: figure_values
+    use: render.table
+    with: {table: $values}
+  - id: each_day
+    use: operations.design_value_days
+    when: exists($days)
+    with: {readings: $readings, published: $published, names: $chosen.names, year: $year, without: $days}
+  - id: figure_days
+    use: render.table
+    with: {table: $each_day}
+
+outputs:
+  findings:
+    - {name: design_values, value: $values.summary.design_values, unit: ppm}
+    - {name: design_values_without_the_days, value: $values.summary.without_days, unit: ppm, optional: true}
+    - {name: design_values_without_days_epa_agreed_to_exclude, value: $values.summary.without_agreed_days, unit: ppm, optional: true}
+    - {name: monitors_brought_to_the_standard, value: $values.summary.brought_to_standard, optional: true}
+    - {name: critical_4th_highs, value: $values.summary.critical_values, unit: ppm, optional: true}
+  figures:
+    - $figure_values
+    - {from: $figure_days, optional: true}
+  data:
+    - $values
+    - {from: $each_day, optional: true}
+    - $readings
+    - $published

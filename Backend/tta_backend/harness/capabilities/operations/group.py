@@ -5,7 +5,8 @@ from tta_backend.harness.capabilities.registry import Group
 
 GROUP = Group(
     name="operations",
-    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, HCHO/NO2 ratio, peaks, thresholds, monitor pairing, mean wind.",
+    description="Compute on handles you already have: reduce over time or area, statistics, per-line summaries, differences, HCHO/NO2 ratio, peaks, "
+    "averages over chosen days, thresholds, monitor pairing, mean wind.",
     notes=(
         "Every operation takes handle ids and returns a new handle with a small summary; it never retrieves data. "
         "aggregate_time turns a grid with a time axis into one map (mean, median, max, min or std per cell). "
@@ -23,7 +24,13 @@ GROUP = Group(
         "hours=midday keeps early-afternoon scans; classes are given only for a threshold set you name. "
         "line_summary gives a table of one row per line of a series, such as one per monitor: its minimum, mean "
         "and maximum, with each day's value as a column for a daily series of up to a month. "
-        "daily_peak lists each day's highest value, when and where. threshold lists what is above a level you give "
+        "daily_peak lists each day's highest value, when and where; use it to find the worst or cleanest days, which "
+        "highest_days and lowest_days give in order as date=value; for a whole city or region from "
+        "several monitors use across=mean, and say which was used. average_days averages any hourly or daily data over days you name, such as the worst days, and over other "
+        "days to compare with, in one call: use it to ask what weather went with high days. Its days are local, as "
+        "monitors' days are, so fetch hourly data for one UTC day more on each side; for wind give the speed series "
+        "with its direction; mixing height is best compared over afternoon hours (start_hour and end_hour). "
+        "threshold lists what is above a level you give "
         "(compared as given) or a pollutant's NAAQS level (values truncated to the reporting precision first, as "
         "for the AQI); it does not compute the standard's form. "
         "pair_with_monitors takes a satellite grid, daily ground readings and the monitors' locations (from "

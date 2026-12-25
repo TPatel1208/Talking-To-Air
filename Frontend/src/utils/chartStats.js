@@ -14,6 +14,12 @@ export function computeChartStats(chart) {
     return statsFromValues(chart.values || [], chart.units, 'series')
   }
 
+  // A ranking leaves out days without a value, so it cannot say what share had one.
+  if (chart.type === 'ranked') {
+    const stats = statsFromValues(chart.values || [], chart.units, 'days')
+    return stats && { ...stats, validPct: null }
+  }
+
   return null
 }
 

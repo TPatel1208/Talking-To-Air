@@ -9,6 +9,7 @@ from tta_backend.models.artifact import (
     ComparisonArtifactMetadata,
     MapArtifactMetadata,
     ProfileArtifactMetadata,
+    RankedArtifactMetadata,
     TimeseriesArtifactMetadata,
 )
 
@@ -22,6 +23,7 @@ _RENDER_TYPE_TO_ARTIFACT_TYPE = {
     "heatmap_multi": "comparison",
     "timeseries": "timeseries",
     "profile": "profile",
+    "ranked": "ranked",
 }
 
 
@@ -92,6 +94,15 @@ def _build_metadata(artifact_type: str, payload: dict[str, Any]) -> BaseModel:
             "layer_order": payload.get("layer_order", "unknown"),
             "source_handles": source_handles,
             "masking": payload.get("masking"),
+        })
+    if artifact_type == "ranked":
+        return RankedArtifactMetadata.model_validate({
+            "variable": payload.get("variable"),
+            "units": payload.get("units"),
+            "day_count": len(payload.get("values") or []),
+            "event_days": [day.get("date") for day in payload.get("highlighted") or []],
+            "reference": payload.get("reference"),
+            "source_handles": source_handles,
         })
     series = (payload.get("metadata") or {}).get("series") or [{
         "label": payload.get("title"),

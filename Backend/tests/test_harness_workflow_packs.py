@@ -37,6 +37,11 @@ ORDERS: dict[str, tuple[str, ...]] = {
     "satellite-image": ("image",),
     "spc-upper-air-chart": ("chart",),
     "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
+    "design-value-exclusion": ("chosen", "readings", "published", "values", "figure_values", "each_day", "figure_days"),
+    "monitor-history": ("chosen", "readings", "season", "ranks", "figure_ranked", "figure_years", "figure_table"),
+    "event-hours": (
+        "chosen", "ozone", "particles", "neither", "figure_both", "figure_ozone", "figure_particles",
+    ),
     "fire-ozone-evidence": (
         "find", "modelled", "readings", "exceedances", "matched", "figure_table", "fire_part", "figure_map",
     ),
@@ -57,6 +62,9 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "satellite-image": frozenset(),
     "spc-upper-air-chart": frozenset(),
     "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
+    "design-value-exclusion": frozenset({"epa_aqs"}),
+    "monitor-history": frozenset({"epa_aqs"}),
+    "event-hours": frozenset({"epa_aqs"}),
     "fire-ozone-evidence": frozenset({"epa_aqs"}),
     "upper-air-map": frozenset({"firms"}),
 }
@@ -135,6 +143,28 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
             "busiest_fires_not_above", "busiest_fire_day",
         }),
         "values": frozenset({"pollutant"}),
+    },
+    "operations.design_values": {
+        "summary": frozenset({"monitors", "design_values", "critical_values", "without_days", "without_agreed_days", "brought_to_standard"}),
+        "values": frozenset({"has_days"}),
+    },
+    "operations.season_days": {
+        "summary": frozenset({"days", "season", "years"}),
+        "values": frozenset({"label", "title"}),
+    },
+    "operations.day_ranks": {
+        "summary": frozenset({"percentile_99", "season_days", "days_with_readings", "above_99th", "among_four_highest", "day_values"}),
+        "values": frozenset({"p99"}),
+    },
+    "sources.monitors.choose": {
+        "summary": frozenset({"monitors"}),
+        "values": frozenset({"monitor_ids", "names", "start", "end", "monitor_names", "hourly_title"}),
+    },
+    "sources.monitors.site_days": {
+        "summary": frozenset({"monitors", "values", "min", "max", "mean"}),
+    },
+    "sources.monitors.local_hours": {
+        "summary": frozenset({"monitors", "hours", "peaks", "min", "max", "mean"}),
     },
     "operations.match_fire_ozone": {
         "summary": frozenset({

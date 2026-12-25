@@ -10,12 +10,16 @@ from tta_backend.harness.specialists.bundles import BUNDLES, Bundle, UnknownBund
 # Capabilities deliberately in no bundle.
 UNREACHABLE: frozenset[str] = frozenset({
     "operations.check_comparison_days", "operations.match_fire_days", "operations.match_fire_ozone",
-    "operations.select_comparison_days", "sources.monitors.choose_network",
+    "operations.select_comparison_days",
+    "operations.day_ranks", "operations.design_value_days", "operations.design_values", "operations.season_days",
+    "render.ranked", "sources.monitors.annual_highs", "sources.monitors.choose", "sources.monitors.choose_network",
+    "sources.monitors.local_hours", "sources.monitors.site_days",
 })
 
 SNAPSHOT = {
     "analyse": [
         "operations.aggregate_time",
+        "operations.average_days",
         "operations.daily_peak",
         "operations.difference",
         "operations.line_summary",
@@ -71,6 +75,7 @@ SNAPSHOT = {
         "explain.lineage",
         "explain.reliability",
         "operations.aggregate_time",
+        "operations.average_days",
         "operations.daily_peak",
         "operations.difference",
         "operations.line_summary",

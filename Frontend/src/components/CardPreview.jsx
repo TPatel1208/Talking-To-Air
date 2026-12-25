@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { cardPreview } from '../utils/cardPreview.js'
+import { DAY_COLOUR, EVENT_COLOUR } from '../utils/rankedDays.js'
 import { loadThumbnail } from '../utils/thumbnailSource.js'
 import { apiFetch } from '../utils/apiFetch.js'
 import { API_BASE } from '../config.js'
@@ -25,6 +26,7 @@ const ICON_PATHS = {
   ),
   timeseries: <path d="M3 3v18h18M7 15l4-5 3 3 5-7" />,
   profile: <path d="M4 3v18M4 21h16M10 20c1-4 6-5 5-9s-5-5-3-8" />,
+  ranked: <path d="M3 3v18h18M8 7h.01M10 12h.01M14 15h.01M19 17h.01" />,
   table: (
     <>
       <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -53,6 +55,17 @@ function Curve({ path }) {
   )
 }
 
+function RankedDots({ days, events }) {
+  return (
+    <svg width={SIZE} height={SIZE} viewBox="0 0 40 40" aria-hidden="true">
+      {days.map(({ x, y }, i) => <circle key={i} cx={x} cy={y} r="1.3" fill={DAY_COLOUR} />)}
+      {events.map(({ x, y }, i) => (
+        <path key={i} d={`M${x} ${y - 3}l3 3-3 3-3-3Z`} fill={EVENT_COLOUR} stroke="var(--bg-secondary)" strokeWidth="0.6" />
+      ))}
+    </svg>
+  )
+}
+
 // The map's server-rendered image, fetched with auth into a blob: an <img>
 // cannot send the bearer header. The map icon stands in until it loads, and
 // stays if it never does.
@@ -74,6 +87,7 @@ export default function CardPreview({ item, small = false }) {
     <div style={{ ...tileStyle, width: size, height: size }}>
       {preview.kind === 'map' && <MapPreview overlayUrl={preview.overlayUrl} />}
       {(preview.kind === 'sparkline' || preview.kind === 'profile') && <Curve path={preview.path} />}
+      {preview.kind === 'ranked' && <RankedDots days={preview.days} events={preview.events} />}
       {preview.kind === 'table' && (
         <>
           <Icon name="table" size={rowLabel ? 18 : 22} />

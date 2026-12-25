@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -18,6 +19,24 @@ ModeKind = Literal["validated", "draft", "exploratory"]
 
 # The one run-id format: trace runs and the result that points at one share it.
 RUN_ID_PATTERN = re.compile(r"^run_[0-9a-f]{32}$")
+
+
+# How a disclosure opens when it limits what an answer may claim, so the model writing the answer is shown it too.
+OVERLAP = "Overlap: "
+RANKING = "Ranking: "
+INVERSION = "Inversion: "
+RATIO = "Ratio: "
+ABOVE_STANDARD = "Above the standard: "
+BELOW_STANDARD = "Below the standard: "
+MODEL_TOO_LOW = "Model too low: "
+FLAGGED_EVENTS = "Flagged events: "
+
+_CAUTIONS = (OVERLAP, RANKING, INVERSION, RATIO, ABOVE_STANDARD, BELOW_STANDARD, MODEL_TOO_LOW, FLAGGED_EVENTS)
+
+
+def cautions(disclosures: Iterable[str]) -> list[str]:
+    """The disclosures an answer must agree with."""
+    return [d for d in disclosures if d.startswith(_CAUTIONS)]
 
 
 class _Model(BaseModel):

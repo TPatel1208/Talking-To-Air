@@ -13,6 +13,7 @@ from tta_backend.harness.capabilities.operations import fire_ozone
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.ember import band
 from tta_backend.harness.handles import Descriptor
+from tta_backend.harness.results import BELOW_STANDARD, FLAGGED_EVENTS, MODEL_TOO_LOW, cautions
 from tta_backend.harness.trace import StepFailure, serialize_json
 
 NEWARK, BAYONNE, CAMDEN = "34-013-0003", "34-017-0006", "34-007-0002"
@@ -165,9 +166,9 @@ class MatchTests(FireOzoneCase):
             {(day, NEWARK): 0.08 + n / 1000 for n, day in enumerate(days)}, [(day, NEWARK) for day in days], end="2024-06-17",
         )
         parts = result.summary["fire_part_by_day_above_standard"]
-        self.assertEqual(parts.count(";"), 3)
-        self.assertTrue(parts.startswith("June 14, 2024, 5.0 ppb (moderate)"), parts)
-        self.assertTrue(any("on the 4 days with the highest readings" in line for line in result.disclosures))
+        self.assertEqual(parts.count(";"), 2)
+        self.assertTrue(parts.startswith("June 15, 2024, 5.0 ppb (moderate)"), parts)
+        self.assertTrue(any("on the 3 days with the highest readings" in line for line in result.disclosures))
 
     async def test_a_smoky_month_with_long_names_still_fits_a_result(self):
         # Every other day of the 31 the workflow takes at most, so no dates join into a range.
@@ -183,6 +184,21 @@ class MatchTests(FireOzoneCase):
         self.assertEqual((result.status, result.summary["days_above_standard"]), ("done", 16))
         self.assertTrue(result.summary["event_flagged_above_standard"].endswith("; and 156 more"))
         self.assertLess(len(serialize_json(result.recorded(), "result").encode()), 3900)
+
+    async def test_a_month_partly_under_the_standard_with_long_names_still_fits_a_result(self):
+        days = [f"2024-09-{n:02d}" for n in range(1, 31)]
+        name = "Department of Environmental Protection Monitoring Station Number "
+        sites = {f"34-013-{n:04d}": (f"{name}{n}", 40.0 + n / 2, -75.0) for n in range(10)}
+        keys = [(day, site) for day in days for site in sites]
+        high = [key for key in keys if days.index(key[0]) % 2 == 0]
+        result = await self.match(
+            {key: (60.0, (1.0, 2.5, 5.0, 12.0)[days.index(key[0]) // 2 % 4], 1.0) for key in keys},
+            {key: 0.092 if key in high else 0.05 for key in keys}, high, sites=sites, flagged=[f"{day} {site}" for day, site in high],
+            start="2024-09-01", end="2024-09-30",
+        )
+        self.assertEqual((result.status, result.summary["days_above_standard"]), ("done", 15))
+        self.assertTrue(any(line.startswith(BELOW_STANDARD) for line in result.disclosures))
+        self.assertLess(len(serialize_json(result.recorded(), "result").encode()), 4000)
 
     async def test_a_model_well_below_the_reading_does_not_rule_fires_out(self):
         line = fire_ozone.TOO_LOW.format(dates="June 7, 2024", least=3.0)
@@ -201,6 +217,33 @@ class MatchTests(FireOzoneCase):
         )
         self.assertEqual(result.summary["event_flagged_above_standard"], "June 7, 2024 at Camden")
         self.assertIn(fire_ozone.FLAGGED.format(dates="June 7, 2024"), result.disclosures)
+
+    async def test_a_day_under_the_standard_still_shows_its_fire_part(self):
+        result = await self.match(
+            {("2024-06-06", NEWARK): (60.0, 12.0, 0.0), ("2024-06-06", CAMDEN): (60.0, 4.0, 0.0),
+             ("2024-06-07", NEWARK): (80.0, 20.0, 0.0), ("2024-06-07", CAMDEN): (60.0, 25.0, 0.0)},
+            {("2024-06-06", NEWARK): 0.058, ("2024-06-06", CAMDEN): 0.05, ("2024-06-07", NEWARK): 0.08, ("2024-06-07", CAMDEN): 0.06},
+            [("2024-06-07", NEWARK)],
+        )
+        parts = "June 6, 2024, 12.0 ppb (large) at Newark Firehouse, where the model was 2 ppb higher than measured"
+        self.assertIn(fire_ozone.STAYED_BELOW.format(days="1 day", which="by day", parts=parts), result.disclosures)
+
+    async def test_no_line_about_days_under_the_standard_when_none_has_a_fire_part(self):
+        result = await self.match(
+            {("2024-06-07", NEWARK): (80.0, 20.0, 0.0)}, {("2024-06-06", NEWARK): 0.05, ("2024-06-07", NEWARK): 0.08},
+            [("2024-06-07", NEWARK)],
+        )
+        self.assertFalse(any(line.startswith(BELOW_STANDARD) for line in result.disclosures))
+
+    async def test_the_answer_is_shown_the_limits_on_what_the_match_can_say(self):
+        days = [("2024-06-06", NEWARK), ("2024-06-07", NEWARK)]
+        result = await self.match(
+            {days[0]: (60.0, 12.0, 0.0), days[1]: (60.0, 1.0, 0.0)}, {days[0]: 0.05, days[1]: 0.08}, [days[1]],
+            flagged=[f"2024-06-07 {NEWARK}"],
+        )
+        self.assertEqual(
+            {line.split(": ")[0] + ": " for line in cautions(result.disclosures)}, {BELOW_STANDARD, MODEL_TOO_LOW, FLAGGED_EVENTS},
+        )
 
     async def test_a_largest_fire_part_without_a_reading_says_it_cannot_be_checked(self):
         result = await self.match(

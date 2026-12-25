@@ -9,12 +9,13 @@
 // were the field.
 
 import { API_BASE } from '../config.js'
+import { sharedRanks } from './rankedDays.js'
 
 // A chart a harness run drew carries its run in `metadata.harness` (the stored
 // row) or `run_id` (the live frame). The backend writes such a chart's CSV from
 // its payload, which holds the data in full only for these types
 // (payload_figures.ROW_TYPES); for any other it answers 409.
-const HARNESS_CSV_TYPES = new Set(['timeseries', 'profile'])
+const HARNESS_CSV_TYPES = new Set(['timeseries', 'profile', 'ranked'])
 // A handle the backend derived, which the data service cannot convert to NetCDF
 // (harness/handles/model.py _DERIVED_ID).
 const DERIVED_HANDLE = /^(?:grid|series|points|polygons|table|scalar)_[0-9a-f]{32}$/
@@ -84,6 +85,20 @@ export function resolveCsvExport(chart) {
       row.valid_fraction = chart.valid_fraction?.[i]
       return row
     })
+    if (rows.length) return { kind: 'client', rows }
+  }
+
+  // Ranked days are also held in full, in the columns the server's CSV has.
+  if (chart?.type === 'ranked') {
+    const ranks = sharedRanks(chart.values || [])
+    const events = new Set((chart.highlighted || []).map(day => day.date))
+    const rows = (chart.dates || []).map((date, i) => ({
+      rank: ranks[i]?.rank,
+      date,
+      value: chart.values?.[i],
+      units: chart.units,
+      'event day': events.has(date) ? 'yes' : 'no',
+    }))
     if (rows.length) return { kind: 'client', rows }
   }
 

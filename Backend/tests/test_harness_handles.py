@@ -199,6 +199,12 @@ class PayloadStoreTests(_StoreCase):
         b = relative_path("user-b", record.id, "parquet")
         self.assertNotEqual(a.split("/")[0], b.split("/")[0])
 
+    async def test_a_path_resolved_to_its_long_windows_form_is_still_inside_the_store(self):
+        resolve = Path.resolve
+        with mock.patch.object(Path, "resolve", lambda path: Path("\\\\?\\" + str(resolve(path)))):
+            await self.mint("table", pd.DataFrame({"a": [1]}))
+        self.assertEqual(len(self.files()), 1)
+
     async def test_forged_path_into_another_users_data_is_refused(self):
         theirs = await self.mint("table", pd.DataFrame({"secret": [1]}), user_id="user-a")
         forged = HandleRecord(**{**theirs.model_dump(), "user_id": "user-b"})

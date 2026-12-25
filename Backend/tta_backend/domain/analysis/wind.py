@@ -38,6 +38,25 @@ def combine_series(u: pd.DataFrame, v: pd.DataFrame, output: str) -> pd.DataFram
     return out.dropna(subset=["value"]).reset_index(drop=True)
 
 
+def vector_wind(u: float, v: float) -> tuple[float, float | None]:
+    """The speed and direction of one mean vector; no direction when it is calm."""
+    angle = float(_direction(np.array([u]), np.array([v]))[0])
+    return float(np.hypot(u, v)), angle if np.isfinite(angle) else None
+
+
+def with_vector(speed: pd.DataFrame, direction: pd.DataFrame) -> pd.DataFrame:
+    """The speeds whose direction is known or that are calm, each with its eastward and northward parts, u and v.
+    A calm hour's parts are zero."""
+    paired = speed.merge(direction[["series", "time", "value"]], on=["series", "time"], how="left", suffixes=("", "_direction"))
+    calm = paired["value"] < CALM_SPEED
+    paired = paired[paired["value"].notna() & (calm | paired["value_direction"].notna())].copy()
+    calm = paired["value"] < CALM_SPEED
+    radians = np.radians(paired["value_direction"].where(~calm, 0.0).astype(float))
+    paired["u"] = (-paired["value"] * np.sin(radians)).where(~calm, 0.0)
+    paired["v"] = (-paired["value"] * np.cos(radians)).where(~calm, 0.0)
+    return paired.drop(columns="value_direction")
+
+
 def mean_winds(speed: pd.DataFrame, direction: pd.DataFrame, *, by_day: bool) -> pd.DataFrame:
     """One row per line, or per line and UTC day: the mean speed, and the speed and direction of the vector mean.
 
@@ -46,12 +65,7 @@ def mean_winds(speed: pd.DataFrame, direction: pd.DataFrame, *, by_day: bool) ->
     vector mean's speed over the mean speed: 1 is one constant direction,
     near 0 is winds that cancel out.
     """
-    paired = speed.merge(direction, on=["series", "time"], how="left", suffixes=("", "_direction"))
-    calm = paired["value"] < CALM_SPEED
-    paired = paired[paired["value"].notna() & (calm | paired["value_direction"].notna())].copy()
-    radians = np.radians(paired["value_direction"].where(paired["value"] >= CALM_SPEED, 0.0).astype(float))
-    paired["u"] = -paired["value"] * np.sin(radians)
-    paired["v"] = -paired["value"] * np.cos(radians)
+    paired = with_vector(speed, direction)
     paired["calm"] = paired["value"] < CALM_SPEED
     paired["date"] = pd.to_datetime(paired["time"], utc=True).dt.date.astype(str) if by_day else ""
     rows = []
@@ -69,4 +83,4 @@ def mean_winds(speed: pd.DataFrame, direction: pd.DataFrame, *, by_day: bool) ->
     return table if by_day else table.drop(columns="date")
 
 
-__all__ = ["CALM_SPEED", "MEAN_WIND_COLUMNS", "combine", "combine_series", "mean_winds"]
+__all__ = ["CALM_SPEED", "MEAN_WIND_COLUMNS", "combine", "combine_series", "mean_winds", "vector_wind", "with_vector"]

@@ -331,5 +331,14 @@ class DeclarationTests(unittest.TestCase):
         self.assertTrue(all(c.connector is None for c in hrrr.CAPABILITIES))
 
 
+class SeriesLengthTests(unittest.TestCase):
+    def test_a_31_day_month_and_a_day_either_side_fits_even_for_wind_direction(self):
+        start, hours = datetime.datetime(2023, 12, 31, tzinfo=datetime.UTC), 33 * 24
+        self.assertLessEqual(hours, hrrr.MAX_SERIES_HOURS)
+        cells = archive.nearest_cells(np.array([40.76]), np.array([-111.89]))
+        keys = archive.chunk_keys("wind_direction", [start + datetime.timedelta(hours=h) for h in range(hours)], cells)
+        self.assertLessEqual(len(keys), hrrr.MAX_CHUNKS)
+
+
 if __name__ == "__main__":
     unittest.main()

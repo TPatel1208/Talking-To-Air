@@ -34,6 +34,7 @@ from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.areas import area_facts, area_geometry, monitors_region
 from tta_backend.harness.capabilities.sources.monitor_choice import area_choice
 from tta_backend.harness.handles.model import Descriptor, Period
+from tta_backend.harness.results import ABOVE_STANDARD
 from tta_backend.harness.trace import FailureCategory
 
 CONNECTOR = "epa_aqs"
@@ -541,6 +542,8 @@ class _Summaries:
 
     rows: list[dict[str, Any]]
     disclosures: list[str]
+    # Every row, of all event types.
+    every: list[dict[str, Any]] = field(default_factory=list)
 
 
 _PERIOD_WORDS = {"dailyData": "day", "quarterlyData": "quarter", "annualData": "year"}
@@ -593,7 +596,7 @@ async def _summary_rows(
     rows, differing, used = parsing.one_event_type(raw)
     if rows:
         disclosures.extend(_event_disclosures(prefix, differing, used))
-    return _Summaries(rows, disclosures)
+    return _Summaries(rows, disclosures, raw)
 
 
 def _field_value(name: str, row: dict[str, Any]) -> float | None:
@@ -864,6 +867,10 @@ def _highest_by_day(highest: dict[str, float]) -> str:
     return f"{shown} and {left} more days" if left > 0 else shown
 
 
+# Days above the standard spelled out with how many monitors were above it.
+MAX_ABOVE_LISTED = 10
+
+
 async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
     p = call.params
     pollutant = _pollutant(p.pollutant)
@@ -916,6 +923,14 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
     frame = pd.DataFrame(days, columns=columns).sort_values(["date", "site_id"], kind="stable").reset_index(drop=True)
     dates = sorted(set(frame["date"].astype(str)))
     highest = {str(day): float(value) for day, value in frame.groupby("date")["value"].max().items()}
+    if dates:
+        read = pd.Series([str(r.get("date_local")) for r in used]).value_counts()
+        above = frame["date"].astype(str).value_counts()
+        listed = "; ".join(
+            f"{day} at {above[day]} of {counted(int(read[day]), 'monitor')}, highest {highest[day]:g} {unit}" for day in dates[:MAX_ABOVE_LISTED]
+        )
+        more = len(dates) - MAX_ABOVE_LISTED
+        disclosures.append(f"{ABOVE_STANDARD}{listed}{f'; and {more} more' if more > 0 else ''}.")
     decimals = _decimals(pollutant)
     statistic = f"{standard.statistic}, truncated to {decimals} decimals in {unit}"
     disclosures.append(

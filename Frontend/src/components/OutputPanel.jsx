@@ -6,6 +6,7 @@ import { savePlotImages } from '../utils/plotImages.js'
 import { fileBase } from '../utils/saveFile.js'
 import { asSmokeMap } from '../utils/hmsMap.js'
 import { TimeSeriesPanel, ProfilePanel } from './ChartMessage'
+import RankedPanel from './RankedPanel.jsx'
 import MapLibreHeatmapPanel from './MapLibreHeatmapPanel.jsx'
 import MapLibreSmokePanel from './MapLibreSmokePanel.jsx'
 import MapLibrePolygonPanel from './MapLibrePolygonPanel.jsx'
@@ -358,6 +359,7 @@ const COUNT_BASIS = {
   'analyzed-region': 'observations in the analyzed region',
   'rendered-grid': 'cells in the rendered grid, not observations',
   series: 'time steps',
+  days: 'days with a value',
 }
 
 // `stop` is the scrubber's current position: statistics and QA
@@ -406,7 +408,7 @@ function StatisticsTab({ chart, stop, statistic = 'mean' }) {
             basis is not fixed: statistics computed server-side describe the
             analyzed region, while an artifact predating that field can only be
             recomputed from the thinned grid it shipped. */}
-        <StatCard label="Valid values" value={`${stats.validPct.toFixed(1)}%`} subtitle={VALID_BASIS[stats.basis] || VALID_BASIS['rendered-grid']} />
+        {stats.validPct != null && <StatCard label="Valid values" value={`${stats.validPct.toFixed(1)}%`} subtitle={VALID_BASIS[stats.basis] || VALID_BASIS['rendered-grid']} />}
         {passRate && <StatCard label="QA pass rate" value={passRate.value} subtitle={passRate.subtitle} />}
         <StatCard label="Sample count" value={stats.count.toLocaleString()} subtitle={COUNT_BASIS[stats.basis] || COUNT_BASIS['rendered-grid']} />
       </div>
@@ -757,6 +759,7 @@ const CHART_TABS = {
   // ARE the summary, and its per-layer coverage is disclosed on the chart
   // itself -- a second "statistics" view could only restate them less well.
   profile: ['chart', 'metadata'],
+  ranked: ['chart', 'statistics', 'metadata'],
 }
 // Table artifacts keep their existing grid alongside the new Metadata tab;
 // ground-validation timeseries artifacts have no chartable series data of
@@ -1178,6 +1181,7 @@ export default function OutputPanel({
         {activeTab === 'map' && chart.type === 'heatmap_multi' && <HeatmapMultiPanel payload={chart} />}
         {activeTab === 'chart' && chart.type === 'timeseries' && <TimeSeriesPanel payload={chart} />}
         {activeTab === 'chart' && chart.type === 'profile' && <ProfilePanel payload={chart} />}
+        {activeTab === 'chart' && chart.type === 'ranked' && <RankedPanel payload={chart} />}
         {!POLYGON_TYPES.has(chart.type) && (activeTab === 'map' || activeTab === 'chart') && (
           <RelatedVariablesPanel chart={chart} onSend={onSend} />
         )}

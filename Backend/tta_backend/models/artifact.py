@@ -96,6 +96,24 @@ class ProfileArtifactMetadata(BaseModel):
         return v
 
 
+class RankedArtifactMetadata(BaseModel):
+    """Every daily value at a monitor from highest to lowest, with the event days marked among them."""
+
+    variable: str
+    units: str
+    day_count: int
+    event_days: list[str] = Field(default_factory=list)
+    reference: dict[str, Any] | None = None
+    source_handles: list[str] = Field(default_factory=list)
+
+    @field_validator("day_count")
+    @classmethod
+    def _at_least_one_day(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("a ranking needs at least 1 day")
+        return v
+
+
 class ArtifactReference(BaseModel):
     id: str
     type: str
