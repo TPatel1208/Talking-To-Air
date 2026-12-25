@@ -72,7 +72,7 @@ function renderShell() {
   return user
 }
 
-const paneDownload = () => screen.queryByRole('button', { name: 'Download result' })
+const paneDownload = () => screen.getByRole('button', { name: 'Download' })
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -83,29 +83,29 @@ beforeEach(() => {
 describe('result downloads', () => {
   it('a result with a card downloads from the pane once that card is open, not from the chat', async () => {
     const user = renderShell()
-    // Only the result no card shows is listed under the reply.
-    expect(screen.getAllByRole('button', { name: 'Download result' })).toHaveLength(1)
+    // Only the result no card shows has a card of its own under the reply.
+    expect(screen.getAllByRole('button', { name: 'Download Full result' })).toHaveLength(1)
 
     await user.click(screen.getByRole('button', { name: 'Open Houston monitors' }))
-    const header = screen.getByRole('button', { name: 'Close panel' }).parentElement
-    expect(header).toContainElement(screen.getAllByRole('button', { name: 'Download result' }).at(-1))
-    expect(screen.getAllByRole('button', { name: 'Download result' })).toHaveLength(2)
+    await user.click(paneDownload())
+    expect(screen.getAllByRole('menuitem').map(item => item.getAttribute('aria-label'))).toEqual(['CSV', 'Full result'])
+    expect(screen.getAllByRole('button', { name: 'Download Full result' })).toHaveLength(1)
   })
 
   it("fetches the open output's archive and shows a failure in the pane", async () => {
     const user = renderShell()
     await user.click(screen.getByRole('button', { name: 'Open Houston monitors' }))
-    const header = screen.getByRole('button', { name: 'Close panel' }).parentElement
-    await user.click(screen.getAllByRole('button', { name: 'Download result' }).find(button => header.contains(button)))
+    await user.click(paneDownload())
+    await user.click(screen.getByRole('menuitem', { name: 'Full result' }))
     expect(fixtures.fetched.at(-1)).toContain(`/result/${fixtures.RUN_A}/export.zip`)
     expect(await screen.findByRole('alert')).toHaveTextContent('This result has expired.')
   })
 
-  it('an output whose result did not finish has no download in the pane', async () => {
+  it('an output whose result did not finish offers only its own file, saved in one click', async () => {
     const user = renderShell()
     await user.click(screen.getByRole('button', { name: 'Open Dallas monitors' }))
-    const header = screen.getByRole('button', { name: 'Close panel' }).parentElement
-    expect(screen.getAllByRole('button', { name: 'Download result' }).some(button => header.contains(button))).toBe(false)
-    expect(paneDownload()).toBeInTheDocument()
+    await user.click(paneDownload())
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(fixtures.fetched.at(-1)).toContain('/artifacts/t2/csv')
   })
 })

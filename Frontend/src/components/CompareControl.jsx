@@ -1,17 +1,17 @@
 const PANEL_COUNTS = [2, 3, 4]
 
 const compareButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--teal-text)',
+  fontFamily: 'var(--font)', fontSize: '12.5px', fontWeight: 700, color: 'var(--teal-text)',
   background: 'var(--teal-light)', border: '1px solid var(--teal)',
   borderRadius: '7px', padding: '7px 12px', cursor: 'pointer',
 }
 const countButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--text-primary)',
+  fontFamily: 'var(--font)', fontSize: '12.5px', fontWeight: 700, color: 'var(--text-primary)',
   background: 'var(--bg-card)', border: '1px solid var(--border)',
   borderRadius: '7px', padding: '6px 12px', cursor: 'pointer', minWidth: '32px',
 }
 const exitButtonStyle = {
-  fontSize: '12.5px', fontWeight: 700, color: 'var(--text-secondary)',
+  fontFamily: 'var(--font)', fontSize: '12.5px', fontWeight: 700, color: 'var(--text-secondary)',
   background: 'var(--bg-card)', border: '1px solid var(--border)',
   borderRadius: '7px', padding: '7px 12px', cursor: 'pointer',
 }

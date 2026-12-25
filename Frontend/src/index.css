@@ -209,3 +209,77 @@ html, body, #root {
 @media (prefers-reduced-motion: reduce) {
   .question-choice, .followups button, .followups svg { transition: none; }
 }
+
+/* Anything the agent made (chart, table, document, result), in the chat and in the sidebar. */
+.output-list { display: flex; flex-direction: column; gap: 7px; }
+.output-list + .output-list { margin-top: 3px; }
+.output-card {
+  position: relative; display: flex; align-items: center; gap: 11px; min-width: min(320px, 100%); padding: 10px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); transition: border-color 0.15s, background 0.15s;
+}
+.output-card[data-small] { gap: 9px; min-width: 0; padding: 8px; flex-shrink: 0; }
+.output-card[data-small] .download-icon { width: 26px; height: 26px; }
+.output-card:has(.output-card-open:hover:not(:disabled)) { border-color: var(--teal); }
+.output-card[data-active] { border-color: var(--teal); background: var(--teal-light); }
+.output-card[data-inert] { opacity: 0.45; }
+.output-card:has(.output-card-open:focus-visible) { outline: 2px solid var(--teal); outline-offset: 1px; }
+.output-card-text { flex: 1; min-width: 0; }
+.output-card-title {
+  display: block; max-width: 100%; overflow: hidden; color: var(--text-primary); font-size: 12.5px; font-weight: 700;
+  line-height: 1.5; text-overflow: ellipsis; white-space: nowrap;
+}
+.output-card[data-small] .output-card-title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; font-size: 12px; line-height: 1.35;
+  overflow-wrap: anywhere; white-space: normal;
+}
+.output-card-open { border: none; background: none; font-family: inherit; text-align: left; cursor: pointer; outline: none; }
+.output-card-open::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
+.output-card-open:disabled { cursor: not-allowed; }
+.output-card-subtitle, .output-card-error { font-size: 11px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+.output-card[data-small] .output-card-subtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.output-card-error { color: var(--error); }
+.output-card-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.output-card-badges:empty { display: none; }
+.output-card-slot {
+  padding: 1px 7px; border: 1px solid var(--teal); border-radius: 5px; background: var(--bg-card);
+  color: var(--teal-text); font-size: 10.5px; font-weight: 700; line-height: 1.4;
+}
+
+/* The one download control: an icon on a card, a labelled button in the pane's header. */
+.download-icon, .download-button {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; font-family: inherit; cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.download-icon {
+  position: relative; z-index: 1; width: 30px; height: 30px; border: none; border-radius: 7px;
+  background: transparent; color: var(--text-muted);
+}
+.download-icon:hover, .download-icon[aria-expanded='true'] { background: var(--bg-tertiary); color: var(--text-primary); }
+.download-button {
+  gap: 6px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-card);
+  color: var(--text-primary); font-size: 12.5px; font-weight: 700; white-space: nowrap;
+}
+.download-button:hover, .download-button[aria-expanded='true'] { border-color: var(--teal); color: var(--teal-text); }
+:is(.download-icon, .download-button)[aria-disabled] { opacity: 0.55; cursor: progress; }
+.download-menu {
+  position: fixed; z-index: 1000; padding: 5px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-card); box-shadow: 0 6px 24px rgba(0,0,0,0.14); font-family: var(--font);
+}
+.download-menu button {
+  display: flex; flex-direction: column; width: 100%; padding: 7px 10px; border: none; border-radius: 6px;
+  background: none; color: var(--text-primary); font-family: inherit; text-align: left; cursor: pointer;
+}
+.download-menu button:is(:hover, :focus):not(:disabled) { background: var(--teal-light); }
+.download-menu button:disabled { opacity: 0.55; cursor: not-allowed; }
+.download-menu-label { font-size: 12.5px; font-weight: 700; line-height: 1.4; }
+.download-menu-detail { font-size: 11px; line-height: 1.4; color: var(--text-muted); }
+:is(.download-icon, .download-button, .download-menu button):focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+
+/* The heading and empty text of a sidebar list. */
+.sidebar-heading {
+  padding: 0 10px 8px; color: var(--text-muted); font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.sidebar-empty { padding: 12px 10px; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+@media (prefers-reduced-motion: reduce) {
+  .output-card, .download-icon, .download-button { transition: none; }
+}

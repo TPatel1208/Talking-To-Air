@@ -7,35 +7,11 @@ import { API_BASE } from '../config.js'
 
 const PAGE_SIZE = 100
 
-function filenameFromDisposition(disposition, fallback) {
-  const match = /filename="?([^";]+)"?/i.exec(disposition || '')
-  return match?.[1]?.trim() || fallback
-}
-
-function downloadBlob(filename, blob) {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  URL.revokeObjectURL(url)
-}
-
 function formatCell(value) {
   if (value === null || value === undefined) return ''
   if (Array.isArray(value)) return value.join(', ')
   if (typeof value === 'object') return JSON.stringify(value)
   return String(value)
-}
-
-function sanitizeFilename(value) {
-  return String(value || 'artifact')
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80) || 'artifact'
 }
 
 const TYPE_LABEL = { map: 'Map', comparison: 'Comparison', timeseries: 'Time series' }
@@ -49,42 +25,6 @@ function TypeBadge({ type }) {
     }}>
       {TYPE_LABEL[type] || type}
     </span>
-  )
-}
-
-function ExportButtons({ artifactId, title }) {
-  const [state, setState] = useState('')
-
-  async function download(format) {
-    setState('downloading')
-    try {
-      const response = await apiFetch(`${API_BASE}/chart/${artifactId}/export.${format}`)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
-      const filename = filenameFromDisposition(
-        response.headers.get('content-disposition'),
-        `${sanitizeFilename(title)}.${format}`,
-      )
-      downloadBlob(filename, blob)
-      setState('')
-    } catch (err) {
-      setState(err.message || 'Export failed')
-    }
-  }
-
-  const buttonStyle = {
-    border: '1px solid var(--border)', borderRadius: '6px', background: 'var(--bg-secondary)',
-    color: 'var(--text-secondary)', padding: '5px 9px', fontSize: '11px', cursor: 'pointer',
-  }
-
-  return (
-    <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-      <button type="button" onClick={() => download('csv')} disabled={state === 'downloading'} style={buttonStyle}>CSV</button>
-      <button type="button" onClick={() => download('png')} disabled={state === 'downloading'} style={buttonStyle}>PNG</button>
-      {state && state !== 'downloading' && (
-        <span style={{ fontSize: '11px', color: 'var(--danger, #b42318)' }}>{state}</span>
-      )}
-    </div>
   )
 }
 
@@ -104,7 +44,6 @@ function CardShell({ artifact, children }) {
             {artifact.title || 'Untitled artifact'}
           </div>
         </div>
-        <ExportButtons artifactId={artifact.id} title={artifact.title} />
       </div>
       <div style={{ padding: '10px 12px', fontSize: '12px', color: 'var(--text-secondary)' }}>
         {children}
@@ -191,7 +130,6 @@ export function TableArtifactMessage({ artifact }) {
   const [sort, setSort] = useState({ column: null, direction: 'asc' })
   const [status, setStatus] = useState('loading')
   const [error, setError] = useState('')
-  const [exportState, setExportState] = useState('')
 
   useEffect(() => {
     if (!artifact?.id || artifact.type !== 'table') return undefined
@@ -238,23 +176,6 @@ export function TableArtifactMessage({ artifact }) {
   const canPrev = offset > 0
   const canNext = offset + PAGE_SIZE < totalRows
 
-  async function downloadCsv() {
-    setExportState('downloading')
-    try {
-      const response = await apiFetch(`${API_BASE}/artifacts/${artifact.id}/csv`)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
-      const filename = filenameFromDisposition(
-        response.headers.get('content-disposition'),
-        `${sanitizeFilename(artifact.title || artifact.id)}.csv`,
-      )
-      downloadBlob(filename, blob)
-      setExportState('')
-    } catch (err) {
-      setExportState(err.message || 'Export failed')
-    }
-  }
-
   if (!artifact || artifact.type !== 'table') return null
 
   function toggleSort(column) {
@@ -273,41 +194,6 @@ export function TableArtifactMessage({ artifact }) {
       margin: '12px 0',
       background: 'var(--bg-primary)',
     }}>
-      <div style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '12px',
-        padding: '10px 12px',
-        borderBottom: '1px solid var(--border)',
-      }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
-            {artifact.title || 'Table artifact'}
-          </div>
-          <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
-            {totalRows.toLocaleString()} rows
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={downloadCsv}
-          disabled={exportState === 'downloading'}
-          style={{
-            border: '1px solid var(--border)',
-            borderRadius: '6px',
-            background: 'var(--bg-secondary)',
-            color: 'var(--text-secondary)',
-            padding: '6px 10px',
-            fontSize: '12px',
-            cursor: 'pointer',
-            flexShrink: 0,
-          }}
-        >
-          {exportState === 'downloading' ? 'Exporting' : 'CSV'}
-        </button>
-      </div>
-
       {status === 'failed' ? (
         <div style={{ padding: '12px', fontSize: '12px', color: 'var(--danger, #b42318)' }}>
           {error}
@@ -383,11 +269,6 @@ export function TableArtifactMessage({ artifact }) {
           </div>
         </>
       )}
-      {exportState && exportState !== 'downloading' ? (
-        <div style={{ padding: '0 12px 10px', fontSize: '11px', color: 'var(--danger, #b42318)' }}>
-          {exportState}
-        </div>
-      ) : null}
     </div>
   )
 }

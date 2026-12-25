@@ -89,6 +89,8 @@ function chartPreview(chart) {
 export function cardPreview(item) {
   const data = item?.data || {}
   if (item?.kind === 'chart') return chartPreview(data)
+  if (item?.kind === 'document') return { kind: 'icon', icon: 'document' }
+  if (item?.kind === 'result') return { kind: 'icon', icon: 'archive' }
   if (data.type === 'table') {
     const n = data.row_count
     return { kind: 'table', rowLabel: isNum(n) ? `${n} ${n === 1 ? 'row' : 'rows'}` : null }
