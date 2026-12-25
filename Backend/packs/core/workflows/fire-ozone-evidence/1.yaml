@@ -51,6 +51,8 @@ outputs:
     - {name: days_above_standard_with_minimal_modelled_fire_part, value: $matched.summary.above_with_minimal_impact}
     - {name: days_above_standard_with_no_model_value, value: $matched.summary.above_not_modelled}
     - {name: modelled_fire_part_by_day_above_standard, value: $matched.summary.fire_part_by_day_above_standard}
+    - {name: days_model_was_too_low_for_a_small_fire_part_to_rule_fires_out, value: $matched.summary.model_too_low_above_standard}
+    - {name: readings_above_standard_flagged_as_exceptional_events, value: $matched.summary.event_flagged_above_standard}
     - {name: largest_modelled_fire_part, value: $matched.summary.largest_fire_impact}
     - {name: highest_exceeding_value, value: $exceedances.summary.max, unit: $exceedances.unit, optional: true}
     - {name: readings_compared_with_the_model, value: $matched.summary.monitor_days_compared, unit: daily readings}

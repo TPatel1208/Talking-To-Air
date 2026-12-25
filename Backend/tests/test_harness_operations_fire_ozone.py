@@ -13,7 +13,7 @@ from tta_backend.harness.capabilities.operations import fire_ozone
 from tta_backend.harness.capabilities.shapes import points_frame, series_frame
 from tta_backend.harness.capabilities.sources.ember import band
 from tta_backend.harness.handles import Descriptor
-from tta_backend.harness.trace import StepFailure
+from tta_backend.harness.trace import StepFailure, serialize_json
 
 NEWARK, BAYONNE, CAMDEN = "34-013-0003", "34-017-0006", "34-007-0002"
 # Newark and Bayonne lie in one 36 km cell, Camden in another.
@@ -25,17 +25,18 @@ Model = dict[tuple[str, str], tuple[float, float, float]]
 
 
 class FireOzoneCase(OperationsCase):
-    async def mint(self, kind: str, data: Any, **fields: Any) -> str:
+    async def mint(self, kind: str, data: Any, parameters: dict[str, Any] | None = None, **fields: Any) -> str:
         record = await self.env.resolver.mint(
             user_id="user-a", conversation_id="conv-1", kind=kind, data=data,
             descriptor=Descriptor(summary="made", region=REGION, **fields), operation="made", created_at=NOW,
+            parameters=parameters or {},
         )
         return record.id
 
     async def match(
         self, model: Model, readings: dict[tuple[str, str], float], high: list[tuple[str, str]], *,
         sites: dict[str, tuple[str, float, float]] | None = None, unit: str = "ppm",
-        quantity: str = "Ozone concentration", **params: Any,
+        quantity: str = "Ozone concentration", flagged: list[str] | None = None, **params: Any,
     ) -> Any:
         sites = sites or SITES
         modelled = pd.DataFrame([
@@ -51,7 +52,8 @@ class FireOzoneCase(OperationsCase):
         return await invoke(self.env, fire_ozone.match_fire_ozone, {
             "modelled": await self.mint("table", modelled, quantity="fire_ozone_impact", unit="ppb", product="EPA EMBER"),
             "readings": await self.mint("series", series_frame(lines), quantity=quantity, unit=unit, product="EPA AQS"),
-            "exceedances": await self.mint("table", pd.DataFrame(high, columns=["date", "site_id"], dtype=object)),
+            "exceedances": await self.mint("table", pd.DataFrame(high, columns=["date", "site_id"], dtype=object),
+                                           {"event_flagged": flagged} if flagged else None),
             "monitors": await self.mint("points", points_frame(points)),
             "start": "2024-06-06", "end": "2024-06-10", **params,
         })
@@ -79,10 +81,11 @@ class MatchTests(FireOzoneCase):
             "monitor_days_compared": 3, "days_with_readings": 2, "days_above_standard": 1,
             "above_with_large_impact": "June 7, 2024", "above_with_moderate_impact": "none",
             "above_between_minimal_and_moderate": "none", "above_with_minimal_impact": "none", "above_not_modelled": "none",
-            "largest_fire_impact": "30.9 ppb on June 7, 2024 at Newark Firehouse, where the model was 2 ppb lower than measured",
+            "largest_fire_impact": "30.9 ppb (large) on June 7, 2024 at Newark Firehouse, where the model was 2 ppb lower than measured",
             "fire_part_by_day_above_standard": (
-                "June 7, 2024, 30.9 ppb at Newark Firehouse, where the model was 2 ppb lower than measured"
+                "June 7, 2024, 30.9 ppb (large) at Newark Firehouse, where the model was 2 ppb lower than measured"
             ),
+            "model_too_low_above_standard": "none", "event_flagged_above_standard": "none",
             "mean_bias": -2.6, "mean_bias_above_standard": -2.0,
         })
         self.assertEqual(result.values["largest_impact_day"], "2024-06-07")
@@ -144,8 +147,8 @@ class MatchTests(FireOzoneCase):
             {("2024-06-06", NEWARK): 0.092, ("2024-06-06", CAMDEN): 0.072, ("2024-06-07", NEWARK): 0.042},
             [("2024-06-06", NEWARK), ("2024-06-06", CAMDEN)],
         )
-        parts = "June 6, 2024, 7.8 ppb at Newark Firehouse, where the model was 32 ppb lower than measured"
-        largest = "33.1 ppb on June 7, 2024 at Newark Firehouse, where the model was 32.3 ppb higher than measured"
+        parts = "June 6, 2024, 7.8 ppb (moderate) at Newark Firehouse, where the model was 32 ppb lower than measured"
+        largest = "33.1 ppb (large) on June 7, 2024 at Newark Firehouse, where the model was 32.3 ppb higher than measured"
         self.assertEqual(result.summary["fire_part_by_day_above_standard"], parts)
         self.assertEqual(result.summary["largest_fire_impact"], largest)
         for line in (
@@ -162,9 +165,42 @@ class MatchTests(FireOzoneCase):
             {(day, NEWARK): 0.08 + n / 1000 for n, day in enumerate(days)}, [(day, NEWARK) for day in days], end="2024-06-17",
         )
         parts = result.summary["fire_part_by_day_above_standard"]
-        self.assertEqual(parts.count(";"), 9)
-        self.assertTrue(parts.startswith("June 8, 2024, 5.0 ppb"), parts)
-        self.assertTrue(any("on the 10 days with the highest readings" in line for line in result.disclosures))
+        self.assertEqual(parts.count(";"), 3)
+        self.assertTrue(parts.startswith("June 14, 2024, 5.0 ppb (moderate)"), parts)
+        self.assertTrue(any("on the 4 days with the highest readings" in line for line in result.disclosures))
+
+    async def test_a_smoky_month_with_long_names_still_fits_a_result(self):
+        # Every other day of the 31 the workflow takes at most, so no dates join into a range.
+        days = [f"2024-05-{n:02d}" for n in range(1, 32, 2)]
+        name = "Department of Environmental Protection Monitoring Station Number "
+        sites = {f"34-013-{n:04d}": (f"{name}{n}", 40.0 + n / 2, -75.0) for n in range(10)}
+        keys = [(day, site) for day in days for site in sites]
+        result = await self.match(
+            {key: (60.0, (1.0, 2.5, 5.0, 12.0)[days.index(key[0]) % 4], 1.0) for key in keys if key != keys[0]},
+            {key: 0.092 for key in keys}, keys, sites=sites, flagged=[f"{day} {site}" for day, site in keys],
+            start="2024-05-01", end="2024-05-31",
+        )
+        self.assertEqual((result.status, result.summary["days_above_standard"]), ("done", 16))
+        self.assertTrue(result.summary["event_flagged_above_standard"].endswith("; and 156 more"))
+        self.assertLess(len(serialize_json(result.recorded(), "result").encode()), 3900)
+
+    async def test_a_model_well_below_the_reading_does_not_rule_fires_out(self):
+        line = fire_ozone.TOO_LOW.format(dates="June 7, 2024", least=3.0)
+        for modelled, said in ((77.1, False), (77.0, True), (60.0, True)):
+            with self.subTest(modelled):
+                result = await self.match(
+                    {("2024-06-07", NEWARK): (modelled, 1.0, 0.0)}, {("2024-06-07", NEWARK): 0.08}, [("2024-06-07", NEWARK)],
+                )
+                self.assertEqual(line in result.disclosures, said)
+                self.assertEqual(result.summary["model_too_low_above_standard"], "June 7, 2024" if said else "none")
+
+    async def test_flagged_event_data_above_the_standard_is_named(self):
+        days = [("2024-06-06", NEWARK), ("2024-06-07", CAMDEN)]
+        result = await self.match(
+            {key: (80.0, 1.0, 0.0) for key in days}, {key: 0.08 for key in days}, days, flagged=[f"2024-06-07 {CAMDEN}"],
+        )
+        self.assertEqual(result.summary["event_flagged_above_standard"], "June 7, 2024 at Camden")
+        self.assertIn(fire_ozone.FLAGGED.format(dates="June 7, 2024"), result.disclosures)
 
     async def test_a_largest_fire_part_without_a_reading_says_it_cannot_be_checked(self):
         result = await self.match(
@@ -172,7 +208,7 @@ class MatchTests(FireOzoneCase):
             {("2024-06-06", NEWARK): 0.06}, [],
         )
         self.assertEqual(
-            result.summary["largest_fire_impact"], f"12.0 ppb on June 7, 2024 at Newark Firehouse, {fire_ozone.NO_CHECK}",
+            result.summary["largest_fire_impact"], f"12.0 ppb (large) on June 7, 2024 at Newark Firehouse, {fire_ozone.NO_CHECK}",
         )
         self.assertEqual(result.summary["fire_part_by_day_above_standard"], "none")
 

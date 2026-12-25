@@ -761,10 +761,19 @@ class FireOzoneWorkflowRuns(PackRun):
         self.assertEqual(found["days_above_standard_with_large_modelled_fire_part"], "June 7, 2023")
         self.assertEqual(found["days_above_standard_with_minimal_modelled_fire_part"], "none")
         self.assertEqual(found["readings_compared_with_the_model"], 4)
-        self.assertRegex(found["largest_modelled_fire_part"], r"ppb on June 7, 2023 at .+, where the model was .+ than measured")
+        self.assertRegex(found["largest_modelled_fire_part"], r"ppb \(large\) on June 7, 2023 at .+, where the model was .+ than measured")
         self.assertIn("June 7, 2023, ", found["modelled_fire_part_by_day_above_standard"])
         for line in (ember.SCREENING, fire_ozone.NOT_SUBTRACTED):
             self.assertIn(line, result.disclosures)
+
+    async def test_event_data_aqs_flags_reaches_the_findings(self):
+        self.aqs.rows["dailyData"] = [
+            daily_row(SITE_A, "2023-06-07", 0.060, event_type="Events Excluded"),
+            daily_row(SITE_A, "2023-06-07", 0.085, event_type="Events Included"),
+            daily_row(SITE_B, "2023-06-07", 0.080, event_type="No Events"),
+        ]
+        found = {f.name: f.value for f in (await self.start("2023-06-06", "2023-06-08")).findings}
+        self.assertRegex(found["readings_above_standard_flagged_as_exceptional_events"], r"^June 7, 2023 at [^;]+$")
 
     async def test_a_period_ember_does_not_cover_ends_with_that_reason_and_reads_nothing_else(self):
         self.serve((SITE_A, "2024-10-07", 0.075))

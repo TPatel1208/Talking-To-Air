@@ -132,7 +132,8 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "summary": frozenset({
             "monitor_days_compared", "days_with_readings", "days_above_standard", "above_with_large_impact",
             "above_with_moderate_impact", "above_between_minimal_and_moderate", "above_with_minimal_impact",
-            "above_not_modelled", "largest_fire_impact", "fire_part_by_day_above_standard", "mean_bias", "mean_bias_above_standard",
+            "above_not_modelled", "largest_fire_impact", "fire_part_by_day_above_standard",
+            "model_too_low_above_standard", "event_flagged_above_standard", "mean_bias", "mean_bias_above_standard",
         }),
         "values": frozenset({"largest_impact_day", "map_title"}),
     },
