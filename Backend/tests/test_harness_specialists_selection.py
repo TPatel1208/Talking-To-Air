@@ -66,6 +66,9 @@ WORKFLOWS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         "sources.smoke.get_extent", "sources.monitors.find", "render.polygon_map")),
     "fires with smoke": (("sources.fires", "sources.smoke"), (
         "sources.areas.resolve", "sources.fires.detections", "sources.smoke.get_extent", "render.polygon_map")),
+    "modelled fire ozone at monitors": (("sources.ember", "sources.monitors"), (
+        "sources.areas.resolve", "sources.monitors.find", "sources.monitors.exceedance_days", "sources.ember.at_monitors",
+        "sources.ember.fire_ozone_map", "render.map", "render.table")),
     "satellite map": (("sources.satellite",), (
         "sources.satellite.get_data", "sources.satellite.check_availability", "operations.statistic", "render.map")),
     "satellite against monitors": (("sources.satellite", "sources.monitors"), (

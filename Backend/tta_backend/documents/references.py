@@ -40,6 +40,10 @@ FIXED_REFERENCES: Mapping[str, str] = {
         "NOAA National Centers for Environmental Prediction. High-Resolution Rapid Refresh (HRRR) model analyses. "
         "https://registry.opendata.aws/noaa-hrrr-pds/."
     ),
+    "EPA EMBER": (
+        "U.S. Environmental Protection Agency. Expedited Modeling of Burn Events Results (EMBER). "
+        "https://www.epa.gov/air-quality-analysis/expedited-modeling-burn-events-results-ember."
+    ),
     "NASA FIRMS active fires": (
         "NASA Fire Information for Resource Management System (FIRMS), part of the Land, Atmosphere Near real-time "
         "Capability for Earth observation (LANCE). MODIS and VIIRS active fire detections. "

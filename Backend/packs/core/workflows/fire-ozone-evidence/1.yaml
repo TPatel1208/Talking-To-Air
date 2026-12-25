@@ -1,0 +1,67 @@
+name: fire-ozone-evidence
+version: 1
+status: draft
+description: Set EPA EMBER's modelled fire part of ozone beside EPA AQS ozone readings, by monitor and day around an area, for up to 31 days between April 11 and September 30 of 2021-2025; shows how large the modelled fire part was on days above the standard, as screening evidence, not proof of cause.
+examples:
+  - How much ozone did fires add at monitors near Newark in June 2023, according to EPA's EMBER?
+  - Does EMBER show a fire contribution on the days ozone was above the standard in Chicago in July 2024?
+
+inputs:
+  area:  {type: area, ask: "Which area?"}
+  dates: {type: date_range, ask: "Which dates?"}
+
+steps:
+  - id: find
+    use: sources.monitors.find
+    with: {pollutant: o3, start: $dates.start, end: $dates.end, area: $area}
+  # Read before the readings, so a period EMBER does not cover ends the run with that reason.
+  - id: modelled
+    use: sources.ember.at_monitors
+    with: {points: $find, start: $dates.start, end: $dates.end}
+  - id: readings
+    use: sources.monitors.readings
+    after: [modelled]
+    with: {pollutant: o3, start: $dates.start, end: $dates.end, points: $find, frequency: daily}
+  - id: exceedances
+    use: sources.monitors.exceedance_days
+    after: [modelled]
+    with: {pollutant: o3, start: $dates.start, end: $dates.end, points: $find}
+  - id: matched
+    use: operations.match_fire_ozone
+    with: {modelled: $modelled, readings: $readings, exceedances: $exceedances, monitors: $find, start: $dates.start, end: $dates.end}
+  - id: figure_table
+    use: render.table
+    with: {table: $matched}
+  # One day, since a mean over the period would hide a short smoke episode.
+  - id: fire_part
+    use: sources.ember.fire_ozone_map
+    required: false
+    with: {area: $area, start: $matched.largest_impact_day, end: $matched.largest_impact_day, quantity: all_fires}
+  - id: figure_map
+    use: render.map
+    required: false
+    with: {grid: $fire_part, title: $matched.map_title}
+
+outputs:
+  findings:
+    - {name: days_above_standard, value: $matched.summary.days_above_standard, unit: days}
+    - {name: days_above_standard_with_large_modelled_fire_part, value: $matched.summary.above_with_large_impact}
+    - {name: days_above_standard_with_moderate_modelled_fire_part, value: $matched.summary.above_with_moderate_impact}
+    - {name: days_above_standard_with_modelled_fire_part_between_minimal_and_moderate, value: $matched.summary.above_between_minimal_and_moderate}
+    - {name: days_above_standard_with_minimal_modelled_fire_part, value: $matched.summary.above_with_minimal_impact}
+    - {name: days_above_standard_with_no_model_value, value: $matched.summary.above_not_modelled}
+    - {name: largest_modelled_fire_part, value: $matched.summary.largest_fire_impact}
+    - {name: highest_exceeding_value, value: $exceedances.summary.max, unit: $exceedances.unit, optional: true}
+    - {name: monitor_days_compared, value: $matched.summary.monitor_days_compared, unit: monitor-days}
+    - {name: mean_model_bias, value: $matched.summary.mean_bias, unit: ppb}
+    - {name: mean_model_bias_above_standard, value: $matched.summary.mean_bias_above_standard, unit: ppb, optional: true}
+  figures:
+    - $figure_table
+    - {from: $figure_map, optional: true}
+  data:
+    - $matched
+    - $modelled
+    - {from: $fire_part, optional: true}
+    - $readings
+    - $exceedances
+    - $find
