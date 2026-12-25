@@ -124,8 +124,10 @@ from tta_backend.services.chart_service import ChartLink, ChartService, chart_re
 from tta_backend.services.connector_credential_service import (
     CONNECTOR_TYPE_EARTHDATA,
     CONNECTOR_TYPE_AIRNOW,
+    CONNECTOR_TYPE_FIRMS,
     CONNECTOR_TYPE_EPA_AQS,
     AirNowKeyInjector,
+    FirmsKeyInjector,
     AqsCredentialInjector,
     EdlCredentialInjector,
 )
@@ -181,11 +183,13 @@ class ConnectorCredentials:
 
     def __init__(
         self, user_id: str, edl: EdlCredentialInjector, aqs: AqsCredentialInjector, airnow: AirNowKeyInjector,
+        firms: FirmsKeyInjector,
     ) -> None:
         self._user_id = user_id
         self._edl = edl
         self._aqs = aqs
         self._airnow = airnow
+        self._firms = firms
 
     async def secret(self, connector: str) -> str | None:
         if connector == CONNECTOR_TYPE_EARTHDATA:
@@ -195,6 +199,8 @@ class ConnectorCredentials:
             return None if pair is None else json.dumps({"email": pair.email, "key": pair.key})
         if connector == CONNECTOR_TYPE_AIRNOW:
             return await self._airnow.resolve_key(self._user_id)
+        if connector == CONNECTOR_TYPE_FIRMS:
+            return await self._firms.resolve_key(self._user_id)
         return None
 
 
@@ -477,7 +483,7 @@ def earthdata_ready(manager: Any) -> bool:
 
 def connector_reachable(manager: Any) -> Reachable:
     """Which connectors' services are up, read from the connection state at each call.
-    Only the earthdata service can be down; EPA AQS and AirNow are always reachable."""
+    Only the earthdata service can be down; EPA AQS, AirNow and NASA FIRMS are always reachable."""
 
     def reachable(connector: str) -> bool:
         return connector != CONNECTOR_TYPE_EARTHDATA or earthdata_ready(manager)
@@ -533,7 +539,9 @@ def payload_root(settings: Settings) -> str:
 
 
 # The connectors the frontend can open its connect flow for.
-CONNECT_LINKED: frozenset[str] = frozenset({CONNECTOR_TYPE_EARTHDATA, CONNECTOR_TYPE_EPA_AQS, CONNECTOR_TYPE_AIRNOW})
+CONNECT_LINKED: frozenset[str] = frozenset({
+    CONNECTOR_TYPE_EARTHDATA, CONNECTOR_TYPE_EPA_AQS, CONNECTOR_TYPE_AIRNOW, CONNECTOR_TYPE_FIRMS,
+})
 
 
 class StoppedConnectors:
@@ -1132,6 +1140,7 @@ async def build_harness_chat(
     edl: EdlCredentialInjector,
     aqs: AqsCredentialInjector,
     airnow: AirNowKeyInjector,
+    firms: FirmsKeyInjector,
 ) -> HarnessChat:
     """The app's chat host on its Postgres, its checkpointer and its earthdata connection.
 
@@ -1189,7 +1198,7 @@ async def build_harness_chat(
         )
 
     def credentials(user_id: str) -> Credentials:
-        return ConnectorCredentials(user_id, edl, aqs, airnow)
+        return ConnectorCredentials(user_id, edl, aqs, airnow, firms)
 
     return HarnessChat(
         supervisor=supervisor, stores=stores, ports=ports, credentials=credentials,

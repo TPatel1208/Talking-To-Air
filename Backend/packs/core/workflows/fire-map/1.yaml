@@ -1,0 +1,31 @@
+name: fire-map
+version: 1
+status: draft
+description: Map NASA FIRMS active fire detections over an area for a date or dates.
+examples:
+  - Were there active fires in Pennsylvania on 2026-11-20?
+  - Show the fires in northern California for the past 3 days.
+
+inputs:
+  area:  {type: area, ask: "Which area?"}
+  dates: {type: date_range, ask: "Which date or dates?"}
+  # time: hours before the end of the period; frp: fire radiative power.
+  color: {type: choice, options: [time, frp], default: time}
+
+steps:
+  - id: fires
+    use: sources.fires.detections
+    with: {area: $area, start: $dates.start, end: $dates.end}
+  - id: figure
+    use: render.polygon_map
+    with: {points: $fires, fire_color: $color}
+
+outputs:
+  findings:
+    - {name: fire_detections_utc, value: $fires.summary.detections, unit: detections (UTC day)}
+    # The two by UTC day are only for a period of more than one day.
+    - {name: fire_detections_by_utc_day, value: $fires.summary.by_utc_day, optional: true}
+    - {name: highest_fire_radiative_power, value: $fires.summary.max_frp, unit: MW, optional: true}
+    - {name: highest_fire_radiative_power_utc_day, value: $fires.summary.max_frp_utc_day, optional: true}
+  figures: [$figure]
+  data: [$fires]

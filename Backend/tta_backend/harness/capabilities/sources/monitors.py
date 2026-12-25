@@ -857,6 +857,13 @@ annual_summary = _summary("annual")
 # exceedance days
 
 
+def _highest_by_day(highest: dict[str, float]) -> str:
+    """Each exceedance day with its highest value across the monitors, as "2025-01-01=53.2 2025-01-04=37.6"."""
+    shown = " ".join(f"{day}={highest[day]:g}" for day in sorted(highest)[:MAX_DAYS_LISTED])
+    left = len(highest) - MAX_DAYS_LISTED
+    return f"{shown} and {left} more days" if left > 0 else shown
+
+
 async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
     p = call.params
     pollutant = _pollutant(p.pollutant)
@@ -904,6 +911,7 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
     columns = ["date", "site_id", "name", "lat", "lon", "value", "unit", "measured", "level", "aqi"]
     frame = pd.DataFrame(days, columns=columns).sort_values(["date", "site_id"], kind="stable").reset_index(drop=True)
     dates = sorted(set(frame["date"].astype(str)))
+    highest = {str(day): float(value) for day, value in frame.groupby("date")["value"].max().items()}
     decimals = _decimals(pollutant)
     statistic = f"{standard.statistic}, truncated to {decimals} decimals in {unit}"
     disclosures.append(
@@ -947,6 +955,7 @@ async def _exceedance_days(call: Call[SummaryParams]) -> CapabilityResult:
             "value": statistic,
             "days": dates[:MAX_DAYS_LISTED],
             "days_truncated": len(dates) > MAX_DAYS_LISTED,
+            **({"highest_by_day": _highest_by_day(highest)} if dates else {}),
         },
         disclosures=tuple(disclosures),
     )

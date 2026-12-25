@@ -44,6 +44,17 @@ CONNECTOR_REGISTRY: list[dict[str, str]] = [
             " Paste the API key AirNow emailed you."
         ),
     },
+    {
+        "connector_type": "firms",
+        "display_name": "NASA FIRMS",
+        "auth_method": "api_key",
+        "token_docs_url": "https://firms.modaps.eosdis.nasa.gov/api/map_key/",
+        "docs_link_label": "Get a free MAP_KEY from NASA FIRMS",
+        "description": (
+            "Active fire detections from NASA satellites, on your own request budget."
+            " Paste the MAP_KEY FIRMS emailed you; it is not your Earthdata login."
+        ),
+    },
 ]
 
 CONNECTOR_REGISTRY_BY_TYPE: dict[str, dict[str, str]] = {

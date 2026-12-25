@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 CONNECTOR_TYPE_EARTHDATA = "earthdata"
 CONNECTOR_TYPE_EPA_AQS = "epa_aqs"
 CONNECTOR_TYPE_AIRNOW = "airnow"
+CONNECTOR_TYPE_FIRMS = "firms"
 DEFAULT_CACHE_TTL_SECONDS = 30.0
 
 
@@ -199,3 +200,23 @@ def get_airnow_key_injector() -> AirNowKeyInjector:
     """The one process-wide instance, shared by the chat host (which
     resolves through it) and api.py (which invalidates it)."""
     return AirNowKeyInjector(get_settings())
+
+
+class FirmsKeyInjector(_ConnectorSecretInjector):
+    """Resolves a researcher's own NASA FIRMS MAP_KEY, stored as the bare key by
+    api.py's PUT /connectors/firms/key."""
+
+    connector_type = CONNECTOR_TYPE_FIRMS
+    expiry_required = False
+    decrypt_failed_event = "firms_key_decrypt_failed"
+
+    async def resolve_key(self, user_id: str) -> str | None:
+        secret = await self._resolve_secret(user_id)
+        return secret or None
+
+
+@cache
+def get_firms_key_injector() -> FirmsKeyInjector:
+    """The one process-wide instance, shared by the chat host (which
+    resolves through it) and api.py (which invalidates it)."""
+    return FirmsKeyInjector(get_settings())

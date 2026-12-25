@@ -29,7 +29,30 @@ export function waitForSmokeMap(map, signal, timeoutMs = 20000) {
   })
 }
 
-export async function smokeMapPng(map, { signal, createCanvas = () => document.createElement('canvas') } = {}) {
+// The point legend takes a title row and then its entries, in wider columns than smoke's.
+function pointLegendLayout(legend, cssWidth) {
+  const columns = Math.max(1, Math.min(4, Math.floor((cssWidth - 24) / 150)))
+  return { columns, height: legend ? (1 + Math.ceil(legend.entries.length / columns)) * 28 : 0 }
+}
+
+function drawPointLegend(ctx, { title, entries }, { columns, cssWidth, top }) {
+  const width = (cssWidth - 24) / columns
+  ctx.font = '14px sans-serif'
+  ctx.fillStyle = '#202020'
+  ctx.fillText(title, 12, top + 7, cssWidth - 24)
+  entries.forEach(({ label, color }, index) => {
+    const x = 12 + (index % columns) * width
+    const y = top + 28 + Math.floor(index / columns) * 28
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.arc(x + 7, y + 7, 7, 0, 2 * Math.PI)
+    ctx.fill()
+    ctx.fillStyle = '#202020'
+    ctx.fillText(label, x + 21, y + 7)
+  })
+}
+
+export async function smokeMapPng(map, { signal, legend, createCanvas = () => document.createElement('canvas') } = {}) {
   await waitForSmokeMap(map, signal)
   if (signal?.aborted) throw new DOMException('Export cancelled.', 'AbortError')
   // Capture the existing framebuffer, not a second map or a stretched screenshot.
@@ -41,7 +64,8 @@ export async function smokeMapPng(map, { signal, createCanvas = () => document.c
   const scale = source.width / cssWidth
   const columns = Math.max(1, Math.min(4, Math.floor((cssWidth - 24) / 110)))
   const rows = Math.ceil(SMOKE_LEGEND.length / columns)
-  const footerHeight = 24 + rows * 28 + 36
+  const points = pointLegendLayout(legend, cssWidth)
+  const footerHeight = 24 + rows * 28 + points.height + (legend ? 52 : 36)
   const output = createCanvas()
   output.width = source.width
   output.height = source.height + Math.ceil(footerHeight * scale)
@@ -63,9 +87,12 @@ export async function smokeMapPng(map, { signal, createCanvas = () => document.c
       ctx.fillStyle = '#202020'
       ctx.fillText(label, x + 21, y + 7)
     })
+    if (legend) drawPointLegend(ctx, legend, { columns: points.columns, cssWidth, top: top + rows * 28 })
+    const credits = top + rows * 28 + points.height
     ctx.font = '11px sans-serif'
-    ctx.fillText('© OpenStreetMap contributors', 12, top + rows * 28 + 6)
-    ctx.fillText('Smoke data: NOAA HMS', 12, top + rows * 28 + 22)
+    ctx.fillText('© OpenStreetMap contributors', 12, credits + 6)
+    ctx.fillText('Smoke data: NOAA HMS', 12, credits + 22)
+    if (legend) ctx.fillText('Fire data: NASA FIRMS', 12, credits + 38)
     return await new Promise((resolve, reject) => {
       output.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG encoding failed. Please try again.')), 'image/png')
     })

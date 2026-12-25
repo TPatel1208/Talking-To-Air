@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useConnectors } from '../hooks/useConnectors'
 import { buildCredentialRequest, connectorBadge, credentialFields, isConnectorLinked } from '../utils/connectorCard'
 
-const CONNECTOR_ICONS = { earthdata: '🛰️', epa_aqs: '📡', airnow: '🌫️' }
+const CONNECTOR_ICONS = { earthdata: '🛰️', epa_aqs: '📡', airnow: '🌫️', firms: '🔥' }
 
 function ConnectorCard({ connector, onSave, onDisconnect, focused = false }) {
   const [expanded, setExpanded] = useState(focused)

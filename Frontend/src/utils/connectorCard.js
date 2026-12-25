@@ -28,7 +28,7 @@ export function isConnectorLinked(connector) {
 
 // The inputs a card's form shows, by the registry's auth_method: "token"
 // pastes one token, "email_key" (EPA AQS) takes the signup email and key,
-// "api_key" (AirNow) takes one key.
+// "api_key" (AirNow, NASA FIRMS) takes one key.
 export function credentialFields(connector) {
   if (connector?.auth_method === 'email_key') {
     return [
@@ -37,7 +37,8 @@ export function credentialFields(connector) {
     ]
   }
   if (connector?.auth_method === 'api_key') {
-    return [{ name: 'key', type: 'password', placeholder: 'API key AirNow emailed you', autoComplete: 'off' }]
+    const placeholder = connector.connector_type === 'firms' ? 'MAP_KEY NASA FIRMS emailed you' : 'API key AirNow emailed you'
+    return [{ name: 'key', type: 'password', placeholder, autoComplete: 'off' }]
   }
   return [{ name: 'token', type: 'password', placeholder: 'Paste your token', autoComplete: 'off' }]
 }

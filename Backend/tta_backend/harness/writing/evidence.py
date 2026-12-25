@@ -19,7 +19,7 @@ from tta_backend.datasets.printing import printed_finding
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
 from tta_backend.harness.handles.pollutant import finding_pollutant
-from tta_backend.harness.results import Result
+from tta_backend.harness.results import Finding, Result
 from tta_backend.harness.run_context import RunContext
 from tta_backend.harness.trace import RunNotFound, TraceEntry
 from tta_backend.harness.writing.port import DeskArtifact
@@ -108,6 +108,17 @@ def _lines(texts: Sequence[str]) -> list[str]:
     return [_cut(text, _LINE_CHARS) for text in list(dict.fromkeys(texts))[:_MAX_LINES]]
 
 
+# Findings that list a value per day as compact text for the agent to compare; a report shows such values in a table.
+_NOT_FOR_REPORTS = frozenset({"fire_detections_by_utc_day", "exceedance_days_highest_values"})
+
+
+def _reportable(evidence: Evidence) -> list[tuple[int, Finding]]:
+    """The findings a report may cite, each with its place in the run's findings."""
+    return [
+        (index, f) for index, f in enumerate(evidence.result.findings[:_MAX_FINDINGS]) if f.name not in _NOT_FOR_REPORTS
+    ]
+
+
 def _reading(finding: Any) -> dict[str, Any]:
     read: dict[str, Any] = {"value": finding.value}
     for name in ("unit", "period", "region"):
@@ -160,9 +171,9 @@ def outline_view(evidence: Evidence, artifacts: Mapping[str, DeskArtifact] | Non
     the desk described them, so it can plan a section for each; a count of its charts when the desk
     described none of them."""
     view = _common(evidence, _OUTLINE_INTERPRETATION_CHARS)
-    findings = evidence.result.findings[:_MAX_FINDINGS]
+    findings = _reportable(evidence)
     if findings:
-        view["findings"] = [{"name": f.name, **_reading(f)} for f in findings]
+        view["findings"] = [{"name": f.name, **_reading(f)} for _, f in findings]
     described = [artifacts[i] for i in dict.fromkeys(evidence.result.charts) if i in artifacts] if artifacts else []
     if not described:
         view["charts"] = len(evidence.result.charts)
@@ -187,7 +198,7 @@ def writer_view(
     without a pollutant's reporting decimals, so the writer sees its shape but not always its final decimals.
     """
     view = _common(evidence, _WRITER_INTERPRETATION_CHARS)
-    findings = evidence.result.findings[:_MAX_FINDINGS]
+    findings = _reportable(evidence)
     if findings:
         shown = printed or {}
         view["findings"] = [
@@ -196,7 +207,7 @@ def writer_view(
                 **_reading(f),
                 "prints": shown.get((evidence.run_id, index)) or printed_finding(f.value, f.unit),
             }
-            for index, f in enumerate(findings)
+            for index, f in findings
         ]
     described = [artifacts[i] for i in dict.fromkeys(evidence.result.charts) if i in artifacts]
     figures = [

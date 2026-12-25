@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import  * as maplibregl from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
-import { fitSmokeMap, overlayPointsGeoJSON, smokeMapBounds, smokeMapStyle } from '../utils/hmsMap.js'
+import { fitSmokeMap, smokeMapBounds, smokeMapStyle } from '../utils/hmsMap.js'
 import { SMOKE_COLORS as COLORS, SMOKE_LEGEND, smokeMapPng } from '../utils/hmsMapExport.js'
+import { addPointOverlay, noFiresNotice, pointLegend } from '../utils/mapPoints.js'
+import PointLegend from './PointLegend.jsx'
 import { API_BASE } from '../config.js'
 
 export default function MapLibreSmokePanel({ payload }) {
@@ -50,16 +52,12 @@ export default function MapLibreSmokePanel({ payload }) {
               'light', COLORS.light, 'medium', COLORS.medium, 'heavy', COLORS.heavy, COLORS.unknown] } })
           map.addLayer({ id: 'smoke-line', type: 'line', source: 'smoke',
             paint: { 'line-color': '#594c46', 'line-width': 0.6 } })
-          const points = overlayPointsGeoJSON(payload)
-          if (points.features.length) {
-            map.addSource('overlay-points', { type: 'geojson', data: points })
-            map.addLayer({ id: 'overlay-points', type: 'circle', source: 'overlay-points',
-              paint: { 'circle-radius': 4, 'circle-color': '#111827', 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 1 } })
-          }
+          addPointOverlay(map, payload, (lngLat, text) => new maplibregl.Popup().setLngLat(lngLat).setText(text).addTo(map))
           loaded = true
           map.resize()
           fitSmokeMap(map, bounds, container.current)
           map.on('click', 'smoke-fill', event => {
+            if (event.defaultPrevented) return
             const properties = event.features?.[0]?.properties || {}
             new maplibregl.Popup().setLngLat(event.lngLat).setText(
               `${properties.density} smoke | ${properties.satellite} | ${properties.start} – ${properties.end}`,
@@ -100,7 +98,7 @@ export default function MapLibreSmokePanel({ payload }) {
     try {
       if (!map) throw new Error('The map is not ready yet.')
       if (tileFailure.current) throw new Error('Basemap tiles failed to load. Reload the map before exporting PNG.')
-      const blob = await smokeMapPng(map, { signal: controller.signal })
+      const blob = await smokeMapPng(map, { signal: controller.signal, legend: pointLegend(payload) })
       if (controller.signal.aborted) return
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -126,6 +124,8 @@ export default function MapLibreSmokePanel({ payload }) {
         {exportState?.source === payload && exportState.busy ? 'Exporting PNG…' : 'Download PNG'}
       </button>
     </div>
+    <PointLegend chart={payload} />
+    {noFiresNotice(payload) && <p>{noFiresNotice(payload)}</p>}
     {failure?.source === payload && <p role="alert">{failure.message}</p>}
     {exportState?.source === payload && exportState.error && <p role="alert">{exportState.error}</p>}
     {!payload.feature_count && <p>No usable smoke polygons in this region. This does not mean smoke-free conditions.</p>}

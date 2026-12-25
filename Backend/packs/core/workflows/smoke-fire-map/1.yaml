@@ -1,0 +1,33 @@
+name: smoke-fire-map
+version: 1
+status: draft
+description: Map NOAA HMS smoke plumes and NASA FIRMS active fires together on one map, over an area for one date.
+examples:
+  - Map the smoke and active fires over California on 2025-01-09.
+  - Were there fires under the smoke over Oregon on 2024-07-20?
+
+inputs:
+  area:  {type: area, ask: "Which area?"}
+  date:  {type: date, ask: "Which date?"}
+  # time: hours before the end of the day; frp: fire radiative power.
+  color: {type: choice, options: [time, frp], default: time}
+
+steps:
+  - id: extent
+    use: sources.smoke.get_extent
+    with: {date: $date, area: $area}
+  - id: fires
+    use: sources.fires.detections
+    with: {area: $area, start: $date, end: $date}
+  - id: figure
+    use: render.polygon_map
+    with: {polygons: [$extent], points: $fires, fire_color: $color}
+
+outputs:
+  findings:
+    - {name: plumes, value: $extent.summary.plumes, unit: plumes}
+    - {name: smoke_area, value: $extent.summary.area_km2, unit: km2, optional: true}
+    - {name: fire_detections_utc, value: $fires.summary.detections, unit: detections (UTC day)}
+    - {name: highest_fire_radiative_power, value: $fires.summary.max_frp, unit: MW, optional: true}
+  figures: [$figure]
+  data: [$extent, $fires]

@@ -551,6 +551,24 @@ class NetworkRuleRuns(PackRun):
         one = await self.run_v6()
         self.assertEqual((one["monitors_found"], one["monitors_with_readings"]), (2, 1))
 
+    async def test_v7_dates_the_exceedance_days(self):
+        given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES}
+        self.aqs.rows["dailyData"] = [
+            daily_row(SITE_A, "2024-06-01", 0.085), daily_row(SITE_B, "2024-06-01", 0.092),
+            daily_row(SITE_A, "2024-06-02", 0.045),
+        ]
+        result = await self.f.start(given, name="monitor-readings", version=7)
+        found = {f.name: f.value for f in result.findings}
+        self.assertEqual((found["exceedance_days"], found["exceedance_days_highest_values"]), (1, "2024-06-01=0.092"))
+
+    async def test_v7_has_no_dates_when_no_day_exceeds(self):
+        given = {"pollutant": "o3", "area": "New Jersey", "dates": self.AQS_DATES}
+        self.aqs.rows["dailyData"] = [daily_row(SITE_A, "2024-06-01", 0.045)]
+        none = await self.f.start(given, name="monitor-readings", version=7)
+        self.assertEqual(none.status, "done", none.reason)
+        self.assertIn("exceedance_days", self.names(none))
+        self.assertNotIn("exceedance_days_highest_values", self.names(none))
+
     async def test_v6_counts_the_airnow_monitors_that_had_readings(self):
         for pollutant in ("o3", "no2"):
             with self.subTest(pollutant):

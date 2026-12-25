@@ -657,6 +657,7 @@ class ExceedanceTests(_MonitorCase):
         self.assertEqual(result.summary["max"], 0.075)
         self.assertEqual(result.values["standard"], "Ozone 8-hour NAAQS (Ozone 8-hour 2015)")
         self.assertEqual((result.values["level"], result.values["days"]), (0.07, ["2024-06-01"]))
+        self.assertEqual(result.values["highest_by_day"], "2024-06-01=0.075")
         self.assertTrue(any(d.startswith("Applied the Ozone 8-hour NAAQS of 0.07 ppm") for d in result.disclosures))
         self.assertIn("level of 0.07 ppm; 1 of the days in the period exceeded it", result.method)
         self.assertTrue(any(d.startswith("Daily values were truncated to the standard's reporting precision (3 decimals")

@@ -10,6 +10,7 @@ import cartopy.crs as ccrs
 import shapefile
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import PathCollection
+from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from matplotlib.text import Annotation
 from PIL import Image
@@ -171,6 +172,24 @@ class ExtentTests(unittest.TestCase):
         west, east, south, north = print_figures.map_extent(_monitor_map(1)) or (0, 0, 0, 0)
         self.assertGreaterEqual(east - west, print_figures.MIN_SPAN_DEG)
         self.assertGreaterEqual(north - south, print_figures.MIN_SPAN_DEG)
+
+    def test_a_fire_map_draws_each_colour_and_its_legend(self):
+        fires = [{"lat": 40.0 + i / 10, "lon": -75.0, "value": 5.0, "color": c} for i, c in enumerate(["#7f0000", "#e60000"])]
+        legend = {"title": "Fires by time", "entries": [{"label": "Under 1 hour", "color": "#7f0000"}]}
+        for features in ([], [_polygon(-76, 40, -74, 41)]):
+            with self.subTest(smoke=bool(features)):
+                payload = _polygon_map(features, [-76, 39, -74, 41], fires)
+                payload["overlays"]["points"].update(style="fires", legend=legend)
+                fig = print_figures.draw_figure(payload)
+                [drawn] = [c for c in fig.axes[0].collections if isinstance(c, PathCollection) and len(c.get_offsets()) == 2]
+                self.assertEqual([to_hex(c) for c in drawn.get_facecolors()], ["#7f0000", "#e60000"])
+                [key] = fig.legends
+                labels = [t.get_text() for t in key.get_texts()]
+                self.assertEqual((key.get_title().get_text(), labels[-1]), ("Fires by time", "Under 1 hour"))
+                self.assertEqual(len(labels), 1 + bool(features))
+                self.assertEqual(print_figures.draw_figure(payload, legend=False).legends, [])
+                # Panels of fires keep their own legends.
+                self.assertIsNone(print_figures.map_key([payload, payload]))
 
     def test_polygon_map_uses_bounds_then_points(self):
         framed = print_figures.map_extent(_polygon_map([_polygon(-80, 40, -72, 43)], [-80, 40, -72, 43]))

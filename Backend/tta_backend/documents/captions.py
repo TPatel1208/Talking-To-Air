@@ -17,6 +17,7 @@ from typing import Any
 from tta_backend.datasets.printing import prose_date, quantity_name
 from tta_backend.datasets.registry import load_registry
 from tta_backend.documents.artifacts import is_map_table
+from tta_backend.domain.charts.fires import QUANTITY as FIRE_QUANTITY
 from tta_backend.domain.weather.variables import VARIABLES
 
 # Products whose readings are preliminary by nature.
@@ -113,8 +114,10 @@ NAMES = {"no2": "NO2", "o3": "O3", "so2": "SO2", "co": "CO", "hcho": "HCHO", "pm
 
 
 def quantity_text(quantity: str) -> str:
-    """A weather variable by its name; any other recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
+    """A weather variable by its name; fire detections as such; any other recorded quantity as a caption prints it: words, not snake case, its qualifiers in brackets or after a
     comma left out, a leading "the" after the pollutant dropped, and chemical names in capitals."""
+    if quantity == FIRE_QUANTITY:
+        return "active fire detections"
     if quantity in VARIABLES:
         return VARIABLES[quantity].name
     named = quantity_name(quantity)
@@ -142,8 +145,15 @@ def _monitors(payloads: Sequence[Mapping[str, Any]], products: set[str]) -> int 
     return len(sites) or None
 
 
+def _only_points(payload: Mapping[str, Any]) -> bool:
+    """Whether a polygon map was given points and no polygons."""
+    return bool(payload.get("overlays")) and not payload.get("polygons")
+
+
 def _features(payloads: Sequence[Mapping[str, Any]]) -> int | None:
     if not payloads or any(p.get("type") != "polygon_map" for p in payloads):
+        return None
+    if any(_only_points(p) for p in payloads):
         return None
     counts = [p.get("feature_count") for p in payloads]
     return sum(c for c in counts if isinstance(c, int)) if all(isinstance(c, int) for c in counts) else None

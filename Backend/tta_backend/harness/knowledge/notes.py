@@ -38,7 +38,9 @@ _FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\
 _ERROR_PREFIX = "Value error, "
 # Products a source records on its results that are not in the dataset
 # registry; a note keyed to one applies to that source's results.
-SOURCE_PRODUCTS = frozenset({"AirNow", "AirNow weather", "NOAA HRRR", "NOAA NCEI hourly stations"})
+SOURCE_PRODUCTS = frozenset({
+    "AirNow", "AirNow weather", "NASA FIRMS active fires", "NOAA HRRR", "NOAA NCEI hourly stations",
+})
 # Quantities an operation computes, which no registered dataset measures.
 DERIVED_QUANTITIES = frozenset({"hcho_no2_ratio"})
 

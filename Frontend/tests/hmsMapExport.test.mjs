@@ -20,7 +20,8 @@ function canvasFixture(encoding = 'success') {
   const calls = []
   const ctx = { fillRect: (...args) => calls.push(['rect', ...args]),
     drawImage: (...args) => calls.push(['image', ...args]), scale: (...args) => calls.push(['scale', ...args]),
-    fillText: (...args) => calls.push(['text', ...args]) }
+    fillText: (...args) => calls.push(['text', ...args]),
+    beginPath: () => calls.push(['path']), arc: (...args) => calls.push(['arc', ...args]), fill: () => calls.push(['fill']) }
   const canvas = { getContext: () => ctx, toBlob(callback, type) {
     assert.equal(type, 'image/png')
     if (encoding === 'cors') throw new DOMException('Tainted canvas', 'SecurityError')
@@ -89,4 +90,23 @@ test('legend wraps on narrow maps without changing the viewport', async () => {
   const labels = calls.filter(call => call[0] === 'text').slice(0, 4)
   assert.ok(labels.every(call => call[2] === 33))
   assert.ok(labels[3][3] > labels[0][3])
+})
+
+test('the point legend and fire credit are drawn under the smoke legend, only when given', async () => {
+  const bare = canvasFixture()
+  await smokeMapPng(fakeMap(), { createCanvas: () => bare.canvas })
+  const none = canvasFixture()
+  await smokeMapPng(fakeMap(), { legend: null, createCanvas: () => none.canvas })
+  assert.deepEqual(none.calls, bare.calls)
+
+  const { canvas, calls } = canvasFixture()
+  await smokeMapPng(fakeMap(), { createCanvas: () => canvas,
+    legend: { title: 'Fire age', entries: [{ label: 'Under 1 hour', color: '#7f0000' }] } })
+  const text = calls.filter(call => call[0] === 'text')
+  assert.deepEqual(text.map(call => call[1]), ['Light', 'Medium', 'Heavy', 'Unknown', 'Fire age', 'Under 1 hour',
+    '© OpenStreetMap contributors', 'Smoke data: NOAA HMS', 'Fire data: NASA FIRMS'])
+  const heights = text.map(call => call[3])
+  assert.ok(heights.every((y, i) => i < 4 || y > heights[i - 1]))
+  assert.equal(calls.filter(call => call[0] === 'arc').length, 1)
+  assert.equal(canvas.height, bare.canvas.height + (2 * 28 + 16) * 2)
 })

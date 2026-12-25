@@ -1,0 +1,1 @@
+"""Active fire detections."""

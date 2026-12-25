@@ -1032,11 +1032,15 @@ class CredentialTests(unittest.IsolatedAsyncioTestCase):
         aqs.resolve_credentials = AsyncMock(return_value=AqsCredentials(email="a@example.test", key="k"))
         airnow = AsyncMock()
         airnow.resolve_key = AsyncMock(return_value="airnow-key")
-        credentials = ConnectorCredentials("user-a", edl, aqs, airnow)
+        firms = AsyncMock()
+        firms.resolve_key = AsyncMock(return_value="map-key")
+        credentials = ConnectorCredentials("user-a", edl, aqs, airnow, firms)
 
         self.assertEqual(await credentials.secret("earthdata"), "edl-token")
         self.assertEqual(await credentials.secret("airnow"), "airnow-key")
         airnow.resolve_key.assert_awaited_with("user-a")
+        self.assertEqual(await credentials.secret("firms"), "map-key")
+        firms.resolve_key.assert_awaited_with("user-a")
         self.assertEqual(json.loads(await credentials.secret("epa_aqs")), {"email": "a@example.test", "key": "k"})
         self.assertIsNone(await credentials.secret("unknown"))
         edl.resolve.assert_awaited_with("user-a")
@@ -1049,10 +1053,13 @@ class CredentialTests(unittest.IsolatedAsyncioTestCase):
         aqs.resolve_credentials = AsyncMock(return_value=None)
         airnow = AsyncMock()
         airnow.resolve_key = AsyncMock(return_value=None)
-        credentials = ConnectorCredentials("user-a", edl, aqs, airnow)
+        firms = AsyncMock()
+        firms.resolve_key = AsyncMock(return_value=None)
+        credentials = ConnectorCredentials("user-a", edl, aqs, airnow, firms)
         self.assertIsNone(await credentials.secret("earthdata"))
         self.assertIsNone(await credentials.secret("epa_aqs"))
         self.assertIsNone(await credentials.secret("airnow"))
+        self.assertIsNone(await credentials.secret("firms"))
 
 
 class EarthdataGateTests(unittest.IsolatedAsyncioTestCase):

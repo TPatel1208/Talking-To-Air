@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from pydantic import JsonValue
 
+from tta_backend.domain.charts.fires import QUANTITY as FIRE_QUANTITY
+from tta_backend.domain.charts.fires import FireColor, date_spans, fire_legend, fire_points, reference_time
 from tta_backend.domain.charts.summary import chart_model_summary
 from tta_backend.harness.capabilities.call import Call
 from tta_backend.harness.capabilities.common import period_json, refusal
@@ -41,6 +43,7 @@ REFUSALS: dict[str, str] = {
     "palette_style": "{name}: the palette {palette} does not suit a {style} map; use one of {choices}.",
     "bad_range": "{name}: vmin and vmax must be given together as finite numbers, with vmin below vmax.",
     "off_centre_range": "{name}: a diverging map is centred on zero, so vmin must be minus vmax.",
+    "no_layers": "{name}: give polygons, points or both; there is nothing to draw.",
     "no_days": "{name}: {param} has no dated time axis or date column, so it cannot be drawn one map per day.",
     "too_many_days": "{name}: {param} covers {count} days; one map per day draws at most {limit}.",
 }
@@ -145,3 +148,25 @@ def point_overlay(frame: pd.DataFrame) -> tuple[list[dict[str, Any]], int]:
             point["value"] = float(value) if value is not None and np.isfinite(float(value)) else None
         points.append(point)
     return points, total
+
+
+FIRE_REFERENCE = "Fire colours count back from {reference} UTC, not from the time the map is viewed."
+FIRES_CUT = "Of {total} fire detections, the map draws the {drawn} with the highest radiative power."
+
+
+def points_layer(record: HandleRecord, frame: pd.DataFrame, *, fire_color: FireColor) -> tuple[dict[str, Any], list[str]]:
+    """The overlay for a points handle, and what to disclose of it: fire detections coloured with their legend,
+    any other points plain."""
+    if record.descriptor.quantity != FIRE_QUANTITY:
+        points, total = point_overlay(frame)
+        held = f"the first {len(points)} of {total}" if total > len(points) else f"all {total}"
+        return {"handle": record.id, "points": points}, [f"The chart data carries {held} points as an overlay (overlays.points)."]
+    period = record.descriptor.period
+    reference = reference_time(period.end if period is not None else None, record.created_at)
+    spans = date_spans(period.start, period.end) if period is not None else ()
+    drawn, total = fire_points(points_frame(frame), fire_color, reference, spans)
+    disclosures = [FIRE_REFERENCE.format(reference=f"{reference:%Y-%m-%d %H:%M}")] if fire_color == "time" and drawn and not spans else []
+    if total > len(drawn):
+        disclosures.append(FIRES_CUT.format(total=total, drawn=len(drawn)))
+    layer = {"handle": record.id, "style": "fires", "points": drawn, "legend": fire_legend(fire_color, reference, drawn, spans)}
+    return layer, disclosures
