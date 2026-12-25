@@ -45,12 +45,14 @@ EDGE = box_region("Edge", 179.8, 10.0, 179.9, 10.1, region_type="polygon")
 PUBLISHED = {
     "T2M": ("K", 293.15), "T2MDEW": ("K", 283.15), "U10M": ("m s-1", 3.0), "V10M": ("m s-1", -4.0),
     "SLP": ("Pa", 101325.0), "PRECTOTCORR": ("kg m-2 s-1", 0.001), "SWGDN": ("W m-2", 512.0), "CLDTOT": ("1", 0.25),
-    "PBLH": ("m", 850.0), "T850": ("K", 280.15), "H500": ("m", 5600.0), "QV2M": ("kg kg-1", 0.007), "PS": ("Pa", 100000.0),
+    "PBLH": ("m", 850.0), "T850": ("K", 280.15), "H850": ("m", 1500.0), "U850": ("m s-1", 8.0), "V850": ("m s-1", -6.0),
+    "H500": ("m", 5600.0), "QV2M": ("kg kg-1", 0.007), "PS": ("Pa", 100000.0),
 }
 SHARED = {
     "air_temperature": 20.0, "dew_point": 10.0, "eastward_wind": 3.0, "northward_wind": -4.0, "sea_level_pressure": 1013.25,
     "precipitation": 3.6, "solar_radiation": 512.0, "cloud_cover": 25.0, "mixing_height": 850.0, "temperature_850hpa": 7.0,
-    "height_500hpa": 5600.0,
+    "height_850hpa": 1500.0, "eastward_wind_850hpa": 8.0, "northward_wind_850hpa": -6.0, "height_500hpa": 5600.0,
+    "surface_pressure": 1000.0,
 }
 
 

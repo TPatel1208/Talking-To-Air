@@ -54,6 +54,10 @@ function chartDownloads(chart, onScreen) {
     return url ? [{ ...png, save: () => saveFromUrl(`${API_BASE}${url}`, satelliteImageFilename(chart)) }] : []
   }
 
+  if (chart.type === 'weather_chart') {
+    return chart.chart_id ? [{ ...png, save: () => saveFromUrl(`${API_BASE}/chart/${chart.chart_id}/export.png`, `${base}.png`) }] : []
+  }
+
   const options = []
   if (chart.chart_id && chart.export) {
     options.push({ ...png, save: () => saveFromUrl(`${API_BASE}/chart/${chart.chart_id}/export.png`, `${base}.png`) })

@@ -34,7 +34,11 @@ _ALL = (
     WeatherVariable("cloud_cover", "Cloud cover", "%", "fraction of the sky"),
     WeatherVariable("mixing_height", "Mixing height", "m", "planetary boundary layer height above ground"),
     WeatherVariable("temperature_850hpa", "Temperature at 850 hPa", "degC"),
+    WeatherVariable("height_850hpa", "Height of the 850 hPa surface", "m"),
+    WeatherVariable("eastward_wind_850hpa", "Eastward wind at 850 hPa", "m/s", "positive towards the east"),
+    WeatherVariable("northward_wind_850hpa", "Northward wind at 850 hPa", "m/s", "positive towards the north"),
     WeatherVariable("height_500hpa", "Height of the 500 hPa surface", "m"),
+    WeatherVariable("surface_pressure", "Surface pressure", "hPa", "at the ground, not reduced to sea level"),
 )
 VARIABLES: Mapping[str, WeatherVariable] = MappingProxyType({v.key: v for v in _ALL})
 
@@ -48,7 +52,7 @@ def weather_name(quantity: str) -> str:
 
 
 # Averaged as they are, and combined into a wind only as means.
-WIND_COMPONENTS = frozenset({"eastward_wind", "northward_wind"})
+WIND_COMPONENTS = frozenset({"eastward_wind", "northward_wind", "eastward_wind_850hpa", "northward_wind_850hpa"})
 
 
 @dataclass(frozen=True)

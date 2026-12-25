@@ -1,0 +1,22 @@
+name: spc-upper-air-chart
+version: 1
+status: draft
+description: Show the 850 mb (850 hPa) weather chart of the contiguous US for one date, as published by NOAA's Storm Prediction Center from weather balloon readings at 00 or 12 UTC. This is the default for any 850 mb map or upper-air analysis, and the chart air quality reports usually print. It cannot mark a place or fires, or show another hour; use upper-air-map for those.
+examples:
+  - Show the 850 mb map for June 25, 2023.
+  - Show me the 850 mb upper air analysis for April 13, 2023 at 00 UTC.
+
+inputs:
+  date: {type: date, ask: "Which date?"}
+  # The UTC hour the weather balloons flew.
+  hour: {type: choice, options: ["00", "12"], default: "12"}
+
+steps:
+  - id: chart
+    use: sources.spc.upper_air_chart
+    with: {date: $date, hour: $hour}
+
+outputs:
+  findings:
+    - {name: chart_valid_time, value: $chart.values.valid_time}
+  figures: [$chart]

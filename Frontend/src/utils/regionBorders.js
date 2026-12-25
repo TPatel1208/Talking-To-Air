@@ -1,5 +1,7 @@
 // US state border GeoJSON, fetched once per session and shared by every map
 // panel (Plotly scattergeo traces previously, MapLibre GeoJSON layers now).
+import { CONTOURS } from './upperAir.js'
+
 const STATES_URL = 'https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json'
 
 // How a state border is drawn, on the single map and on the comparison
@@ -8,6 +10,8 @@ const STATES_URL = 'https://raw.githubusercontent.com/PublicaMundi/MappingAPI/ma
 // and a light one alone would vanish on its yellow. The halo is drawn first.
 export const BORDER_LINE = {
   color: 'rgba(20,20,20,0.9)',
+  // Beside a weather chart's own dark lines, the borders are fainter.
+  mutedOpacity: 0.5,
   width: 1.1,
   haloColor: 'rgba(255,255,255,0.7)',
   haloWidth: 2.8,
@@ -17,7 +21,12 @@ export const BORDER_LINE = {
 // borders exist. The overlay is re-added on every recolor, and MapLibre puts a
 // layer added without a beforeId on top, which buried the borders.
 export function overlayBeforeId(map) {
-  return map.getLayer('region-borders-halo') ? 'region-borders-halo' : undefined
+  return map.getLayer('region-borders-halo') ? 'region-borders-halo' : bordersBeforeId(map)
+}
+
+// The beforeId for the borders: under a weather chart's lines and marks, when it has them.
+export function bordersBeforeId(map) {
+  return map.getLayer(CONTOURS) ? CONTOURS : undefined
 }
 
 let _bordersPromise = null

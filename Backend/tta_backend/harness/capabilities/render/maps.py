@@ -124,7 +124,7 @@ def _check_colours(call: Call[MapParams]) -> None:
 
 
 def _colours(p: MapParams, quantity: str | None) -> dict[str, Any]:
-    """The palette and range ``_build`` draws with: the caller's where given, else the quantity's own."""
+    """The palette and range ``build_heatmap`` draws with: the caller's where given, else the quantity's own."""
     chosen = by_name(p.palette) if p.palette is not None else None
     value_range, scale = None, None
     if p.vmin is not None and p.vmax is not None:
@@ -137,7 +137,7 @@ def _colours(p: MapParams, quantity: str | None) -> dict[str, Any]:
     }
 
 
-def _build(
+def build_heatmap(
     data: xr.DataArray, *, style: str, colormap: ColormapResolution, value_range: tuple[float, float] | None,
     scale: dict[str, Any] | None, title: str | None, place: str, title_place: str, col_info: dict[str, Any] | None,
     masking: dict[str, Any], handles: list[str], region: dict[str, Any] | None,
@@ -235,7 +235,7 @@ async def _render_map(call: Call[MapParams]) -> CapabilityResult:
         return await _render_days(call, record, grid)
 
     payload = await call.compute(
-        _build, grid.data, style=p.style, title=p.title, place=region_name(record), title_place=region_title(record),
+        build_heatmap, grid.data, style=p.style, title=p.title, place=region_name(record), title_place=region_title(record),
         col_info=col_info_for(record), masking=dict(grid.masking), handles=list(call.input_ids()),
         region=region_of(record), artifacts=call.env.context.artifacts, region_area=grid.region_area,
         **_colours(p, record.descriptor.quantity),
@@ -282,7 +282,7 @@ async def _render_days(call: Call[MapParams], record: Any, grid: Any) -> Capabil
     first: dict[str, Any] | None = None
     for day, steps in days:
         payload = await call.compute(
-            _build, grid.data.isel({time_dim: steps}), style=p.style, title=f"{base}, {day_label(day)}",
+            build_heatmap, grid.data.isel({time_dim: steps}), style=p.style, title=f"{base}, {day_label(day)}",
             place=region_name(record), title_place=region_title(record), col_info=col_info_for(record),
             masking=dict(grid.masking), handles=list(call.input_ids()), region=region_of(record),
             artifacts=call.env.context.artifacts, region_area=grid.region_area,

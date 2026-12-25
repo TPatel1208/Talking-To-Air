@@ -50,6 +50,7 @@ export function outputsOf(messages) {
 function chartTag(chart) {
   const type = String(chart.chart_type ?? chart.type ?? '').toLowerCase()
   if (type === 'satellite_image') return 'Satellite image'
+  if (type === 'weather_chart') return 'Weather chart'
   if (type.includes('compar')) return 'Comparison'
   if (type.includes('map') || type.includes('heat')) return 'Map'
   if (type.includes('time') || type.includes('series') || type.includes('line')) return 'Time series'

@@ -53,7 +53,10 @@ class Field:
 
 _KELVIN = -273.15
 _U, _V = Field("10m_above_ground/UGRD"), Field("10m_above_ground/VGRD")
-WINDS = frozenset({"wind_speed", "wind_direction", "eastward_wind", "northward_wind"})
+_U850, _V850 = Field("850mb/UGRD"), Field("850mb/VGRD")
+_EASTWARD = frozenset({"eastward_wind", "eastward_wind_850hpa"})
+_NORTHWARD = frozenset({"northward_wind", "northward_wind_850hpa"})
+WINDS = frozenset({"wind_speed", "wind_direction"}) | _EASTWARD | _NORTHWARD
 FIELDS: Mapping[str, tuple[Field, ...]] = {
     "air_temperature": (Field("2m_above_ground/TMP", offset=_KELVIN, half_step="0.25 degC"),),
     "dew_point": (Field("2m_above_ground/DPT", offset=_KELVIN, half_step="0.25 degC"),),
@@ -67,7 +70,11 @@ FIELDS: Mapping[str, tuple[Field, ...]] = {
     "cloud_cover": (Field("entire_atmosphere/TCDC"),),
     "mixing_height": (Field("surface/HPBL"),),
     "temperature_850hpa": (Field("850mb/TMP", offset=_KELVIN, half_step="0.25 degC"),),
+    "height_850hpa": (Field("850mb/HGT", half_step="1 m"),),
+    "eastward_wind_850hpa": (_U850, _V850),
+    "northward_wind_850hpa": (_U850, _V850),
     "height_500hpa": (Field("500mb/HGT", half_step="4 m"),),
+    "surface_pressure": (Field("surface/PRES", scale=0.01),),
 }
 
 
@@ -290,9 +297,9 @@ def _combine(variable: str, parts: Sequence[np.ndarray], lon: np.ndarray) -> np.
     if variable not in WINDS:
         return parts[0]
     east, north = to_true_north(parts[0], parts[1], lon)
-    if variable == "eastward_wind":
+    if variable in _EASTWARD:
         return east
-    if variable == "northward_wind":
+    if variable in _NORTHWARD:
         return north
     speed = np.hypot(east, north)
     if variable == "wind_speed":

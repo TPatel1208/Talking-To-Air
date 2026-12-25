@@ -29,9 +29,12 @@ import { colorbarGeometry, scaleClipNote } from '../utils/colorbarGeometry.js'
 import { scaledTicks, scaledUnitsLabel } from '../utils/displayFormat.js'
 import SciText from './SciText.jsx'
 import { buildCanvasFallbackFrame } from '../utils/canvasFallback.js'
-import { BORDER_LINE, fetchUsStatesGeoJSON, isConusBounds, overlayBeforeId } from '../utils/regionBorders.js'
+import { BORDER_LINE, bordersBeforeId, fetchUsStatesGeoJSON, isConusBounds, overlayBeforeId } from '../utils/regionBorders.js'
 import { rescaledOverlayUrl, resolveOverlayMode } from '../utils/overlayMode.js'
 import { currentAccessToken } from '../utils/apiFetch.js'
+import { addUpperAirOverlay, isUpperAir, upperAirNote } from '../utils/upperAir.js'
+import { addPointOverlay, noFiresNotice } from '../utils/mapPoints.js'
+import PointLegend from './PointLegend.jsx'
 import { API_BASE } from '../config.js'
 import { buildMapStyle, fetchTileConfig } from '../utils/mapTiles.js'
 
@@ -115,7 +118,7 @@ function addCanvasFallbackOverlay(map, payload, { animate = false } = {}) {
   }, overlayBeforeId(map))
 }
 
-function addBorderLayer(map, geojson) {
+function addBorderLayer(map, geojson, opacity = 1) {
   if (!geojson) return
   if (map.getSource('region-borders')) return
   map.addSource('region-borders', { type: 'geojson', data: geojson })
@@ -124,13 +127,13 @@ function addBorderLayer(map, geojson) {
     type: 'line',
     source: 'region-borders',
     paint: { 'line-color': BORDER_LINE.haloColor, 'line-width': BORDER_LINE.haloWidth },
-  })
+  }, bordersBeforeId(map))
   map.addLayer({
     id: 'region-borders',
     type: 'line',
     source: 'region-borders',
-    paint: { 'line-color': BORDER_LINE.color, 'line-width': BORDER_LINE.width },
-  })
+    paint: { 'line-color': BORDER_LINE.color, 'line-width': BORDER_LINE.width, 'line-opacity': opacity },
+  }, bordersBeforeId(map))
 }
 
 export default function MapLibreHeatmapPanel({ payload, height = 420, colorScaleOverride = null, hideLegend = false, frame = null }) {
@@ -282,9 +285,17 @@ export default function MapLibreHeatmapPanel({ payload, height = 420, colorScale
 
         drawOverlay(map)
 
+        if (isUpperAir(payload)) {
+          const showPopup = (at, text) => {
+            if (text) new maplibregl.Popup().setLngLat(at).setText(text).addTo(map)
+          }
+          addUpperAirOverlay(map, payload, showPopup)
+          addPointOverlay(map, payload, showPopup)
+        }
+
         if (isConusBounds(minx, miny, maxx, maxy)) {
           fetchUsStatesGeoJSON().then(geojson => {
-            if (!cancelled) addBorderLayer(map, geojson)
+            if (!cancelled) addBorderLayer(map, geojson, isUpperAir(payload) ? BORDER_LINE.mutedOpacity : 1)
           })
         }
       })
@@ -321,6 +332,9 @@ export default function MapLibreHeatmapPanel({ payload, height = 420, colorScale
   // place, so the legend never goes quiet about which scale is drawn.
   const clipNote = colorScaleOverride ? (colorScaleOverride.legendNote || null) : scaleClipNote(scale)
 
+  const chartNote = upperAirNote(payload)
+  const firesNote = chartNote ? noFiresNotice(payload) : null
+
   return (
     <div style={{ width: '100%' }}>
       {title && (
@@ -336,6 +350,12 @@ export default function MapLibreHeatmapPanel({ payload, height = 420, colorScale
           <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
         </div>
         {!hideLegend && <MapColorbar gradientStops={gradientStops} ticks={ticks} units={units} clipNote={clipNote} />}
+        {!hideLegend && chartNote && (
+          <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: 4, flexShrink: 0 }}>
+            {firesNote ? `${chartNote} · ${firesNote}` : chartNote}
+          </div>
+        )}
+        {!hideLegend && chartNote && <PointLegend chart={payload} />}
       </div>
     </div>
   )

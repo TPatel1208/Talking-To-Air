@@ -19,7 +19,7 @@ import pandas as pd
 import xarray as xr
 from pydantic import Field, JsonValue, field_validator, model_validator
 from shapely import make_valid
-from shapely.geometry import shape
+from shapely.geometry import box, shape
 from shapely.geometry.base import BaseGeometry
 
 from tta_backend.domain.masking.geometry import geometry_mask
@@ -44,6 +44,9 @@ VARIABLE_KEYS = tuple(archive.FIELDS)
 GRID_STEP = 0.03
 # The box around the model's domain, as west, south, east, north.
 DOMAIN_BOX = (-134.1, 21.1, -60.9, 52.7)
+# What a map covers when no area is given: a weather chart's extent, with the ocean beside the coasts.
+CHART_BOX = (-125.0, 24.0, -66.0, 50.0)
+CHART_AREA = "the contiguous United States and nearby waters"
 
 MAX_MAP_HOURS = 168
 MAX_SERIES_HOURS = 744
@@ -80,6 +83,9 @@ HALF_PRECISION = "Hours before June 2024 are archived at reduced precision, in s
 PRESSURE_GAP = (
     "The archive holds no usable sea-level pressure from {:%Y-%m-%d} through {:%Y-%m-%d}.".format(*archive.PRESSURE_GAP)
 )
+BELOW_GROUND = (
+    "Where the ground is higher than the 850 hPa level (about 1,500 m), the model's value is an extrapolation below ground."
+)
 VARIABLE_NOTES: dict[str, str] = {
     "mixing_height": (
         "Mixing height is HRRR's own boundary layer height above ground; other models and instruments define it differently."
@@ -89,9 +95,7 @@ VARIABLE_NOTES: dict[str, str] = {
         "model places clouds."
     ),
     "cloud_cover": "Cloud cover is the model's total for the whole column at the top of the hour.",
-    "temperature_850hpa": (
-        "Where the ground is higher than the 850 hPa level (about 1,500 m), the model's value is an extrapolation below ground."
-    ),
+    **dict.fromkeys(("temperature_850hpa", "height_850hpa", "eastward_wind_850hpa", "northward_wind_850hpa"), BELOW_GROUND),
     "sea_level_pressure": "Over high ground, sea-level pressure is an extrapolation below ground.",
 }
 
@@ -135,7 +139,8 @@ GROUP = Group(
         "Times are UTC hours, such as 2024-08-15T18:00; a bare date means that whole UTC day. Convert local times first: "
         "2 pm EDT is 18:00 UTC.\n"
         f"get_map gives an hourly grid over an area handle, on a {GRID_STEP:g} degree grid, for up to {MAX_MAP_HOURS} "
-        "hours; large areas take fewer hours. For one hour leave end out. For an average wind direction map, get "
+        "hours; large areas take fewer hours. For one hour leave end out. Leave area out for a chart of the contiguous US "
+        "with the ocean beside it. For an average wind direction map, get "
         "eastward_wind and northward_wind, average each over time, then combine them with "
         "operations.wind_from_components.\n"
         f"point_series gives one hourly line per place, for up to {MAX_POINTS} places and {MAX_SERIES_HOURS} hours, from "
@@ -151,9 +156,9 @@ WEATHER_SOURCE = WeatherSource(
     kind="model",
     variables=VARIABLE_KEYS,
     outputs="Hourly maps over an area, and hourly series at places.",
-    coverage="The continental US and nearby parts of Canada, Mexico and the oceans; not Alaska, Hawaii or Puerto Rico.",
-    resolution=f"3 km cells, hourly; maps are resampled to {GRID_STEP:g} degrees.",
-    record="2016-08-23 to now. Some hours are missing in 2016 to 2018, and few after. No usable sea-level pressure from July 2018 to August 2021.",
+    coverage="The continental US and nearby land and ocean; not Alaska, Hawaii or Puerto Rico.",
+    resolution=f"3 km cells, at the top of each hour; maps are resampled to {GRID_STEP:g} degrees.",
+    record="2016-08-23 to now. Some hours missing, mostly in 2016 to 2018. No usable sea-level pressure from July 2018 to August 2021.",
     latency="About 1 hour 45 minutes after each hour.",
     limits=(
         f"Maps: at most {MAX_MAP_HOURS} hours, fewer for large areas (about 7 for the whole "
@@ -161,8 +166,8 @@ WEATHER_SOURCE = WeatherSource(
     ),
     access="open",
     caveats=(
-        "Modelled, not measured: it can miss or misplace local winds, clouds and storms. Values describe a 3 km cell at "
-        "the top of the hour. The model changed version in 2018 and 2020, so long comparisons can show model changes."
+        "Modelled, not measured: it can miss or misplace local winds, clouds and storms. The model version changed in 2018 "
+        "and 2020, which long comparisons can show."
     ),
 )
 
@@ -189,6 +194,11 @@ class _Hours(Params):
             return data
         data = dict(data)
         start, end = data.get("start"), data.get("end")
+        hour = data.get("hour")
+        if isinstance(hour, int | float) and 0 <= hour <= 23 and hour == int(hour):
+            if not isinstance(start, str) or not _DATE.fullmatch(start) or end is not None:
+                raise ValueError("hour goes with a start that is a date, and no end")
+            start = data["start"] = f"{start}T{int(hour):02d}:00"
         if isinstance(start, str) and _DATE.fullmatch(start) and end is None:
             end = start
         if isinstance(end, str) and _DATE.fullmatch(end):
@@ -218,7 +228,10 @@ class _Hours(Params):
 
 
 class GetMapParams(_Hours):
-    area: Annotated[str, handle_param("polygons")] = Field(description="The area handle to map.")
+    area: Annotated[str | None, handle_param("polygons")] = Field(
+        default=None, description="The area handle to map; the contiguous US and nearby waters when left out.",
+    )
+    hour: int | None = Field(default=None, ge=0, le=23, description="With start as a date, only this UTC hour of it.")
 
 
 class Location(Params):
@@ -385,8 +398,8 @@ def _clipped(bounds: tuple[float, float, float, float]) -> tuple[float, float, f
     return (west, south, east, north) if west < east and south < north else None
 
 
-def _plan_map(geometry: BaseGeometry, box: tuple[float, float, float, float]) -> _MapPlan:
-    lats, lons = _axis(box[1], box[3]), _axis(box[0], box[2])
+def _plan_map(geometry: BaseGeometry, within: tuple[float, float, float, float]) -> _MapPlan:
+    lats, lons = _axis(within[1], within[3]), _axis(within[0], within[2])
     template = xr.DataArray(
         np.zeros((lats.size, lons.size), dtype="uint8"), coords={"lat": lats, "lon": lons}, dims=("lat", "lon"),
     )
@@ -398,6 +411,8 @@ def _plan_map(geometry: BaseGeometry, box: tuple[float, float, float, float]) ->
 
 
 async def _footprint(call: Call[GetMapParams]) -> tuple[AreaFacts, BaseGeometry]:
+    if call.params.area is None:
+        return AreaFacts(id="", name=CHART_AREA, bounds=CHART_BOX, wording=None, region_type=None), box(*CHART_BOX)
     facts = area_facts(call.handle("area"), call=call)
     try:
         geometry: BaseGeometry = shape(await area_geometry(call, "area"))
@@ -433,10 +448,10 @@ async def _get_map(call: Call[GetMapParams], *, transport: httpx.AsyncBaseTransp
     if variable in CIRCULAR and len(hours) > 1:
         raise failures.failure(ONE_HOUR_DIRECTION, name=_name(call))
     facts, geometry = await _footprint(call)
-    box = _clipped(facts.bounds)
-    if box is None:
+    within = _clipped(facts.bounds)
+    if within is None:
         raise failures.failure(OUTSIDE, name=_name(call), what="the area is")
-    plan = await call.compute(_plan_map, geometry, box)
+    plan = await call.compute(_plan_map, geometry, within)
     inside = plan.cells.inside
     if not inside.any():
         raise failures.failure(OUTSIDE, name=_name(call), what="the area is")
@@ -460,7 +475,7 @@ async def _get_map(call: Call[GetMapParams], *, transport: httpx.AsyncBaseTransp
         "grid", grid,
         Descriptor(
             summary=f"{PRODUCT} {known.name.lower()} over {facts.label or facts.name}, {period} UTC"[:500],
-            quantity=variable, unit=known.unit, product=PRODUCT, region=facts.region(),
+            quantity=variable, unit=known.unit, product=PRODUCT, region=facts.region() if facts.id else {"name": facts.name, "bounds": list(facts.bounds)},
             period=Period(start=_stamp(kept[0]), end=_stamp(kept[-1])),
             masking={
                 "variable": variable, "region": "boundary_cells" if plan.boundary else "geometry", "region_cells": region_cells,

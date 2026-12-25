@@ -65,7 +65,7 @@ function withThumbnailSize(url) {
   return `${url}${url.includes('?') ? '&' : '?'}thumb=${THUMBNAIL_SIDE}`
 }
 
-const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', satellite_image: 'map', timeseries: 'timeseries', profile: 'profile' }
+const CHART_ICON = { heatmap: 'map', heatmap_multi: 'map', satellite_image: 'map', weather_chart: 'map', timeseries: 'timeseries', profile: 'profile' }
 const ARTIFACT_ICON = { map: 'map', comparison: 'map', timeseries: 'timeseries', table: 'table' }
 
 function chartPreview(chart) {
