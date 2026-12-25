@@ -151,7 +151,7 @@ class SupervisorLimits:
     """Per-turn budgets and the history sizes past which context is cut down."""
 
     model_calls: int = 6
-    tool_calls: int = 4
+    tool_calls: int = 8
     # Nothing else edits older messages: any change to them makes the prompt cache miss from there on.
     # Sizes of the saved messages alone. The gap between the two is what the
     # conversation can grow by before older messages are replaced again, which

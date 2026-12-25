@@ -27,11 +27,16 @@ RANKING = "Ranking: "
 INVERSION = "Inversion: "
 RATIO = "Ratio: "
 ABOVE_STANDARD = "Above the standard: "
+BELOW_STANDARD = "Below the standard: "
+MODEL_TOO_LOW = "Model too low: "
+FLAGGED_EVENTS = "Flagged events: "
+
+_CAUTIONS = (OVERLAP, RANKING, INVERSION, RATIO, ABOVE_STANDARD, BELOW_STANDARD, MODEL_TOO_LOW, FLAGGED_EVENTS)
 
 
 def cautions(disclosures: Iterable[str]) -> list[str]:
     """The disclosures an answer must agree with."""
-    return [d for d in disclosures if d.startswith((OVERLAP, RANKING, INVERSION, RATIO, ABOVE_STANDARD))]
+    return [d for d in disclosures if d.startswith(_CAUTIONS)]
 
 
 class _Model(BaseModel):
