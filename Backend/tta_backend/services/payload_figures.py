@@ -21,11 +21,12 @@ from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 
 from tta_backend.datasets.printing import quantity_name
+from tta_backend.services import overlay_store
 from tta_backend.services.export_service import ExportService
 from tta_backend.utils.csv_cells import safe_cell
 
 # Chart types each function can draw or tabulate from the payload.
-FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile"})
+FIGURE_TYPES = frozenset({"heatmap", "timeseries", "profile", "satellite_image"})
 ROW_TYPES = frozenset({"timeseries", "profile"})
 # A time series line with at most this many points marks each one.
 MARKED_POINTS = 60
@@ -144,6 +145,8 @@ async def figure_png(payload: dict[str, Any]) -> bytes | None:
         return await asyncio.to_thread(_timeseries, payload)
     if chart_type == "profile" and payload.get("export"):
         return await _PROFILES.build_chart_png(payload, {})
+    if chart_type == "satellite_image":
+        return await asyncio.to_thread(overlay_store.read_overlay, (payload.get("overlay") or {}).get("_path") or "")
     return None
 
 

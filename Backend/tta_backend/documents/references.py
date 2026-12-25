@@ -49,6 +49,11 @@ FIXED_REFERENCES: Mapping[str, str] = {
         "Capability for Earth observation (LANCE). MODIS and VIIRS active fire detections. "
         "https://firms.modaps.eosdis.nasa.gov/."
     ),
+    "NASA GIBS true-color imagery": (
+        "NASA Global Imagery Browse Services (GIBS), part of the Earth Science Data and Information System (ESDIS). "
+        "Corrected reflectance (true color) imagery from MODIS and VIIRS. "
+        "https://www.earthdata.nasa.gov/engage/open-data-services-software/earthdata-developer-portal/gibs-api."
+    ),
     "NOAA HMS smoke": (
         "National Oceanic and Atmospheric Administration (NOAA). Hazard Mapping System Fire and Smoke Product. "
         "https://www.ospo.noaa.gov/products/land/hms.html."

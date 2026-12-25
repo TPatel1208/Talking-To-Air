@@ -46,6 +46,7 @@ SNAPSHOT = {
         "sources.fires.detections",
         "sources.hrrr.get_map",
         "sources.hrrr.point_series",
+        "sources.imagery.true_color",
         "sources.merra2.get_data",
         "sources.monitors.annual_summary",
         "sources.monitors.daily_summary",
