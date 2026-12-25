@@ -35,6 +35,9 @@ ORDERS: dict[str, tuple[str, ...]] = {
     "fire-map": ("fires", "figure"),
     "smoke-fire-map": ("extent", "fires", "figure"),
     "fires-vs-monitors": ("find", "readings", "exceedances", "fires", "matched", "figure_table", "figure_map"),
+    "fire-ozone-evidence": (
+        "find", "modelled", "readings", "exceedances", "matched", "figure_table", "fire_part", "figure_map",
+    ),
 }
 CONNECTORS: dict[str, frozenset[str]] = {
     "map": frozenset({"earthdata"}),
@@ -49,6 +52,7 @@ CONNECTORS: dict[str, frozenset[str]] = {
     "fire-map": frozenset({"firms"}),
     "smoke-fire-map": frozenset({"firms"}),
     "fires-vs-monitors": frozenset({"firms", "epa_aqs"}),
+    "fire-ozone-evidence": frozenset({"epa_aqs"}),
 }
 # Connectors that differ in a later version, by (name, version).
 VERSION_CONNECTORS: dict[tuple[str, int], frozenset[str]] = {
@@ -124,6 +128,15 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         }),
         "values": frozenset({"pollutant"}),
     },
+    "operations.match_fire_ozone": {
+        "summary": frozenset({
+            "monitor_days_compared", "days_with_readings", "days_above_standard", "above_with_large_impact",
+            "above_with_moderate_impact", "above_between_minimal_and_moderate", "above_with_minimal_impact",
+            "above_not_modelled", "largest_fire_impact", "fire_part_by_day_above_standard",
+            "model_too_low_above_standard", "event_flagged_above_standard", "mean_bias", "mean_bias_above_standard",
+        }),
+        "values": frozenset({"largest_impact_day", "map_title"}),
+    },
     "operations.vertical_profile": {
         "summary": frozenset({"layers", "vertical_dim", "axes", "default_axis", "layer_order", "timesteps", "aggregation"}),
     },
@@ -172,6 +185,10 @@ FIELDS: dict[str, dict[str, frozenset[str]]] = {
         }),
         "values": frozenset({"sources", "area_name", "period_text", "unread_days"}),
         "quality": frozenset({"requests", "failed_requests", "skipped_rows"}),
+    },
+    "sources.ember.at_monitors": {
+        "summary": frozenset({"places", "days", "max_fire_ozone", "days_large"}),
+        "values": frozenset({"uncovered_days", "area_name", "period_text"}),
     },
     "sources.smoke.get_extent": {
         "summary": frozenset({"plumes", "by_density", "area_km2", "first_start", "last_end"}),

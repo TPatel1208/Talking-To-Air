@@ -2,9 +2,10 @@
 
 The earthdata MCP fake behind the app's own session, EPA AQS behind a
 capturing fetch, AirNow's recorded replies and files behind an httpx transport
-(with a file store in a temporary directory), an offline geocoder, memory
-stores, an in-memory checkpointer and a fixed clock. ``harness_boundary`` sets
-it up for one case and yields what the adapters read afterwards.
+(with a file store in a temporary directory), EPA's EMBER archive behind its
+recorded days, an offline geocoder, memory stores, an in-memory checkpointer
+and a fixed clock. ``harness_boundary`` sets it up for one case and yields what
+the adapters read afterwards.
 """
 from __future__ import annotations
 
@@ -129,6 +130,7 @@ async def harness_boundary(case: BenchmarkCase, *, models: Any = None) -> AsyncI
     ``models`` is what the run environment offers a specialist; None offers none.
     """
     from benchmark.fake_earthdata import FakeEarthdataMCPServer, build_fake_mcp
+    from tests.ember_fixture import FakeEmber
     from tta_backend.domain.monitors import airnow as airnow_client
     from tta_backend.domain.monitors import airnow_files
     from tta_backend.earthdata_mcp.client import load_raw_mcp_tools
@@ -200,6 +202,7 @@ async def harness_boundary(case: BenchmarkCase, *, models: Any = None) -> AsyncI
             )
             stack.enter_context(patch.object(airnow_files, "_default_store", store))
             stack.enter_context(patch.object(airnow_client, "fetch_hourly", fetch_hourly))
+            stack.enter_context(FakeEmber().patched())
             stack.enter_context(patch(f"{_GEOCODER_TARGET}.ageocode", _ageocode))
             stack.enter_context(patch(f"{_GEOCODER_TARGET}.geocode", _geocode_sync))
             stack.enter_context(patch(_AQS_FETCHER_TARGET, capturing_fetcher))

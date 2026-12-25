@@ -9,8 +9,8 @@ from tta_backend.harness.specialists.bundles import BUNDLES, Bundle, UnknownBund
 
 # Capabilities deliberately in no bundle.
 UNREACHABLE: frozenset[str] = frozenset({
-    "operations.check_comparison_days", "operations.match_fire_days", "operations.select_comparison_days",
-    "sources.monitors.choose_network",
+    "operations.check_comparison_days", "operations.match_fire_days", "operations.match_fire_ozone",
+    "operations.select_comparison_days", "sources.monitors.choose_network",
 })
 
 SNAPSHOT = {
@@ -41,6 +41,8 @@ SNAPSHOT = {
         "sources.airnow_weather.find",
         "sources.airnow_weather.hourly",
         "sources.areas.resolve",
+        "sources.ember.at_monitors",
+        "sources.ember.fire_ozone_map",
         "sources.fires.detections",
         "sources.hrrr.get_map",
         "sources.hrrr.point_series",

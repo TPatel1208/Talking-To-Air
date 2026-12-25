@@ -289,10 +289,11 @@ _TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
 # A numbered list's marker, such as "1." or "2)" opening a line.
 _LIST_MARKER = re.compile(r"^(\s*)\d+[.)](?=\s)", re.MULTILINE)
 # A number directly followed by one of these counts something or says how long; it is not a claim.
-# Units such as ppb, µg/m³ or % are not among them, so those numbers are checked.
+# Units such as ppb, µg/m³ or % are not among them, so those numbers are checked, as is a
+# compound such as monitor-days.
 _COUNTED = re.compile(
     r"\s*(?:hours?|days?|weeks?|months?|years?|minutes?|seconds?|sites?|monitors?|stations?|times?|steps?|"
-    r"tasks?|runs?|samples?|granules?|points?|locations?|counties|county|states?|datasets?|products?|files?)\b",
+    r"tasks?|runs?|samples?|granules?|points?|locations?|counties|county|states?|datasets?|products?|files?)\b(?!-\w)",
     re.IGNORECASE,
 )
 # A number standing on its own: not part of a name such as NO2, PM2.5, a
