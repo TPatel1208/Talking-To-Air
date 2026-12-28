@@ -29,6 +29,7 @@ services:
       - pg_data:/var/lib/postgresql/data
       - ./sql/init_agent_charts.sql:/docker-entrypoint-initdb.d/01_agent_charts.sql:ro
       - ./sql/init_agent_artifacts.sql:/docker-entrypoint-initdb.d/02_agent_artifacts.sql:ro
+      - ./sql/init_document_jobs.sql:/docker-entrypoint-initdb.d/03_document_jobs.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d talking_to_air_memory"]
       interval: 10s
@@ -299,6 +300,7 @@ services:
       # they're outside the ./Backend build context and must be bind-mounted in.
       - ./sql/init_agent_charts.sql:/sql/init_agent_charts.sql:ro
       - ./sql/init_agent_artifacts.sql:/sql/init_agent_artifacts.sql:ro
+      - ./sql/init_document_jobs.sql:/sql/init_document_jobs.sql:ro
       # test_overlay_store_persistence.py asserts the deployment persists the
       # overlay store; the compose file is likewise outside the build context.
       - ./docker-compose.yml:/compose/docker-compose.yml:ro

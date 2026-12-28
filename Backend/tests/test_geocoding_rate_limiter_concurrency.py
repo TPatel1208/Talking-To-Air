@@ -263,6 +263,9 @@ class GeocodingRateLimiterConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         reservations: list[float] = []
 
         class _FakeSyncResponse:
+            def raise_for_status(self):
+                pass
+
             def json(self):
                 return _fake_payload("T45 Sync Locale")
 

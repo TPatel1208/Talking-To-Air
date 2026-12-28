@@ -67,6 +67,15 @@ memory is a hot cache, not the system of record, for anything already
 claimed. Deleted alongside `agent_charts` when a session is deleted
 (`SessionRepository.delete_session`).
 
+### `document_jobs` and `document_job_steps`
+Source: [sql/init_document_jobs.sql](../sql/init_document_jobs.sql), also
+ensure-created on startup by `ensure_tables()`
+([Backend/tta_backend/document_jobs/store.py](../Backend/tta_backend/document_jobs/store.py)).
+
+A long document's plan and the state of each of its steps, which is all a
+restarted worker needs to carry on. Both go when the document is deleted, so the
+setup file creates `documents` first.
+
 ### `session_metadata`
 Source: [Backend/repositories/session_metadata_repository.py](../Backend/repositories/session_metadata_repository.py)
 

@@ -1,12 +1,12 @@
 """What each model call was for, and a durable record of every call's tokens.
 
 A call is charged to a *feature*, the thing a person started (a chat turn, a
-document, a section rewrite, a consistency review), and a *step*, the part of
-that work the model was doing (the supervisor, an exploration, a section
-writer). The feature is set once where the work starts and the step where the
-model is asked; both are context variables, so tasks a turn starts inherit
-them and LangChain's callbacks, which run in a copy of the caller's context,
-read them.
+document, a document job, a section rewrite, a consistency review), and a
+*step*, the part of that work the model was doing (the supervisor, an
+exploration, a section writer). The feature is set once where the work starts
+and the step where the model is asked; both are context variables, so tasks a
+turn starts inherit them and LangChain's callbacks, which run in a copy of the
+caller's context, read them.
 
 The ``llm_usage`` table holds one row per call: no user, conversation or text,
 so rows outlive deleted conversations and Grafana may read every column.
@@ -32,7 +32,7 @@ from tta_backend.infrastructure.metrics import LLM_USAGE_ROWS_DROPPED_TOTAL
 
 logger = logging.getLogger(__name__)
 
-FEATURES = frozenset({"chat", "document", "rewrite", "review"})
+FEATURES = frozenset({"chat", "document", "document_job", "rewrite", "review"})
 STEPS = frozenset({"supervisor", "summary", "explore", "workflow", "outline", "revision_plan", "writer", "reviewer"})
 # What a call made outside any charged scope is recorded under; a series of
 # these means an entry point or call site that sets neither.

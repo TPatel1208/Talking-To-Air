@@ -1,5 +1,6 @@
 """harness.jobs: reusing a saved retrieval job across runs, and checking the jobs waiting runs are on."""
 import asyncio
+import dataclasses
 import datetime
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ from tta_backend.harness.capabilities.sources import areas, satellite
 from tta_backend.harness.handles import HandleRecord
 from tta_backend.harness import jobs
 from tta_backend.harness.job_store import InMemoryRetrievalJobStore, SavedJob
-from tta_backend.harness.jobs import ReusingEarthdata, check_waiting, waiting_jobs
+from tta_backend.harness.jobs import ReusingEarthdata, check_run, check_waiting, last_progress, waiting_jobs
 from tta_backend.harness.results import Mode
 from tta_backend.harness.run_context import EarthdataSession, RunContext, RunEnv, request_fingerprint
 from tta_backend.harness.storage import memory_stores
@@ -27,7 +28,7 @@ from tta_backend.harness.testing import (
     make_run_context,
     make_run_env,
 )
-from tta_backend.harness.trace import FailureCategory, RunStatus, StepFailure, TraceEntry
+from tta_backend.harness.trace import FailureCategory, RunNotFound, RunStatus, StepFailure, TraceEntry
 
 NOW = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.UTC)
 REQUEST = {"dataset_handle": "dataset_1", "aoi_handle": "aoi_1", "time_range": "2024-06-01"}
@@ -538,6 +539,60 @@ class CheckWaitingTests(unittest.IsolatedAsyncioTestCase):
             capability=CAPABILITY, result={"status": "needs_input", "question": {"kind": "pick_one"}},
         )
         self.assertEqual(waiting_jobs([question]), [])
+
+    async def test_a_run_on_no_job_is_told_from_one_whose_status_call_failed(self):
+        self.service.statuses["job_down"] = FakeToolError("provider_unavailable")
+        outage = await self.run_with()
+        settled = await self.run_with(("begin", job_ref("job_dead")), ("dead", job_ref("job_dead")))
+        unknown = await self.run_with(("begin", job_ref("job_down")))
+        states = [await check_run(self.context, self.service, run) for run in (outage, settled, unknown)]
+        self.assertEqual(states, [None, None, "unknown"])
+
+    async def test_a_refused_credential_is_told_from_a_failed_status_call_for_one_run_only(self):
+        for category in ("token_expired", "token_invalid", "eula_not_accepted"):
+            with self.subTest(category=category):
+                self.service.statuses.update({
+                    f"job_{category}": FakeToolError(category), "job_failed": {"status": "failed"},
+                })
+                run = await self.run_with(("begin", job_ref("job_failed")), ("begin", job_ref(f"job_{category}")))
+                alone = await self.run_with(("begin", job_ref(f"job_{category}")))
+                self.assertEqual(await check_run(self.context, self.service, run), category)
+                states = await self.check()
+                self.assertEqual((states[run], states[alone]), ("failed", "unknown"))
+
+    async def test_progress_is_the_first_job_begun_and_each_one_collected(self):
+        async def progress(*steps: tuple[str, dict[str, Any]]) -> int | None:
+            """The number of the entry the progress was made at."""
+            entries = await self.context.storage.traces.entries("user-a", await self.run_with(*steps))
+            timed = [dataclasses.replace(e, started=NOW + datetime.timedelta(minutes=e.seq)) for e in entries]
+            at = last_progress(timed)
+            return None if at is None else int((at - NOW).total_seconds() // 60)
+
+        first, second = job_ref("job_1"), job_ref("job_2")
+        self.assertIsNone(await progress())
+        self.assertEqual(await progress(("begin", first), ("still_running", first)), 1)
+        self.assertEqual(await progress(("begin", first), ("dead", first), ("begin", second)), 1)
+        self.assertEqual(await progress(("begin", first), ("done", first), ("begin", second)), 2)
+
+    async def test_checking_one_run_asks_about_its_own_jobs_once(self):
+        await self.run_with(("begin", job_ref("job_other")))
+        mine = await self.run_with(("begin", job_ref("job_1", "job_1")))
+        self.assertEqual(await check_run(self.context, self.service, mine), "running")
+        self.assertEqual([args["job_handle"] for _, args, _ in self.service.calls], ["job_1"])
+
+    async def test_checking_another_users_run_is_refused(self):
+        mine = await self.run_with(("begin", job_ref("job_1")))
+        other = make_run_context(user_id="user-b", stores=self.stores)
+        with self.assertRaises(RunNotFound):
+            await check_run(other, self.service, mine)
+
+    async def test_one_runs_state_is_the_one_check_waiting_gives(self):
+        self.service.statuses.update({"job_ready": {"status": "ready"}, "job_failed": {"status": "failed"}})
+        for name in ("job_ready", "job_failed", "job_queued"):
+            await self.run_with(("begin", job_ref(name)))
+        states = await self.check()
+        self.assertEqual(sorted(states.values()), ["failed", "ready", "running"])
+        self.assertEqual(states, {run: await check_run(self.context, self.service, run) for run in states})
 
 
 class RunEnvWrappingTests(unittest.IsolatedAsyncioTestCase):

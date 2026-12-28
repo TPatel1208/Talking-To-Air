@@ -481,6 +481,7 @@ class FailureMappingTests(_EnvCase):
             "not_found": FailureCategory.BAD_INPUT,
             "too_large": FailureCategory.REQUEST_TOO_LARGE,
             "provider_unavailable": FailureCategory.SOURCE_UNAVAILABLE,
+            "overloaded": FailureCategory.SOURCE_UNAVAILABLE,
             "contract": FailureCategory.INTERNAL_ERROR,
             "unsupported_grid": FailureCategory.UNSUPPORTED_SHAPE,
             "variable_choice_required": FailureCategory.BAD_INPUT,

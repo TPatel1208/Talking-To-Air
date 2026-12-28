@@ -111,7 +111,7 @@ from tta_backend.harness.supervisor.supervisor import AppAnswer, ResumeRequest
 from tta_backend.harness.workflows.answers import answerable
 from tta_backend.harness.trace import FailureCategory, RunNotFound, TraceStore
 from tta_backend.harness.workflows.loader import WorkflowCatalogue
-from tta_backend.harness.workflows.runner import EnvFactory, connect_reason
+from tta_backend.harness.workflows.runner import EnvFactory, WorkflowRunner, connect_reason
 from tta_backend.infrastructure.llm_usage import charged_to
 from tta_backend.infrastructure.settings import Settings
 from tta_backend.models.artifact import ArtifactReference
@@ -742,8 +742,11 @@ class HarnessChat:
         reachable: Reachable = all_reachable,
         documents: DocumentService | None = None,
         document_store: DocumentStore | None = None,
+        runner: WorkflowRunner | None = None,
     ) -> None:
         self.supervisor = supervisor
+        # Runs workflows outside a turn, on the supervisor's own checkpoints.
+        self.runner = runner
         self._reachable = reachable
         self.stores = stores
         self._ports = ports
@@ -760,6 +763,10 @@ class HarnessChat:
         self.documents = documents
         # The store behind ``documents``, read by the document routes.
         self.document_store = document_store
+
+    async def stopped_connector(self, user_id: str, result: Result) -> ConnectorName | None:
+        """The connector the user's ``result`` stopped for; None when it stopped for none."""
+        return await self._connectors.of(self.stores.traces, user_id, result)
 
     def document_desk(self, user_id: str) -> ServiceDesk | None:
         """The desk for ``user_id``'s documents; None when the host keeps no documents."""
@@ -1161,7 +1168,6 @@ async def build_harness_chat(
     from tta_backend.harness.capabilities.catalogue import build_registry
     from tta_backend.harness.knowledge import load_notes
     from tta_backend.harness.storage import ensure_tables, postgres_stores
-    from tta_backend.harness.workflows import WorkflowRunner
     from tta_backend.harness.workflows.loader import load_packs
     from tta_backend.infrastructure.llm_usage import ensure_usage_table
     from tta_backend.infrastructure.metrics import initialize_capability_labelsets
@@ -1183,9 +1189,9 @@ async def build_harness_chat(
     notes = load_notes(PACKS_ROOT, datasets)
     checkpointer = await get_checkpointer()
     models = AppModels(settings)
+    runner = WorkflowRunner(capabilities, catalogue, checkpointer, notes=notes)
     supervisor = Supervisor(
-        capabilities=capabilities, catalogue=catalogue,
-        runner=WorkflowRunner(capabilities, catalogue, checkpointer, notes=notes),
+        capabilities=capabilities, catalogue=catalogue, runner=runner,
         notes=notes, checkpointer=checkpointer, models=models,
     )
     root = payload_root(settings)
@@ -1212,7 +1218,7 @@ async def build_harness_chat(
         chart_service=chart_service, chat_turn_timeout_seconds=settings.chat_turn_timeout_seconds,
         long_request_seconds=settings.long_request_seconds, capabilities=capabilities, catalogue=catalogue,
         payload_root=root, reachable=connector_reachable(mcp_manager),
-        documents=documents, document_store=document_store,
+        documents=documents, document_store=document_store, runner=runner,
     )
 
 

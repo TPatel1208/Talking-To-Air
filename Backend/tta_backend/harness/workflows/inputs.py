@@ -8,7 +8,12 @@ the run before it starts:
 - an input has the wrong type or is out of range: ``failed``, category
   ``bad_input``, with wording that names the input and never repeats its value;
 - area wording that ``sources.areas.resolve`` cannot resolve: the run ends
-  with that capability's own status and wording.
+  with that capability's own status and wording;
+- area wording that could not be looked up, because the geocoder did not
+  answer: ``failed``, category ``source_unavailable``. The run cannot be
+  resumed, but the same one started again later may succeed. Its trace tells
+  it from every other failed run: its last entry is a ``failed`` ``use`` of
+  step ``input.<name>`` (``input_step_id``) in that category.
 
 An ``area`` input is a polygons handle id, or the place in the user's words
 (any other text, or ``{"place": "..."}``). Wording is resolved through the

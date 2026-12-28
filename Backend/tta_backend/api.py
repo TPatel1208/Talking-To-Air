@@ -73,6 +73,9 @@ from tta_backend.services.connector_credential_service import (
 from tta_backend.services.connector_token_service import TokenValidationError, decode_token_expiry
 from tta_backend.services.artifact_store import artifact_store
 from tta_backend.harness.handles.payloads import PayloadStore
+from tta_backend.document_jobs.service import DocumentJobs
+from tta_backend.document_jobs.store import PostgresDocumentJobStore
+from tta_backend.document_jobs.store import ensure_tables as ensure_document_job_tables
 from tta_backend.documents.model import (
     CHANGE_ID_PATTERN,
     COMMENT_ID_PATTERN,
@@ -304,10 +307,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.agent = agent
     LEDGER.start(pg_connection)
+    # After the chat host, whose build creates the documents tables these refer to.
+    await ensure_document_job_tables(pg_connection)
+    document_jobs = DocumentJobs(agent, PostgresDocumentJobStore(pg_connection))
+    app.state.document_jobs = document_jobs
+    if settings.document_jobs_worker:
+        document_jobs.start()
     logger.info("startup_complete")
     try:
         yield
     finally:
+        # First, while everything its steps use still works, so they are handed back cleanly.
+        await document_jobs.close()
+        app.state.document_jobs = None
         await consistency_review.close_jobs(agent)
         await section_rewrite.close_jobs(agent)
         await earthdata_mcp_manager.stop()
@@ -914,10 +926,16 @@ async def health(request: Request) -> dict[str, Any] | JSONResponse:
     # way it's visible to a researcher.
     manager = getattr(app.state, "earthdata_mcp_manager", None)
     earthdata_mcp_state = manager.state if manager is not None else STATE_CONNECTING
+    # Reported, not failed on: chat works without it.
+    document_jobs = getattr(app.state, "document_jobs", None)
+    parts = {
+        "earthdata_mcp": earthdata_mcp_state,
+        "document_jobs": document_jobs.worker_state if document_jobs is not None else "off",
+    }
     if db_ok and agent_ok:
-        return {"status": "ok", "db": True, "agent": True, "earthdata_mcp": earthdata_mcp_state}
+        return {"status": "ok", "db": True, "agent": True, **parts}
 
-    body = {"status": "degraded", "db": db_ok, "agent": agent_ok, "earthdata_mcp": earthdata_mcp_state}
+    body = {"status": "degraded", "db": db_ok, "agent": agent_ok, **parts}
     if db_error:
         body["db_error"] = db_error
     if not agent_ok:

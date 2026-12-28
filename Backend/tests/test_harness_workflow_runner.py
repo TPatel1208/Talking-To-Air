@@ -46,7 +46,7 @@ from tta_backend.harness.testing import (
     env_factory,
     make_run_context,
 )
-from tta_backend.harness.trace import FailureCategory, Run, RunNotFound, StepFailure, new_run_id
+from tta_backend.harness.trace import FailureCategory, Run, RunNotFound, StepFailure, TraceError, new_run_id
 from tta_backend.harness.workflows import (
     AnswerRequired,
     BadAnswer,
@@ -227,6 +227,14 @@ def fake_registry(script: Script) -> CapabilityRegistry:
         record = await call.mint("scalar", ScalarInput(value=1.0), Descriptor(summary="Fetched", unit="ppb"))
         return call.done(record, summary={"value": 1.0}, values={"job_id": job_id})
 
+    async def fetch_two_begin(call: Call[LabelParams]) -> dict[str, Any]:
+        jobs = []
+        for part in ("first", "second"):
+            request = {"label": call.params.label, "part": part}
+            submitted = await call.earthdata.call("submit", request, idempotency_key=call.idempotency_key("submit", request))
+            jobs.append(submitted["job"])
+        return {"job": jobs[0], "jobs": jobs}
+
     def capability(name: str, params: Any, **kw: Any) -> Capability[Any]:
         return Capability(
             name=name, description=f"Fake {name}.", params=params, label=f"Running {name}",
@@ -253,6 +261,10 @@ def fake_registry(script: Script) -> CapabilityRegistry:
     registry.register(capability(
         "sources.fake.fetch", LabelParams, output_kind="scalar", connector=CONNECTOR,
         begin=fetch_begin, complete=fetch_complete,
+    ))
+    registry.register(capability(
+        "sources.fake.fetch_two", LabelParams, output_kind="scalar", connector=CONNECTOR,
+        begin=fetch_two_begin, complete=fetch_complete,
     ))
     return registry
 
@@ -480,6 +492,18 @@ class StopTests(RunnerCase):
         ])
         self.assertEqual(len(result.handles), 2)
         self.assertEqual(await f.run_status(result.trace_id), "done")
+
+
+class RunIdTests(RunnerCase):
+    async def test_a_run_starts_under_the_id_it_is_given_once(self):
+        f = self.fixture(LINEAR)
+        run_id = new_run_id()
+        result = await f.runner.start(f.context, f.build, "fake", 1, {"area": "NJ"}, run_id=run_id)
+        self.assertEqual((result.trace_id, result.status), (run_id, "done"))
+        self.assertEqual(await f.run_status(run_id), "done")
+        with self.assertRaises(TraceError):
+            await f.runner.start(f.context, f.build, "fake", 1, {"area": "NJ"}, run_id=run_id)
+        self.assertNotEqual((await f.start({"area": "NJ"})).trace_id, run_id)
 
 
 class FailureTests(RunnerCase):
@@ -1153,14 +1177,14 @@ class WaitingTests(RunnerCase):
         self.assertEqual(self.script.submissions(), 4)
         self.assertEqual(len(set(self.script.submit_keys())), 4)
 
-    async def test_a_transient_failure_is_retried_with_a_new_attempt(self):
+    async def test_a_transient_failure_is_retried_as_the_same_submission(self):
         f = self.fixture(FETCH)
         self.script.submit_failures = 1
         result = await f.start({})
         self.assertEqual(result.status, "done", result.reason)
         keys = self.script.submit_keys()
         self.assertEqual(len(keys), 2)
-        self.assertNotEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], keys[1])
         self.assertEqual(f.sleeps, [1.0])
 
     async def test_a_job_that_failed_at_the_provider_begins_again_with_a_new_attempt(self):
@@ -1184,9 +1208,9 @@ class WaitingTests(RunnerCase):
         resumed = await f.runner.resume(await f.env(result.trace_id))
         self.assertEqual(resumed.status, "done", resumed.reason)
         keys = self.script.submit_keys()
-        # Three failed attempts, then a fourth: no attempt number is used twice.
+        # Nothing was accepted before the fourth, so all four are one submission.
         self.assertEqual(len(keys), 4)
-        self.assertEqual(len(set(keys)), 4)
+        self.assertEqual(len(set(keys)), 1)
 
 
 class ResultTests(RunnerCase):
@@ -1337,6 +1361,58 @@ class SubmissionCapTests(RunnerCase):
         self.assertEqual(self.script.submissions(), 6)
         self.assertEqual(await f.run_status(result.trace_id), "failed")
         self.assertEqual((await f.entries(result.trace_id))[-1], ("use", "sources.fake.fetch", "get", "failed"))
+
+    async def test_submissions_nobody_accepted_do_not_count(self):
+        f = self.fixture(FETCH)
+        self.script.submit_failures = 30
+        result = await f.start({})
+        for visit in range(1, 10):
+            self.assertEqual((result.status, result.reason), ("waiting", SOURCE_WAITING.format(step="get")))
+            # Each visit tries three times and then pauses.
+            self.assertEqual(len(self.script.submit_keys()), 3 * visit)
+            result = await f.runner.resume(await f.env(result.trace_id))
+        result = await f.runner.resume(await f.env(result.trace_id))
+        self.assertEqual((result.status, self.script.submissions()), ("done", 1), result.reason)
+
+    async def test_an_outage_while_submitting_again_does_not_count_either(self):
+        f = self.fixture(FETCH)
+        self.script.statuses = {f"job_{n}": ["failed"] for n in range(1, 6)}
+        accept, tried = self.script.earthdata.tools["submit"], 0
+
+        def submit(args: dict[str, Any]) -> dict[str, Any]:
+            # Two of every three submissions are refused.
+            nonlocal tried
+            tried += 1
+            self.script.submit_failures = 1 if tried % 3 else 0
+            return accept(args)
+
+        with patch.dict(self.script.earthdata.tools, {"submit": submit}):
+            result = await f.start({})
+            visits = 1
+            while result.status == "waiting" and visits < 20:
+                result = await f.runner.resume(await f.env(result.trace_id))
+                visits += 1
+        self.assertEqual((result.status, self.script.submissions()), ("done", 6), result.reason)
+        # A new submission for each job lost, and one for all the tries each took.
+        self.assertEqual((tried, len(set(self.script.submit_keys()))), (18, 6))
+
+    async def test_jobs_accepted_before_a_begin_failed_are_not_submitted_again(self):
+        f = self.fixture(spec(
+            [{"id": "get", "use": "sources.fake.fetch_two", "with": {"label": "get"}}], {"data": ["$get"]}, inputs={},
+        ))
+        accept, asked = self.script.earthdata.tools["submit"], list[str]()
+
+        def submit(args: dict[str, Any]) -> dict[str, Any]:
+            asked.append(args["part"])
+            if args["part"] == "second" and asked.count("second") < 3:
+                raise FakeToolError("provider_unavailable")
+            return accept(args)
+
+        with patch.dict(self.script.earthdata.tools, {"submit": submit}):
+            result = await f.start({})
+        self.assertEqual(result.status, "done", result.reason)
+        self.assertEqual(asked, ["first", "second", "second", "second"])
+        self.assertEqual(self.script.submissions(), 2)
 
     async def test_the_cap_is_injectable(self):
         f = self.fixture(FETCH)

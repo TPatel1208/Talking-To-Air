@@ -130,26 +130,37 @@ async def materialize_first_chunk(chunks: AsyncIterator[bytes]) -> AsyncIterator
     return _replay_then_stream(first, chunks)
 
 
-async def _resolve_export_region(region_name: str) -> dict[str, Any] | None:
-    """Resolve an export's region: tolerate a lookup failure, but not a refusal.
+def _is_distance(region_name: str) -> bool:
+    """Whether the region is a distance around a place, such as "within 50 km of Boston"."""
+    from tta_backend.utils import region_buffer
+    from tta_backend.utils.plotting import RegionResolver
 
-    A lookup failure (e.g. a Nominatim timeout) returns None, and an unmasked
-    chart beats a failed download. A refusal (``MCPToolError``) propagates:
-    with no region the export would draw the whole globe under the name the
-    researcher asked for.
+    return region_buffer.is_buffer(region_name, RegionResolver._normalize_location_name)
+
+
+async def _resolve_export_region(region_name: str) -> dict[str, Any] | None:
+    """Resolve an export's region: tolerate a plain place's lookup failure, but not a refusal.
+
+    A lookup failure (e.g. a Nominatim timeout) returns None for a plain place
+    name, and an unmasked chart beats a failed download. A refusal (any other
+    ``MCPToolError``) propagates, and so does a failed lookup of the place a
+    distance is measured from: with no region the export would draw the whole
+    globe under the name the researcher asked for.
 
     Shared by both export paths so they can't drift apart. Async so the
     geocoder's throttle doesn't block the event loop.
     """
-    from tta_backend.earthdata_mcp.results import MCPToolError
+    from tta_backend.earthdata_mcp.results import CATEGORY_CONTRACT, CATEGORY_PROVIDER_UNAVAILABLE, MCPToolError
     from tta_backend.utils.plotting import RegionResolver
 
     try:
         region: dict[str, Any] | None = await RegionResolver().aresolve_location(region_name)
         return region
-    except MCPToolError:
-        raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, MCPToolError) and (
+            exc.category not in (CATEGORY_PROVIDER_UNAVAILABLE, CATEGORY_CONTRACT) or _is_distance(region_name)
+        ):
+            raise
         logger.warning("export_region_lookup_failed", extra={"_region": region_name})
         return None
 
@@ -379,7 +390,12 @@ class ExportService:
 
         export_type = export.get("type")
         if export_type == "heatmap_multi":
-            for idx, panel in enumerate(export.get("panels") or []):
+            panels = export.get("panels") or []
+            # Checked before the first row, while a region that cannot be resolved is still an error response.
+            for name in dict.fromkeys(panel.get("region_name") for panel in panels):
+                if name and _is_distance(name):
+                    await _resolve_export_region(name)
+            for idx, panel in enumerate(panels):
                 if panel.get("aggregation_meta", {}).get("n_granules", 1) > 1:
                     async for row in self._iter_aggregated_heatmap_csv_rows(
                         panel,

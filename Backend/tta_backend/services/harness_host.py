@@ -14,7 +14,13 @@ from typing import Any
 from langchain_core.tools import BaseTool
 from shapely.geometry import mapping
 
-from tta_backend.earthdata_mcp.results import CATEGORY_CONTRACT, MCPToolError, call_tool, parse_tool_result
+from tta_backend.earthdata_mcp.results import (
+    CATEGORY_CONTRACT,
+    CATEGORY_PROVIDER_UNAVAILABLE,
+    MCPToolError,
+    call_tool,
+    parse_tool_result,
+)
 from tta_backend.harness.handles.errors import HandleError
 from tta_backend.harness.handles.model import HandleRecord
 from tta_backend.harness.handles.resolver import OpenRetrieval
@@ -143,7 +149,8 @@ class ResolverPlaces:
     errors carry only text; a refusal not recognised that way is re-raised
     as it came. Working out the facts never asks the geocoder again: its
     geocoder is wrapped so a lookup repeated within one call is answered from
-    that call's first answer, a miss included.
+    that call's first answer, a miss included. A lookup the geocoder did not
+    answer is no refusal: its error is re-raised.
     """
 
     def __init__(self, resolver: RegionResolver | None = None) -> None:
@@ -155,7 +162,9 @@ class ResolverPlaces:
         token = _ANSWERS.set({})
         try:
             region = await self._resolver.aresolve_location(wording)
-        except MCPToolError:
+        except MCPToolError as error:
+            if error.category in (CATEGORY_PROVIDER_UNAVAILABLE, CATEGORY_CONTRACT):
+                raise
             refused = await self._refusal(wording)
             if refused is None:
                 raise

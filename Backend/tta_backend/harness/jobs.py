@@ -7,7 +7,8 @@ submitted for the same request; while the provider still holds it, the saved
 submit answer is returned instead of submitting again.
 
 ``check_waiting`` asks the provider, once per job and without waiting, about
-the jobs that the conversation's waiting runs are on.
+the jobs that the conversation's waiting runs are on; ``check_run`` asks about
+one run's.
 """
 from __future__ import annotations
 
@@ -20,7 +21,13 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from tta_backend.domain.earthdata.retrieval import PAUSED_STATUS, TERMINAL_STATUSES, annotate_paused
-from tta_backend.domain.errors import CATEGORY_NOT_FOUND, CATEGORY_PROVIDER_UNAVAILABLE
+from tta_backend.domain.errors import (
+    CATEGORY_EULA_NOT_ACCEPTED,
+    CATEGORY_NOT_FOUND,
+    CATEGORY_PROVIDER_UNAVAILABLE,
+    CATEGORY_TOKEN_EXPIRED,
+    CATEGORY_TOKEN_INVALID,
+)
 from tta_backend.harness.capabilities.invoke import JOB_PARAM
 from tta_backend.harness.job_store import RetrievalJobStore, SavedJob
 from tta_backend.harness.run_context import Clock, EarthdataSession, RunContext, request_fingerprint
@@ -180,6 +187,13 @@ class ReusingEarthdata:
 
 
 JobState = Literal["ready", "running", "failed", "unknown"]
+# Why the provider would not say: the error category of the refusal.
+CredentialRefusal = Literal["token_expired", "token_invalid", "eula_not_accepted"]
+_REFUSALS: dict[str, CredentialRefusal] = {
+    CATEGORY_TOKEN_EXPIRED: "token_expired",
+    CATEGORY_TOKEN_INVALID: "token_invalid",
+    CATEGORY_EULA_NOT_ACCEPTED: "eula_not_accepted",
+}
 
 
 def _key(job: Any) -> str:
@@ -243,7 +257,29 @@ def waiting_jobs(entries: Iterable[TraceEntry]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-async def _job_state(earthdata: EarthdataSession, job_id: str, gate: asyncio.Semaphore) -> JobState:
+def _collected(entry: TraceEntry) -> bool:
+    return entry.kind == "use" and entry.status == "done" and JOB_PARAM in entry.params
+
+
+def last_progress(entries: Iterable[TraceEntry], earlier: Iterable[TraceEntry] = ()) -> datetime.datetime | None:
+    """When the run's last step forward with its downloads began: submitting its first job or collecting one.
+    None when it has done neither. A job submitted again after one failed is no progress, and nor is
+    repeating what ``earlier``, the entries of the runs this one replaced, had already done."""
+    earlier = list(earlier)
+    moved: list[datetime.datetime] = []
+    begun = any(_begun_job(entry) is not None for entry in earlier)
+    had = {(entry.step, entry.capability) for entry in earlier if _collected(entry)}
+    for entry in sorted(entries, key=lambda e: e.seq):
+        first = not begun and _begun_job(entry) is not None
+        begun = begun or first
+        if first or (_collected(entry) and (entry.step, entry.capability) not in had):
+            moved.append(entry.started)
+    return max(moved, default=None)
+
+
+async def _job_state(
+    earthdata: EarthdataSession, job_id: str, gate: asyncio.Semaphore,
+) -> JobState | CredentialRefusal:
     async with gate:
         try:
             status = await earthdata.call(STATUS_TOOL, {"job_handle": job_id})
@@ -251,12 +287,13 @@ async def _job_state(earthdata: EarthdataSession, job_id: str, gate: asyncio.Sem
             category = _category(exc)
             if category is None:
                 raise
-            return "failed" if category == CATEGORY_NOT_FOUND else "unknown"
+            return "failed" if category == CATEGORY_NOT_FOUND else _REFUSALS.get(category, "unknown")
     state = _classify(status)
     return "failed" if state == _DEAD else "ready" if state == "ready" else "running"
 
 
-def _run_state(states: list[JobState]) -> JobState:
+def _run_state(found: Iterable[JobState | CredentialRefusal]) -> JobState:
+    states = ["unknown" if state in _REFUSALS else state for state in found]
     if not states:
         return "unknown"
     if "failed" in states:
@@ -264,6 +301,38 @@ def _run_state(states: list[JobState]) -> JobState:
     if "unknown" in states:
         return "unknown"
     return "ready" if all(state == "ready" for state in states) else "running"
+
+
+async def _job_states(
+    earthdata: EarthdataSession, job_ids: Iterable[str], max_concurrent: int,
+) -> dict[str, JobState | CredentialRefusal]:
+    """Each job's state, asked once, at most ``max_concurrent`` at a time. An unclassified error is raised."""
+    if max_concurrent < 1:
+        raise ValueError("max_concurrent is at least 1")
+    gate = asyncio.Semaphore(max_concurrent)
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = {job_id: group.create_task(_job_state(earthdata, job_id, gate)) for job_id in dict.fromkeys(job_ids)}
+    except ExceptionGroup as failed:
+        # The first unclassified error, as a single status call would raise it.
+        raise failed.exceptions[0] from None
+    return {job_id: task.result() for job_id, task in tasks.items()}
+
+
+async def check_run(
+    context: RunContext, earthdata: EarthdataSession, run_id: str, *, max_concurrent: int = 4
+) -> JobState | CredentialRefusal | None:
+    """The state of the jobs the user's waiting run ``run_id`` is on, as ``check_waiting`` gives it, with two
+    exceptions. A run on no provider job is None: it paused because a source was unavailable, so only resuming
+    it tells more. A status call refused for the user's credential gives that refusal, whatever the other jobs
+    are, since resuming the run would meet it too. ``unknown`` then always means a status call failed for
+    another reason. Raises RunNotFound."""
+    entries = await context.storage.traces.entries(context.identity.user_id, run_id)
+    states = await _job_states(earthdata, waiting_jobs(entries), max_concurrent)
+    for state in states.values():
+        if state in _REFUSALS:
+            return state
+    return _run_state(states.values()) if states else None
 
 
 async def check_waiting(
@@ -278,8 +347,6 @@ async def check_waiting(
     call failed with a classified error or no job was found, and
     ``running`` otherwise. An unclassified error is raised.
     """
-    if max_concurrent < 1:
-        raise ValueError("max_concurrent is at least 1")
     identity = context.identity
     traces = context.storage.traces
     waiting: dict[str, list[str]] = {}
@@ -291,13 +358,5 @@ async def check_waiting(
         except RunNotFound:
             continue
         waiting[run.id] = waiting_jobs(entries)
-    unique = list(dict.fromkeys(job_id for ids in waiting.values() for job_id in ids))
-    gate = asyncio.Semaphore(max_concurrent)
-    try:
-        async with asyncio.TaskGroup() as group:
-            tasks = {job_id: group.create_task(_job_state(earthdata, job_id, gate)) for job_id in unique}
-    except ExceptionGroup as failed:
-        # The first unclassified error, as a single status call would raise it.
-        raise failed.exceptions[0] from None
-    states = {job_id: task.result() for job_id, task in tasks.items()}
+    states = await _job_states(earthdata, (job_id for ids in waiting.values() for job_id in ids), max_concurrent)
     return {run_id: _run_state([states[job_id] for job_id in ids]) for run_id, ids in waiting.items()}
