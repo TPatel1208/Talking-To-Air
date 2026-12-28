@@ -141,10 +141,13 @@ class AdmissionOverloaded(RuntimeError):
     chat path, where the SSE response is already committed and an HTTP status is
     no longer available.
 
-    Deliberately *not* surfaced to the agent as a tool error. A supervisor that
-    sees "busy" may simply call the tool again, which turns an overloaded
-    backend into a load amplifier bounded only by ``agent_recursion_limit``.
+    Raised inside a harness capability, ``category`` makes it a failure like an
+    unavailable source: a workflow retries it a few times and then waits, and an
+    agent may repeat the identical call once, so a busy backend is not called
+    over and over.
     """
+
+    category = "overloaded"
 
 
 class _Limiter:

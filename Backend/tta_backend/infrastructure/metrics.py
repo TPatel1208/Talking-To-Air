@@ -256,6 +256,31 @@ MCP_TOOL_CALL_DURATION_SECONDS = Histogram(
     buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, float("inf")),
 )
 
+# The document job worker (document_jobs/worker.py). It moves every few seconds
+# while the worker is well, busy or not. One that stands still means the loop
+# ended or its claims fail; 0 means this process has not looked, as when its
+# worker is off.
+DOCUMENT_JOBS_LAST_LOOK = Gauge(
+    "document_jobs_last_look_timestamp_seconds",
+    "Unix time the document job worker last asked for a ready step and was answered, or had no free slot to ask for.",
+)
+DOCUMENT_JOB_STEPS_IN_PROGRESS = Gauge(
+    "document_job_steps_in_progress",
+    "Document job steps this process is working on, by kind.",
+    ["kind"],
+)
+# One count per saved outcome, so a step that waits is counted at every check.
+DOCUMENT_JOB_STEPS_LEFT_TOTAL = Counter(
+    "document_job_steps_left_total",
+    "Document job steps left by the worker, by kind and the status they were left in.",
+    ["kind", "status"],
+)
+DOCUMENT_JOB_CLAIMS_AFTER_DEATH_TOTAL = Counter(
+    "document_job_claims_after_death_total",
+    "Document job steps claimed because the claim before had lapsed: a worker died, or a step failed or ran too long.",
+    ["kind"],
+)
+
 _PROMETHEUS_COUNTER_ALIASES = {
     "harmony_jobs_timed_out": HARMONY_TIMEOUTS_TOTAL,
 }
@@ -337,6 +362,33 @@ def record_harness_run(mode_kind: str, nested: bool, status: str, seconds: float
 
 def observe_mcp_tool_call(tool: str, outcome: str, seconds: float) -> None:
     MCP_TOOL_CALL_DURATION_SECONDS.labels(tool=tool, outcome=outcome).observe(seconds)
+
+
+def record_document_jobs_look() -> None:
+    DOCUMENT_JOBS_LAST_LOOK.set_to_current_time()
+
+
+def record_document_job_step_begun(kind: str, *, after_death: bool) -> None:
+    DOCUMENT_JOB_STEPS_IN_PROGRESS.labels(kind=kind).inc()
+    if after_death:
+        DOCUMENT_JOB_CLAIMS_AFTER_DEATH_TOTAL.labels(kind=kind).inc()
+
+
+def record_document_job_step_ended(kind: str) -> None:
+    DOCUMENT_JOB_STEPS_IN_PROGRESS.labels(kind=kind).dec()
+
+
+def record_document_job_step_left(kind: str, status: str) -> None:
+    DOCUMENT_JOB_STEPS_LEFT_TOTAL.labels(kind=kind, status=status).inc()
+
+
+def initialize_document_job_labelsets(kinds: Iterable[str]) -> None:
+    """Create zero-valued series for each kind of step the worker carries out."""
+    for kind in kinds:
+        DOCUMENT_JOB_STEPS_IN_PROGRESS.labels(kind=kind)
+        DOCUMENT_JOB_CLAIMS_AFTER_DEATH_TOTAL.labels(kind=kind)
+        for status in ("pending", "waiting", "asking", "done", "gap"):
+            DOCUMENT_JOB_STEPS_LEFT_TOTAL.labels(kind=kind, status=status)
 
 
 def initialize_capability_labelsets(names: Iterable[str]) -> None:

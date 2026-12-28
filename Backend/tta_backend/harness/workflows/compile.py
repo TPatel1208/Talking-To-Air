@@ -54,6 +54,11 @@ pause raises a fresh interrupt.
 Bounded retries happen inside the node rather than through LangGraph's
 ``RetryPolicy``: a retry after a job that failed at the provider must go back
 through ``begin`` with a new attempt, which spans the step's two nodes.
+
+A two-phase step's attempt counts the submissions the provider accepted and
+then lost, and only those are limited over the run. A ``begin`` that fails is
+repeated under the same attempt, so of several jobs the ones already accepted
+are answered from memory and only the rest are submitted.
 """
 from __future__ import annotations
 
@@ -203,7 +208,7 @@ class RetrySettings:
     retries: int = 2
     backoff: Callable[[int], float] = default_backoff
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-    # Submissions of a two-phase step over the whole run, across every resume.
+    # Submissions of a two-phase step that may be lost at the provider, over the whole run and every resume.
     max_submissions: int = 6
     # Retries of each model an agent step tries, and the waits between them.
     model_retries: int = 2
@@ -730,19 +735,15 @@ class _StepNodes:
         attempt = self._start_attempt(state, resumed)
         tries = 0
         while True:
-            # An attempt is one submission, numbered from 0.
-            if attempt >= context.retry.max_submissions:
-                return self._keep(await self._too_many(env, attempt), answered)
             try:
                 job = await begin(env, self._cap(), params, step=self.id, attempt=attempt)
             except StepFailure as failure:
                 if not self._transient(failure):
                     return self._keep(self._failed(failure), answered)
                 if tries >= context.retry.retries:
-                    self._retry_pause(node, attempt + 1, answered)
+                    self._retry_pause(node, attempt, answered)
                 tries += 1
                 await context.retry.sleep(context.retry.backoff(tries))
-                attempt += 1
                 continue
             if isinstance(job, CapabilityResult):
                 return self._keep(self._settle(env, state, job, attempt, node, answered=answered), answered)
@@ -791,10 +792,9 @@ class _StepNodes:
                     if not self._transient(failure):
                         return self._keep(self._failed(failure), answered)
                     if tries >= context.retry.retries:
-                        self._retry_pause(self.id, attempt + 1, answered)
+                        self._retry_pause(self.id, attempt, answered)
                     tries += 1
                     await context.retry.sleep(context.retry.backoff(tries))
-                    attempt += 1
                     continue
                 if isinstance(got, CapabilityResult):
                     settled = self._settle(env, state, got, attempt, self.id, answered=answered, held={"job": None})

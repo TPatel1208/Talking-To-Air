@@ -1294,7 +1294,8 @@ class ChatEndpointTests(unittest.IsolatedAsyncioTestCase):
         # earthdata_mcp_manager is never started in this test (lifespan
         # never runs), so it reports its initial "connecting" state.
         self.assertEqual(
-            response.json(), {"status": "ok", "db": True, "agent": True, "earthdata_mcp": "connecting"},
+            response.json(),
+            {"status": "ok", "db": True, "agent": True, "earthdata_mcp": "connecting", "document_jobs": "off"},
         )
 
     async def test_health_reports_the_earthdata_mcp_connection_state(self):

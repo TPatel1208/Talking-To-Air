@@ -23,6 +23,8 @@ SOURCE_CATEGORIES: dict[str, tuple[FailureCategory, str]] = {
     "not_found": (_F.BAD_INPUT, "{name} referred to something the data service no longer has."),
     "too_large": (_F.REQUEST_TOO_LARGE, "{name} was too large to complete; narrow the area or the dates."),
     "provider_unavailable": (_F.SOURCE_UNAVAILABLE, "{name} could not reach its data source, which is temporarily unavailable."),
+    # This backend's own queue for heavy work was full.
+    "overloaded": (_F.SOURCE_UNAVAILABLE, "{name} could not run because the server is busy with other work; try again shortly."),
     "contract": (_F.INTERNAL_ERROR, "{name} hit an internal error."),
     "unsupported_grid": (_F.UNSUPPORTED_SHAPE, "{name} supports only regular latitude-longitude grids, and this data is on another grid."),
     # Backstop only: a capability is expected to catch these and return needs_input with a Question.

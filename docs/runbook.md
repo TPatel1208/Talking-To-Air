@@ -55,7 +55,7 @@ Key metrics:
 - `cube_store_bytes` / `cube_evictions_total`: on-disk size of the T52 cube cache and how often it evicts to stay under `CUBE_STORE_MAX_BYTES` (see "Cube cache" below).
 - `cube_index_hits_total` / `cube_index_misses_total` / `cube_index_invalidations_total`: T54 handle→cube index — cubes served with no re-verify round-trip, lookups that fell through to verify-first, and indexed cubes dropped because a re-verify delivered different content.
 - `pipeline_phase_duration_seconds`: wall-clock duration of one retrieval/visualization pipeline phase, by `phase`.
-- `llm_tokens_total`: provider tokens billed for chat completions, by `model`, `agent_type`, `feature`, `step` and `kind`. `feature` is what a person started (`chat`, `document`, `rewrite`, `review`) and `step` what the model was doing (`supervisor`, `summary`, `explore`, `workflow`, `outline`, `writer`, `reviewer`); `unknown` in either means a call made outside every charged scope, so an entry point or call site is missing one (`Backend/tta_backend/infrastructure/llm_usage.py`). `agent_type` is the role the model was built for. `cache_read` and `cache_creation` are the **parts** of `input` read from and written to the provider prompt cache, not additions to it, so do not sum the kinds. The prompt-cache hit rate for a model is `cache_read / input`; a persistently low ratio means something is breaking the cached prefix. A model that has never been called has no series, since model ids are configuration rather than a closed vocabulary.
+- `llm_tokens_total`: provider tokens billed for chat completions, by `model`, `agent_type`, `feature`, `step` and `kind`. `feature` is what a person started (`chat`, `document`, `rewrite`, `review`, `document_job`) and `step` what the model was doing (`supervisor`, `summary`, `explore`, `workflow`, `outline`, `writer`, `reviewer`); `unknown` in either means a call made outside every charged scope, so an entry point or call site is missing one (`Backend/tta_backend/infrastructure/llm_usage.py`). `agent_type` is the role the model was built for. `cache_read` and `cache_creation` are the **parts** of `input` read from and written to the provider prompt cache, not additions to it, so do not sum the kinds. The prompt-cache hit rate for a model is `cache_read / input`; a persistently low ratio means something is breaking the cached prefix. A model that has never been called has no series, since model ids are configuration rather than a closed vocabulary.
 - `llm_usage` (Postgres table): one row per model call with the same feature, step, model and token counts, and no user, conversation or text, so rows outlive deleted conversations and nothing prunes them. Rows are buffered in the backend and written every 10 seconds; a failed write is retried, and `llm_usage_rows_dropped_total` counts rows lost when the buffer (10,000 rows) is full. The LLM cost dashboard's totals and breakdowns read this table, so they are exact for any range, unlike the 15 days Prometheus keeps.
 - `db_pool_connections_active`: active PostgreSQL connections in the shared backend pool. It should stay below `DB_POOL_MAX_SIZE`.
 - `harness_steps_total`: harness steps by `kind` (`use`, `ask`, `agent`, `workflow`, `stop`, `explore`), `capability` (a registered capability name, or `none`), `status` (`done`, `failed`, `skipped`, `waiting`) and `failure_category` (a failure category on a failed step, `none` otherwise). Counted from the same entry the trace stores, so it agrees with `harness_trace_entries`. Every registered capability has a zero `use`/`done` series from startup.
@@ -218,6 +218,30 @@ a later page; it appears on the next reload. The listing is served by
 `idx_session_metadata_user_recency`, built on startup on the exact ORDER BY
 expression — if that expression changes, the index must change with it or
 every sidebar load goes back to sorting the user's whole history.
+
+## Document Jobs
+
+A background worker inside the backend carries out the steps of long documents. Its state is saved in the `document_jobs` and `document_job_steps` tables, so a restart continues where it stopped. `DOCUMENT_JOBS_WORKER=0` keeps a process from working on any.
+
+`GET /health` reports `document_jobs`: `running`, `off` (switched off, or not started yet) or `stopped` (the worker ended; the backend log has the error, and restarting the backend starts it again). It does not make the check fail, since chat works without it.
+
+- `document_jobs_last_look_timestamp_seconds`: when the worker last asked the database for a step and was answered, or found every slot busy. It moves every few seconds, so `time() - document_jobs_last_look_timestamp_seconds` over a few minutes means nothing is being picked up. It is 0 in a process whose worker is off or has not reached the database yet, so leave those out of an alert: `time() - (document_jobs_last_look_timestamp_seconds > 0)`.
+- `document_job_steps_in_progress`: steps being worked on now, by `kind`.
+- `document_job_steps_left_total`: steps left by `kind` and `status`. A rise in `gap` means documents are losing evidence. A waiting step is counted at every check.
+- `document_job_claims_after_death_total`: steps picked up again after a crash, an error or running past the 30 minute limit. A steady rise means a step keeps failing.
+
+Steps that are not finished, longest unchanged first:
+
+```sql
+SELECT j.id AS job, s.id AS step, s.kind, s.status, s.attempts, s.next_check_at, s.claimed_until, s.reason
+FROM document_job_steps s JOIN document_jobs j ON j.id = s.job_id
+WHERE j.status = 'running' AND s.status NOT IN ('done', 'gap')
+ORDER BY s.updated_at LIMIT 50;
+```
+
+A step `waiting` for a download is checked every few minutes and given up after three days. A `running` step whose `claimed_until` has passed is picked up again by itself.
+
+To try the worker by hand, `docker exec tta-backend python scripts/try_document_job.py start` makes a three-step job that downloads real data; `watch` shows its steps and `remove` deletes it.
 
 ## Cube Cache
 

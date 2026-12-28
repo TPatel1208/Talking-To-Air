@@ -8,7 +8,7 @@ the knowledge notes agent steps are given, then:
 - ``start(context, build_env, name, version, inputs)`` refuses an unknown or
   not-runnable spec before anything is written, starts the trace run with the
   spec's mode, builds the run's environment with ``build_env(context, run_id)``
-  and runs it;
+  and runs it; a host that must know the id beforehand passes its own ``run_id``;
 - ``resume(env, answer, step=...)`` continues a paused run, on the spec
   version it started with, from the step that paused; ``env`` is built for
   that run id. A ``waiting`` run takes no answer. A ``needs_input`` run takes
@@ -223,12 +223,14 @@ class WorkflowRunner:
     # Starting
 
     async def start(
-        self, context: RunContext, build_env: EnvFactory, name: str, version: int, inputs: Mapping[str, Any]
+        self, context: RunContext, build_env: EnvFactory, name: str, version: int, inputs: Mapping[str, Any],
+        *, run_id: str | None = None,
     ) -> Result:
-        """Start and run a workflow. Raises UnknownWorkflow or NotRunnable before anything is written."""
+        """Start and run a workflow, under ``run_id`` when given: an unused id from ``new_run_id``.
+        Raises UnknownWorkflow or NotRunnable before anything is written."""
         spec = self.spec(name, version)
         workflow = self._workflow(spec)
-        run_id = new_run_id()
+        run_id = run_id or new_run_id()
         identity = context.identity
         await context.storage.traces.start_run(Run(
             id=run_id, user_id=identity.user_id, conversation_id=identity.conversation_id,

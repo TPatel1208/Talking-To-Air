@@ -7,6 +7,7 @@ from tta_backend.datasets.registry import load_registry
 from tta_backend.harness.capabilities.catalogue import build_registry
 from tta_backend.harness.capabilities.result import CapabilityResult
 from tta_backend.harness.workflows.expressions import Ref
+from tta_backend.harness.workflows.inputs import AREA_CAPABILITY
 from tta_backend.harness.workflows.loader import approved_parameter, load_packs
 from tta_backend.harness.workflows.spec import UseStep, WorkflowSpec
 
@@ -364,6 +365,12 @@ class PackLoadTests(unittest.TestCase):
         self.assertEqual(len(lines), len(ORDERS))
         for line, name in zip(lines, sorted(ORDERS), strict=True):
             self.assertTrue(line.startswith(f"{name} v{LATEST[name]} (draft): "), line)
+
+    def test_every_capability_used_may_be_run_again(self):
+        """A document job runs a step again after a crash, which only a retry_safe capability allows."""
+        used = {step.use for spec in CATALOGUE for step in map(spec.step, spec.step_ids) if isinstance(step, UseStep)}
+        self.assertTrue(used)
+        self.assertEqual([name for name in sorted(used | {AREA_CAPABILITY}) if not CAPABILITIES.get(name).retry_safe], [])
 
     def test_step_order(self):
         for name, order in ORDERS.items():

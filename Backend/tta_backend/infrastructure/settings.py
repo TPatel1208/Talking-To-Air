@@ -156,6 +156,9 @@ class Settings:
     chat_turn_timeout_seconds: int = field(
         default_factory=lambda: max(1, _int_env("CHAT_TURN_TIMEOUT_SECONDS", 1800))
     )
+    # Whether this process carries out document jobs. Off, jobs are still
+    # saved and read, and wait for a process that has it on.
+    document_jobs_worker: bool = field(default_factory=lambda: _int_env("DOCUMENT_JOBS_WORKER", 1) != 0)
     # Storm containment (2026-07-20): every MCP tool opens a fresh streamable-
     # HTTP session per ainvoke (no persistent session), so a wedged call can
     # churn reconnect requests for its whole mcp_call_timeout window and the

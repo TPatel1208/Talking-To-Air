@@ -30,7 +30,12 @@ from typing import Any, Optional, Tuple, Union
 from tta_backend.infrastructure.settings import get_settings
 from tta_backend.datasets.us_states import US_STATES
 from tta_backend.utils import region_buffer, region_composition, region_dispatch
-from tta_backend.earthdata_mcp.results import CATEGORY_UNSUPPORTED_GRID, MCPToolError
+from tta_backend.earthdata_mcp.results import (
+    CATEGORY_CONTRACT,
+    CATEGORY_PROVIDER_UNAVAILABLE,
+    CATEGORY_UNSUPPORTED_GRID,
+    MCPToolError,
+)
 from tta_backend.domain.geo import find_lat_coord, find_lon_coord
 from tta_backend.domain.masking.geometry import mask_data_by_geometry
 
@@ -401,8 +406,40 @@ def plot_map(
     return fig, ax
 
 
+# Nominatim's answers to a query it cannot read or that is too long: no place is found, however often it is asked.
+_REFUSED_QUERY = frozenset({400, 414})
+# Its answers to an application it does not accept, such as one without a proper contact address.
+_REFUSED_APPLICATION = frozenset({401, 403})
+
+
+def _lookup_failed(exc: Exception) -> MCPToolError | None:
+    """What a geocoder request that raised ``exc`` is raised as; None when the query itself was refused."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in _REFUSED_APPLICATION:
+        logger.error("The geocoder refuses this application (HTTP %s): check the contact address it is given.", status)
+        return MCPToolError(
+            CATEGORY_CONTRACT,
+            "The place lookup service refuses requests from this application, so the place could not be checked.",
+            suggestion="Give the area as a west,south,east,north box.",
+        )
+    # The type name only: the exception's text carries the URL and with it the user's wording.
+    logger.warning("Geocoding error: %s", type(exc).__name__)
+    if status in _REFUSED_QUERY:
+        return None
+    return MCPToolError(
+        CATEGORY_PROVIDER_UNAVAILABLE,
+        "The place lookup service did not answer, so the place could not be checked.",
+        suggestion="Try again in a moment, or give the area as a west,south,east,north box.",
+    )
+
+
 class GeocodingService:
-    """Free geocoding using Nominatim (OpenStreetMap) with polygon and bounding box"""
+    """Free geocoding using Nominatim (OpenStreetMap) with polygon and bounding box.
+
+    A place it does not know is None. A lookup that fails raises MCPToolError, and
+    nothing is remembered of it: ``contract`` when the service refuses this
+    application, ``provider_unavailable`` otherwise.
+    """
 
     def __init__(self, cache_ttl_seconds: int = 24 * 60 * 60) -> None:
         # normalized name -> (expires_at, geocode result)
@@ -491,6 +528,7 @@ class GeocodingService:
             # single-worker backend -- every SSE stream, heartbeat, and
             # /health -- which is the failure this bound exists to cap.
             response = requests.get(url, params=params, headers=headers, timeout=15)
+            response.raise_for_status()
             data = response.json()
 
             if data:
@@ -516,8 +554,10 @@ class GeocodingService:
 
                 self._store_cached(location_name, result)
                 return result
-        except Exception as e:
-            logger.warning("Geocoding error: %s", e)
+        except Exception as exc:
+            failed = _lookup_failed(exc)
+            if failed is not None:
+                raise failed from None
 
         return None
 
@@ -559,8 +599,10 @@ class GeocodingService:
                 }
                 self._store_cached(location_name, result)
                 return result
-        except Exception as e:
-            logger.warning("Geocoding error: %s", e)
+        except Exception as exc:
+            failed = _lookup_failed(exc)
+            if failed is not None:
+                raise failed from None
 
         return None
 

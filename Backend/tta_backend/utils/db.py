@@ -131,7 +131,9 @@ async def pg_connection(autocommit: bool = False) -> AsyncIterator[psycopg.Async
             yield conn
             if not conn.autocommit:
                 await conn.commit()
-        except Exception:
+        except BaseException:
+            # A cancellation too: autocommit cannot be restored inside an open
+            # transaction, and the error saying so would replace it.
             if not conn.autocommit:
                 await conn.rollback()
             raise

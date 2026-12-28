@@ -478,7 +478,7 @@
       "id": 9,
       "type": "bargauge",
       "title": "Tokens by feature",
-      "description": "What people started: chat turns, documents, section rewrites and consistency reviews. \"unknown\" is a call made outside any of them.",
+      "description": "What people started: chat turns, documents, document jobs, section rewrites and consistency reviews. \"unknown\" is a call made outside any of them.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "harness-trace"
